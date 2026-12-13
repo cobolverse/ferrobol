@@ -1,7 +1,7 @@
 # Ferrobol — status & next ideas
 
 ## Status (green)
-- 38-program suite passes on both backends (stack VM + Cranelift native .exe), output identical; negative tests live in neg/ (must exit 1) and are automated in scripts/run_tests.sh. GitHub Actions CI (.github/workflows/test.yml) runs build + the whole suite on every push (windows-latest; GNU toolchain via rust-toolchain.toml).
+- 41-program suite (82 backend runs) passes on both backends (stack VM + Cranelift native .exe), output identical; negative tests live in neg/ (must exit 1) and are automated in scripts/run_tests.sh. GitHub Actions CI (.github/workflows/test.yml) runs build + the whole suite on every push (windows-latest; GNU toolchain via rust-toolchain.toml).
 - Dual backends: `ferrobol prog.cbl` (VM), `ferrobol prog.cbl --native` (standalone exe via rust-lld).
 - Constant folding with jump/call target remapping (bytecode.rs: fold_constants).
 - Intrinsics: LENGTH, INTEGER, MAX, MIN, SUM, MEAN, NUMVAL (numeric results scaled ×100).
@@ -23,10 +23,26 @@
 - Line-numbered diagnostics: every runtime error reports its source line on BOTH backends, byte-identically: `runtime error: division by zero (line 9)`. The parser records a line per paragraph statement; codegen carries a parallel `Compiled.lines` table through constant folding and DCE; the VM wraps run() to annotate the faulting pc; native rt_err grew a third `line` argument and now prints the "runtime error:" prefix itself (parity with the VM). Granularity: statements nested in IF/PERFORM/EVALUATE/AT-END bodies report the enclosing statement's line. Tests: errline.cbl (straight-line), lineloop.cbl (error inside a PERFORM loop).
 - Repo hygiene: MIT LICENSE (Daniel Silverman), README CI badge, negative-test automation in run_tests.sh (every neg/*.cbl must exit non-zero on both backends).
 
+- CALL statements / multi-unit programs: one source file may hold several
+  IDENTIFICATION DIVISION units; LINKAGE SECTION declares a unit's CALL
+  parameters; `CALL 'name' USING [BY REFERENCE|BY CONTENT] args
+  [RETURNING out]` links units statically (entry unit = PROGRAM-ID
+  matching the file name, else the first; uncalled units DCE'd away).
+  GOBACK in a called unit returns to its caller, STOP RUN always ends
+  the run; arity + numeric/alphanumeric mismatches are compile errors.
+  VM: Frame enum + CALL_LIMIT; native: static callbinds table, 16-byte
+  shadow frames, rt_bind_copy helper. Tests: calltest.cbl, entry2.cbl,
+  neg/call-argc, neg/call-unknown, neg/call-type.
+- VALUE clauses accept a leading minus sign; DATA DIVISION is optional
+  (a unit may be just ID + PROCEDURE DIVISION).
+
 ## Next ideas (pick one)
 - REDEFINES on OCCURS tables (needs per-element alias propagation).
 - Zoned-decimal byte-level REDEFINES semantics (current model converts values).
 - SET with multiple targets (`SET a, b TO n`) and POINTER usage.
+- WASM backend + in-browser playground (compile + run COBOL client-side
+  on the GitHub Pages site).
+- COMP-3 (packed decimal) storage for REDEFINES byte-level parity.
 
 ## Gotchas learned
 - Paragraph code is emitted per-chunk and concatenated; branch targets patched directly with paragraph-local positions are WRONG — always register fixups (Target::Label + new_label) so the layout bases get added.
@@ -35,6 +51,13 @@
 - native.rs Ins arms run in () context — emit rt_err+retn(cx.c(1)), never Rust `return Err`.
 - cranelift IntCC: SignedGreaterThan/SignedLessThan (no GreaterThan).
 - All numerics scaled ×100 — LENGTH-style results need ×100.
+- GOBACK emits Ins::Ret (not Halt) in non-entry units — gen_stmt checks
+  CG.in_entry; a called unit's paragraphs always end in Ret, so falling
+  off its end is safe (units are also separated by a Halt barrier).
+- Native shadow-call frames are 16 bytes: [ret_idx, bind_site]; site
+  -1 = paragraph call. The callbinds table layout is [count i64] +
+  count * [src_off, dst_off, len, flags] (flag bit0 = bytes, bit1 =
+  writeback), built in declare_all by scanning comp.ins.
 - StoreVarS stack order: [value, index], index on top — pop index first.
 - cx helpers: ld/st take ir::Value addresses; blk/at/brif/icmp(IntCC,..)/bor/sdiv/retn.
 - edit_file new_string must be real content, never placeholders.

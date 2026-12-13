@@ -91,6 +91,17 @@ and chained redefinitions are rejected at compile time).
   the including file's directory, then its `copybooks/` subdir); COPYs
   may nest inside copybooks (max depth 16); keyword is case-insensitive;
   `REPLACING` is not supported
+- Multi-unit programs and `CALL`: one source file may contain several
+  `IDENTIFICATION DIVISION` units, each with its own `LINKAGE SECTION`
+  of `CALL` parameters. `CALL 'name' USING [BY REFERENCE|BY CONTENT]
+  arg, ... [RETURNING field]` statically links another unit in the
+  same file; `BY REFERENCE` (the default) copies the argument back on
+  return, `BY CONTENT` copies in only, and `RETURNING` binds an extra
+  by-reference output. The entry unit is the one whose `PROGRAM-ID`
+  matches the file name (else the first unit); uncalled units are
+  eliminated as dead code. `GOBACK` inside a called unit returns to
+  its caller; `STOP RUN` always ends the run. Arity and
+  numeric/alphanumeric mismatches are compile errors.
 - File I/O: `OPEN INPUT f`, `OPEN OUTPUT f`, `WRITE rec`,
   `READ f INTO rec AT END ...`, `CLOSE f`, with `FD f STATUS IS area`
   two-character FILE STATUS (`00` ok, `10` end-of-file, `35` file not
