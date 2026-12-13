@@ -29,8 +29,19 @@ code and links it with the Rust toolchain's bundled `lld-link` against
 the self-contained `libkernel32` import library — the resulting `.exe`
 is a standalone PE64 binary that needs no runtime of any kind.
 
-## Build
+## Browser playground
 
+The library also compiles to `wasm32-unknown-unknown` and runs entirely
+client-side: open **docs/playground.html** (live on the GitHub Pages site)
+to write and run COBOL in the browser — no server, no install. The wasm
+build exposes three C functions (`fb_compile`, `fb_run`, `fb_free`) that
+the page drives over raw pointers; `cargo test` covers the same API on the
+host (`tests/browser_api.rs`). File I/O and COPY are unavailable in the
+browser build, and the first program unit is the entry. Rebuild the
+artifact with `scripts/build_playground_wasm.sh`; CI warns when the
+committed `docs/ferrobol.wasm` drifts from a fresh build.
+
+## Build
 ```
 cargo build --release       # binary at target/release/ferrobol
 ```

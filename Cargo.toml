@@ -3,7 +3,25 @@ name = "ferrobol"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "ferrobol"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "ferrobol"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+cli = []
+
 [dependencies]
+
+# The Cranelift native backend is host-only; the wasm32 browser build
+# links none of it.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cranelift-codegen = "0.138.1"
 cranelift-frontend = "0.138.1"
 cranelift-module = "0.138.1"

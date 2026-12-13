@@ -5,20 +5,13 @@
 //
 // Modules: lexer -> parser (AST) -> bytecode (CG) -> vm | native (Cranelift).
 
-mod ast;
-mod bytecode;
-mod lexer;
-mod native;
-mod parser;
-mod vm;
-
 use std::env;
 use std::path::Path;
 
-use crate::bytecode::{compile_units, disasm};
-use crate::lexer::Lexer;
-use crate::parser::Parser;
-use crate::vm::VM;
+use ferrobol::bytecode::{compile_units, disasm};
+use ferrobol::lexer::Lexer;
+use ferrobol::parser::Parser;
+use ferrobol::vm::VM;
 
 // ============================== COPY preprocessor ==============================
 
@@ -211,7 +204,7 @@ fn main() {
         let pb = std::path::PathBuf::from(&path);
         let obj = pb.with_extension("obj");
         let exe = pb.with_extension("exe");
-        match native::build_native_exe(&comp, &obj, &exe) {
+        match ferrobol::native::build_native_exe(&comp, &obj, &exe) {
             Ok(()) => eprintln!("native: {} -> {}", obj.display(), exe.display()),
             Err(e) => {
                 eprintln!("native build error: {}", e);

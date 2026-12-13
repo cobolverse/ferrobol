@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ferrobol Playground — run COBOL in your browser</title>
+<meta name="description" content="Type COBOL, hit Run — the Ferrobol compiler and VM run entirely client-side via WebAssembly. No server, no install.">
+<meta name="theme-color" content="#0a0e14">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d1420'/%3E%3Ctext x='6' y='23' font-family='monospace' font-size='17' font-weight='bold' fill='%233ddc84'%3E%26gt;_%3C/text%3E%3C/svg%3E">
+<style>
+  :root { --bg:#0a0e14; --panel:#0d1420; --line:#1c2736; --text:#c9d4e3; --dim:#7d8ca0; --acc:#3ddc84; --err:#ff6b6b; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.55 ui-monospace,'Cascadia Code',Consolas,Menlo,monospace; }
+  header { padding:14px 20px; border-bottom:1px solid var(--line); display:flex; align-items:baseline; gap:14px; flex-wrap:wrap; }
+  header h1 { font-size:17px; margin:0; color:var(--acc); }
+  header a { color:var(--dim); text-decoration:none; font-size:13px; }
+  header a:hover { color:var(--acc); }
+  .wrap { display:flex; gap:14px; padding:14px; height:calc(100vh - 53px); min-height:420px; }
+  .col { flex:1; display:flex; flex-direction:column; min-width:0; }
+  .bar { display:flex; gap:8px; align-items:center; margin-bottom:8px; flex-wrap:wrap; }
+  button, select { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:6px 14px; font:inherit; font-size:13px; cursor:pointer; }
+  button:hover { border-color:var(--acc); color:var(--acc); }
+  button.primary { background:#12351f; border-color:#1d5c33; color:var(--acc); font-weight:bold; }
+  button.primary:hover { background:#164527; }
+  textarea { flex:1; width:100%; resize:none; background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:10px 12px; font:13px/1.5 ui-monospace,Consolas,Menlo,monospace; tab-size:8; white-space:pre; }
+  textarea:focus { outline:none; border-color:var(--acc); }
+  #out { flex:1; background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px 12px; overflow:auto; white-space:pre-wrap; font-size:13px; }
+  #out .err { color:var(--err); }
+  #out .sys { color:var(--dim); }
+  .hint { color:var(--dim); font-size:12px; margin:6px 2px 0; }
+  @media (max-width:820px){ .wrap{ flex-direction:column; height:auto; } textarea,#out{ min-height:260px; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>&gt;_ Ferrobol Playground</h1>
+  <a href="index.html">&larr; back to the project page</a>
+  <a href="https://github.com/iladin/ferrobol">GitHub</a>
+  <span class="hint">the compiler + VM run entirely in your browser via WebAssembly — nothing is sent anywhere</span>
+</header>
+<div class="wrap">
+  <div class="col">
+    <div class="bar">
+      <button class="primary" id="run">&#9654; Run</button>
+      <select id="samples">
+        <option value="hello">Hello, world</option>
+        <option value="call">Multi-unit CALL</option>
+        <option value="arith">Arithmetic &amp; tables</option>
+        <option value="string">String handling</option>
+        <option value="blank">Blank</option>
+      </select>
+      <span class="hint">Ctrl+Enter runs &middot; COBOL is fixed-format, keywords case-insensitive</span>
+    </div>
+    <textarea id="src" spellcheck="false"></textarea>
+  </div>
+  <div class="col">
+    <div class="bar"><strong>Output</strong><span class="hint" id="stats"></span></div>
+    <div id="out"><span class="sys">Pick a sample and press Run.</span></div>
+  </div>
+</div>
+<script>
+const SAMPLES = {
+hello: `       IDENTIFICATION DIVISION.
+       PROGRAM-ID. HELLO.
+       PROCEDURE DIVISION.
+           DISPLAY "Hello from Ferrobol in the browser!".
+           STOP RUN.
+`,
+call: `       IDENTIFICATION DIVISION.
+       PROGRAM-ID. CALLDEMO.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 A     PIC S9(4) VALUE -5.
+       01 C     PIC S9(4).
+       01 TOTAL PIC S9(6) VALUE 0.
+       PROCEDURE DIVISION.
+           CALL 'DOUBLE' USING BY REFERENCE A RETURNING C.
+           DISPLAY 'DOUBLE(-5) = ' C.
+           CALL 'ACCUM' USING BY REFERENCE TOTAL, A.
+           CALL 'ACCUM' USING BY REFERENCE TOTAL, C.
+           DISPLAY 'ACCUMULATED = ' TOTAL.
+           STOP RUN.
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. DOUBLE.
+       DATA DIVISION.
+       LINKAGE SECTION.
+       01 D-IN   PIC S9(4).
+       01 D-OUT  PIC S9(4).
+       PROCEDURE DIVISION.
+           COMPUTE D-OUT = D-IN * 2.
+           GOBACK.
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. ACCUM.
+       DATA DIVISION.
+       LINKAGE SECTION.
+       01 RUNSUM PIC S9(6).
+       01 ADDEND PIC S9(4).
+       PROCEDURE DIVISION.
+           ADD ADDEND TO RUNSUM.
+           GOBACK.
+`,
+arith: `       IDENTIFICATION DIVISION.
+       PROGRAM-ID. ARITH.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 T PIC 99V99 OCCURS 3 TIMES.
+       01 I PIC 99 VALUE 1.
+       01 X PIC 9(5)V99.
+       PROCEDURE DIVISION.
+           MOVE 1.11 TO T(1)
+           MOVE 2.22 TO T(2)
+           MOVE 3.33 TO T(3)
+           COMPUTE X = 0
+           PERFORM 3 TIMES
+               ADD T(I) TO X
+               SET I UP BY 1
+           END-PERFORM
+           DISPLAY 'SUM = ' X
+           STOP RUN.
+`,
+string: `       IDENTIFICATION DIVISION.
+       PROGRAM-ID. STRINGS.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WORDS PIC X(30) VALUE 'ferrobol cobol rust wasm'.
+       01 W1 PIC X(10).
+       01 W2 PIC X(10).
+       01 W3 PIC X(10).
+       01 N PIC 9(2).
+       PROCEDURE DIVISION.
+           UNSTRING WORDS DELIMITED BY SPACE
+               INTO W1 W2 W3 TALLYING N
+           DISPLAY '1: ' W1
+           DISPLAY '2: ' W2
+           DISPLAY '3: ' W3
+           DISPLAY 'WORDS: ' N
+           STOP RUN.
+`,
+blank: `       IDENTIFICATION DIVISION.
+       PROGRAM-ID. MINE.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 MSG PIC X(40) VALUE 'type your COBOL here'.
+       PROCEDURE DIVISION.
+           DISPLAY MSG.
+           STOP RUN.
+`,
+};
+
+const SRC_OFF = 1024, OUT_OFF = 4096, OUT_MAX = 20480,
+      ERR_OFF = 32768, ERRL_OFF = 36864, OUTL_OFF = 53248;
+let W = null;
+const $ = id => document.getElementById(id);
+
+async function boot() {
+  const resp = await fetch('ferrobol.wasm');
+  const { instance } = await WebAssembly.instantiateStreaming(resp, {});
+  W = instance.exports;
+  W.memory.grow(8);
+  $('run').disabled = false;
+}
+
+function run() {
+  const t0 = performance.now();
+  const srcEl = $('src');
+  const src = new TextEncoder().encode(srcEl.value);
+  const heap = new Uint8Array(W.memory.buffer);
+  heap.fill(0, SRC_OFF, SRC_OFF + src.length + 1);
+  heap.set(src, SRC_OFF);
+  const errLenI = new Int32Array(W.memory.buffer, ERRL_OFF, 1);
+  const outLenI = new Int32Array(W.memory.buffer, OUTL_OFF, 1);
+  let rc = W.fb_compile(SRC_OFF, src.length, ERR_OFF, ERRL_OFF);
+  const errLen = errLenI[0];
+  const err = errLen > 0 ? new TextDecoder().decode(heap.slice(ERR_OFF, ERR_OFF + errLen)) : '';
+  let out = '', rc2 = rc;
+  if (rc === 0) {
+    rc2 = W.fb_run(OUT_OFF, OUT_MAX, OUTL_OFF, ERR_OFF, ERRL_OFF);
+    const outLen = outLenI[0];
+    out = new TextDecoder().decode(heap.slice(OUT_OFF, OUT_OFF + outLen));
+    const el2 = errLenI[0];
+    if (el2 > 0) err2 = new TextDecoder().decode(heap.slice(ERR_OFF, ERR_OFF + el2));
+  }
+  const ms = (performance.now() - t0).toFixed(1);
+  const outEl = $('out');
+  outEl.textContent = '';
+  if (out) outEl.appendChild(document.createTextNode(out));
+  if (rc2 !== 0) {
+    const e = document.createElement('span');
+    e.className = 'err';
+    e.textContent = (out ? '\n' : '') + err2 || err || 'error';
+    outEl.appendChild(e);
+  }
+  $('stats').textContent = rc2 === 0 ? `ok in ${ms} ms` : `failed in ${ms} ms`;
+}
+let err2 = '';
+
+$('samples').addEventListener('change', e => {
+  $('src').value = SAMPLES[e.target.value] ?? '';
+});
+$('run').addEventListener('click', run);
+$('src').addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); run(); }
+  if (e.key === 'Tab') {
+    e.preventDefault();
+    const t = e.target, s = t.selectionStart;
+    t.setRangeText('        ', s, t.selectionEnd, 'end');
+  }
+});
+$('run').disabled = true;
+boot().catch(e => {
+  $('out').innerHTML = '<span class="err">Failed to load the compiler: ' + e + '</span>';
+});
+$('src').value = SAMPLES.hello;
+</script>
+</body>
+</html>

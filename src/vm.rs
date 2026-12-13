@@ -1,5 +1,6 @@
 use crate::ast::{CmpOp, Item};
 use crate::bytecode::{Compiled, Cond88Def, Ins, NO_STATUS, StrDelim, StrSrc, VarDecl};
+use crate::emit_out;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Write as _};
@@ -602,8 +603,8 @@ impl<'a> VM<'a> {
                 Ins::DisplayVar(i) => {
                     let d = &self.comp.vars[i];
                     match &self.vars[i] {
-                        Value::Str(s) => print!("{}", trim_end(s)),
-                        Value::Num(n) => print!("{}", format_num(*n, d.dec_digits, d.int_digits)),
+                        Value::Str(s) => emit_out(trim_end(s)),
+                        Value::Num(n) => emit_out(&format_num(*n, d.dec_digits, d.int_digits)),
                     }
                 }
                 Ins::DisplayVarS(base, count, dep) => {
@@ -626,17 +627,17 @@ impl<'a> VM<'a> {
                     let idx = base + (sub - 1) as usize;
                     let d = &self.comp.vars[idx];
                     match &self.vars[idx] {
-                        Value::Str(st) => print!("{}", trim_end(st)),
-                        Value::Num(n) => print!("{}", format_num(*n, d.dec_digits, d.int_digits)),
+                        Value::Str(st) => emit_out(trim_end(st)),
+                        Value::Num(n) => emit_out(&format_num(*n, d.dec_digits, d.int_digits)),
                     }
                 }
-                Ins::DisplayStr(i) => print!("{}", self.comp.strs[i]),
+                Ins::DisplayStr(i) => emit_out(&self.comp.strs[i]),
                 Ins::DisplayNum(n) => {
                     // n is scaled by 100; print cleanly
                     if n % 100 == 0 {
-                        print!("{}", n / 100);
+                        emit_out(&(n / 100).to_string());
                     } else {
-                        print!("{}.{:02}", n / 100, (n % 100).abs());
+                        emit_out(&format!("{}.{:02}", n / 100, (n % 100).abs()));
                     }
                 }
                 Ins::Cond88(i) => {
@@ -653,7 +654,7 @@ impl<'a> VM<'a> {
                 Ins::InspectReplace { v, mode, from, to } => {
                     self.vm_inspect_replace(v, mode, &from, &to)?
                 }
-                Ins::Newline => println!(),
+                Ins::Newline => emit_out("\n"),
                 Ins::OpenFile { name, fidx, mode, st } => {
                     let fname = self.comp.strs[name].clone();
                     let r = if mode == 0 {

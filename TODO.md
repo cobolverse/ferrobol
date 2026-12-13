@@ -19,6 +19,17 @@
 - Dead-code elimination: unreachable code removed (BFS reachability from pc 0 + jump/call targets), branch targets remapped; test dead.cbl
 - Nested (multi-dimensional) OCCURS tables: `GRID OCCURS 3 TIMES OCCURS 4 TIMES`, accessed `GRID(I,J)` or `GRID(I)(J)`; per-dimension bounds checks via the new Ins::Raise opcode; flat index `1 + sum (idx_j-1)*stride_j` composed in codegen (VM/native subscript opcodes unchanged); tests nested.cbl, chained.cbl, neg/oob.cbl
 
+- WASM backend + browser playground: the library builds for
+  wasm32-unknown-unknown (cdylib) with a three-function C API
+  (fb_compile/fb_run/fb_free, raw pointers, thread-local state, no deps);
+  DISPLAY output routed through an emit_out sink (stdout natively, buffer
+  in the browser). docs/playground.html runs COBOL client-side with sample
+  programs; smoke-tested in wasmtime (scripts/wasm_check.py) and on the
+  host (tests/browser_api.rs). CI builds the wasm target and warns when
+  docs/ferrobol.wasm drifts (scripts/build_playground_wasm.sh). Cranelift
+  deps are cfg-gated off wasm; native.rs is excluded there. Caveats: no
+  file I/O / COPY in the browser, entry unit = first program.
+
 - Native basic-block merging: consecutive non-terminating instructions share one Cranelift block; blocks start only at terminators, branch targets, and post-call; the Ret dispatch table is restricted to real call sites (fixes a dominance bug where fall-through edges broke raw values). Perf-neutral vs the pre-merge build (cranelift already folded fall-through pairs) — kept for the cleaner CFG (~1/3 the blocks). FERROBOL_DUMP=1 dumps text IR for debugging.
 - Line-numbered diagnostics: every runtime error reports its source line on BOTH backends, byte-identically: `runtime error: division by zero (line 9)`. The parser records a line per paragraph statement; codegen carries a parallel `Compiled.lines` table through constant folding and DCE; the VM wraps run() to annotate the faulting pc; native rt_err grew a third `line` argument and now prints the "runtime error:" prefix itself (parity with the VM). Granularity: statements nested in IF/PERFORM/EVALUATE/AT-END bodies report the enclosing statement's line. Tests: errline.cbl (straight-line), lineloop.cbl (error inside a PERFORM loop).
 - Repo hygiene: MIT LICENSE (Daniel Silverman), README CI badge, negative-test automation in run_tests.sh (every neg/*.cbl must exit non-zero on both backends).
@@ -40,8 +51,6 @@
 - REDEFINES on OCCURS tables (needs per-element alias propagation).
 - Zoned-decimal byte-level REDEFINES semantics (current model converts values).
 - SET with multiple targets (`SET a, b TO n`) and POINTER usage.
-- WASM backend + in-browser playground (compile + run COBOL client-side
-  on the GitHub Pages site).
 - COMP-3 (packed decimal) storage for REDEFINES byte-level parity.
 
 ## Gotchas learned
