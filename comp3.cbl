@@ -1,0 +1,14 @@
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. COMP3TEST.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 A PIC S9(4)V99 USAGE COMP-3 VALUE -5.25.
+       01 B PIC S9(4)V99 USAGE PACKED-DECIMAL.
+       01 C PIC S9(4) USAGE COMP-3.
+       PROCEDURE DIVISION.
+           COMPUTE B = A * 2.
+           DISPLAY B.
+           MOVE B TO C.
+           DISPLAY C.
+           DISPLAY A.
+           STOP RUN.

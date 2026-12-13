@@ -98,6 +98,10 @@ and chained redefinitions are rejected at compile time).
 - `ROUNDED` on `COMPUTE` / `ADD` / `SUBTRACT` / `MULTIPLY` / `DIVIDE`:
   the result is rounded to the receiving field's decimal places (half
   away from zero), e.g. `COMPUTE B = A / 3 ROUNDED` with `B PIC 9(3)`
+- `USAGE COMP-3` / `PACKED-DECIMAL` on numeric items: accepted and
+  validated (alphanumeric items are a compile error). Values are held in
+  the compiler's scaled-numeric form; true packed-byte storage is part of
+  the future byte-level REDEFINES model.
 - `COPY bookname.` — textual inclusion of a `.cpy` copybook (searched in
   the including file's directory, then its `copybooks/` subdir); COPYs
   may nest inside copybooks (max depth 16); keyword is case-insensitive;

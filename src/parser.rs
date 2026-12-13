@@ -253,6 +253,7 @@ impl Parser {
                     occurs: Vec::new(),
                     odo: None,
                     redefines: None,
+                    comp3: false,
                 name: rec_name.clone(),
                 level: 1,
                 alnum: true, // records are flat byte buffers
@@ -593,6 +594,7 @@ impl Parser {
                     occurs: Vec::new(),
                     odo: None,
                     redefines: None,
+                    comp3: false,
                 });
                 continue;
             }
@@ -607,6 +609,7 @@ impl Parser {
             // REDEFINES <name> — this item overlays an earlier one. May
             // appear before or after the PIC clause.
             let mut redefines: Option<String> = None;
+            let mut comp3 = false;
             // USAGE [IS] INDEX — index items are plain numeric here.
             if self.at_word("REDEFINES") {
                 self.eat();
@@ -622,7 +625,13 @@ impl Parser {
                     self.eat();
                 }
                 match self.eat() {
-                    Tok::Word(_) => {} // INDEX / BINARY / ... accepted, ignored
+                    Tok::Word(w) => {
+                        // INDEX / BINARY / ... accepted; COMP-3 / PACKED-DECIMAL
+                        // recorded and validated below
+                        if w == "COMP-3" || w == "COMP3" || w == "PACKED-DECIMAL" || w == "PACKED" {
+                            comp3 = true;
+                        }
+                    }
                     t => return Err(self.perr(format!("bad USAGE clause, found {:?}", t))),
                 }
             }
@@ -723,6 +732,22 @@ impl Parser {
                 }
             }
 
+            // USAGE may also follow the PIC clause directly, before VALUE
+            if self.at_word("USAGE") {
+                self.eat();
+                if self.at_word("IS") {
+                    self.eat();
+                }
+                match self.eat() {
+                    Tok::Word(w) => {
+                        if w == "COMP-3" || w == "COMP3" || w == "PACKED-DECIMAL" || w == "PACKED" {
+                            comp3 = true;
+                        }
+                    }
+                    t => return Err(self.perr(format!("bad USAGE clause, found {:?}", t))),
+                }
+            }
+
             let mut value = None;
             if self.at_word("VALUE") || self.at_word("VALUES") {
                 self.eat();
@@ -796,7 +821,11 @@ impl Parser {
                     self.eat();
                 }
                 match self.eat() {
-                    Tok::Word(_) => {}
+                    Tok::Word(w) => {
+                        if w == "COMP-3" || w == "COMP3" || w == "PACKED-DECIMAL" || w == "PACKED" {
+                            comp3 = true;
+                        }
+                    }
                     t => return Err(self.perr(format!("bad USAGE clause, found {:?}", t))),
                 }
             }
@@ -809,7 +838,11 @@ impl Parser {
                 }
             }
             let len = if alnum { int_digits } else { int_digits + dec_digits };
-            items.push(DataItem { name, level, alnum, int_digits, dec_digits, len, value, cond88: None, occurs, odo, redefines });
+            if comp3 && alnum {
+                return Err(self.perr(
+                    "USAGE COMP-3 requires a numeric PIC — an alphanumeric item cannot be packed".into()));
+            }
+            items.push(DataItem { name, level, alnum, int_digits, dec_digits, len, value, cond88: None, occurs, odo, redefines, comp3 });
             self.eat_dot();
         }
         Ok(items)

@@ -185,6 +185,7 @@ pub struct DataItem {
     pub occurs: Vec<i32>, // OCCURS dimensions (empty = plain item; several = nested table)
     pub odo: Option<String>, // DEPENDING ON var name (None = fixed-length table)
     pub redefines: Option<String>, // REDEFINES <name>: this item overlays that one
+    pub comp3: bool, // USAGE COMP-3 / PACKED-DECIMAL: packed-decimal intent (values still held scaled; byte-level packing is future work)
 }
 
 #[derive(Debug)]

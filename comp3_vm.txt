@@ -1,0 +1,4 @@
+compiled COMP3TEST (3 data items, 1 paragraphs, 13 instructions)
+-0010.50
+-0010
+-0005.25
