@@ -1,0 +1,63 @@
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. CALLTEST.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 A PIC S9(4) VALUE -5.
+       01 B PIC S9(4) VALUE 7.
+       01 C PIC S9(4).
+       01 K PIC 9(4) VALUE 99.
+       01 S PIC X(10) VALUE 'HELLO'.
+       01 U PIC X(10).
+       PROCEDURE DIVISION.
+           CALL 'DOUBLE' USING BY REFERENCE A RETURNING C.
+           DISPLAY 'C1=' C.
+           DISPLAY 'A=' A.
+           CALL 'DOUBLE' USING BY CONTENT A RETURNING C.
+           DISPLAY 'C2=' C.
+           CALL 'ADDUP' USING K, B.
+           DISPLAY 'K=' K.
+           CALL 'CHAIN' USING A RETURNING C.
+           DISPLAY 'C3=' C.
+           CALL 'COPYSTR' USING S RETURNING U.
+           DISPLAY 'U=' U.
+           STOP RUN.
+
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. DOUBLE.
+       DATA DIVISION.
+       LINKAGE SECTION.
+       01 D-IN PIC S9(4).
+       01 D-OUT PIC S9(4).
+       PROCEDURE DIVISION.
+           COMPUTE D-OUT = D-IN * 2.
+           GOBACK.
+
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. ADDUP.
+       DATA DIVISION.
+       LINKAGE SECTION.
+       01 P-X PIC S9(4).
+       01 P-Y PIC S9(4).
+       PROCEDURE DIVISION.
+           ADD P-Y TO P-X.
+           GOBACK.
+
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. CHAIN.
+       DATA DIVISION.
+       LINKAGE SECTION.
+       01 Q-X PIC S9(4).
+       01 Q-Y PIC S9(4).
+       PROCEDURE DIVISION.
+           CALL 'DOUBLE' USING BY REFERENCE Q-X RETURNING Q-Y.
+           GOBACK.
+
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. COPYSTR.
+       DATA DIVISION.
+       LINKAGE SECTION.
+       01 T1 PIC X(10).
+       01 T2 PIC X(10).
+       PROCEDURE DIVISION.
+           MOVE T1 TO T2.
+           GOBACK.

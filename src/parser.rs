@@ -11,7 +11,7 @@ const STMT_KEYWORDS: &[&str] = &[
     "STRING", "UNSTRING", "INTO", "DELIMITED", "TALLYING", "INSPECT",
     "REPLACING", "CONTINUE", "EXIT", "GIVING", "NEXT", "SENTENCE",
     "OPEN", "WRITE", "READ", "CLOSE", "AT", "END", "INPUT", "OUTPUT",
-    "SET",
+    "SET", "CALL", "USING", "RETURNING", "PROGRAM",
 ];
 
 /// Intrinsic functions usable inside COMPUTE expressions.
@@ -79,6 +79,46 @@ impl Parser {
         }
     }
 
+    /// Parse every program unit in the file. A file may hold several
+    /// units, each a complete IDENTIFICATION/DATA/PROCEDURE DIVISION;
+    /// units are separated by `END PROGRAM name.` and/or the next
+    /// `IDENTIFICATION DIVISION`. `parse()` parses one unit.
+    pub fn parse_all(&mut self) -> Result<Vec<Program>, String> {
+        let mut progs = Vec::new();
+        loop {
+            let p = self.parse()?;
+            // consume an optional trailing `END PROGRAM name.`
+            if self.at_unit_end() {
+                self.eat(); // END
+                self.eat(); // PROGRAM
+                if matches!(self.peek(), Tok::Word(_)) {
+                    self.eat(); // name
+                }
+                self.eat_dot();
+            }
+            progs.push(p);
+            let more = match self.peek() {
+                Tok::Eof => false,
+                Tok::Word(w) if w == "IDENTIFICATION" => true,
+                _ => self.at_unit_end(),
+            };
+            if !more {
+                if !matches!(self.peek(), Tok::Eof) {
+                    return Err(self
+                        .perr(format!("unexpected {:?} after end of program", self.peek())));
+                }
+                break;
+            }
+        }
+        Ok(progs)
+    }
+
+    /// True at `END PROGRAM` (the terminator of a program unit).
+    fn at_unit_end(&self) -> bool {
+        self.at_word("END")
+            && matches!(self.peek_at(1), Tok::Word(w) if w == "PROGRAM")
+    }
+
     pub fn parse(&mut self) -> Result<Program, String> {
         // ---- IDENTIFICATION DIVISION ----
         self.eat_word("IDENTIFICATION")?;
@@ -87,8 +127,8 @@ impl Parser {
         let mut program_id = String::from("MAIN");
         loop {
             match self.peek() {
-                Tok::Word(w) if w == "DATA" => break,
-                Tok::Eof => return Err(self.perr("missing DATA DIVISION".into())),
+                Tok::Word(w) if w == "DATA" || w == "PROCEDURE" => break,
+                Tok::Eof => return Err(self.perr("missing PROCEDURE DIVISION".into())),
                 Tok::Word(w) if w == "PROGRAM-ID" || w == "PROGRAM" => {
                     self.eat();
                     self.eat_dot();
@@ -103,32 +143,51 @@ impl Parser {
         }
 
         // ---- DATA DIVISION ----
-        self.eat_word("DATA")?;
-        self.eat_word("DIVISION")?;
-        self.eat_dot();
-        // Sections may appear in either order: standard COBOL puts FILE
-        // SECTION first, but many simple programs only have WORKING-STORAGE.
+        // (optional: a program may consist of just an IDENTIFICATION
+        // DIVISION and a PROCEDURE DIVISION)
         let mut data: Vec<DataItem> = Vec::new();
         let mut files: Vec<FileDecl> = Vec::new();
+        let mut linkage: Vec<String> = Vec::new();
         let mut saw_work = false;
-        while !matches!(self.peek(), Tok::Eof) && !self.at_word("PROCEDURE") {
-            if self.at_word("WORKING-STORAGE") && !saw_work {
-                self.eat(); // WORKING
-                self.eat_word("SECTION")?;
-                self.eat_dot();
-                data.extend(self.parse_working_storage()?);
-                saw_work = true;
-            } else if (self.at_word("FILE") || self.at_word("FD")) && files.is_empty() {
-                if self.at_word("FILE") {
-                    self.eat(); // FILE
+        if !self.at_word("PROCEDURE") {
+            self.eat_word("DATA")?;
+            self.eat_word("DIVISION")?;
+            self.eat_dot();
+            // Sections may appear in either order: standard COBOL puts FILE
+            // SECTION first, but many simple programs only have WORKING-STORAGE.
+                while !matches!(self.peek(), Tok::Eof) && !self.at_word("PROCEDURE") {
+                if self.at_word("WORKING-STORAGE") && !saw_work {
+                    self.eat(); // WORKING
                     self.eat_word("SECTION")?;
                     self.eat_dot();
+                    data.extend(self.parse_working_storage()?);
+                    saw_work = true;
+                } else if self.at_word("LINKAGE") && linkage.is_empty() {
+                    // LINKAGE SECTION: the parameters a CALL ... USING binds.
+                    // Only 01-level items are parameters, in declaration order.
+                    self.eat(); // LINKAGE
+                    self.eat_word("SECTION")?;
+                    self.eat_dot();
+                    let items = self.parse_working_storage()?;
+                    for it in &items {
+                        if it.level == 1 {
+                            linkage.push(it.name.clone());
+                        }
+                    }
+                    data.extend(items);
+                } else if (self.at_word("FILE") || self.at_word("FD")) && files.is_empty() {
+                    if self.at_word("FILE") {
+                        self.eat(); // FILE
+                        self.eat_word("SECTION")?;
+                        self.eat_dot();
+                    }
+                    // Accepts the full "FILE SECTION." header or a bare "FD".
+                    files = self.parse_file_section(&mut data)?;
+                } else {
+                    break;
                 }
-                // Accepts the full "FILE SECTION." header or a bare "FD".
-                files = self.parse_file_section(&mut data)?;
-            } else {
-                break;
             }
+
         }
         // Neither section is strictly required: a program may have only a
         // FILE SECTION, or neither (just PROCEDURE DIVISION).
@@ -139,7 +198,7 @@ impl Parser {
         self.eat_dot();
         let paragraphs = self.parse_procedure()?;
 
-        Ok(Program { program_id, data, files, paragraphs })
+        Ok(Program { program_id, data, files, paragraphs, linkage })
     }
 
     // ---- FILE SECTION ----
@@ -414,6 +473,57 @@ impl Parser {
         Ok(Stmt::Read { file, into, at_end })
     }
 
+    /// `CALL 'name' [USING [BY REFERENCE|BY CONTENT|BY VALUE] arg, ...]
+    ///          [RETURNING field]`
+    fn stmt_call(&mut self) -> Result<Stmt, String> {
+        self.eat(); // CALL
+        let name = match self.eat() {
+            Tok::Word(w) => w,
+            Tok::StrLit(s) => s,
+            t => return Err(self.perr(format!("expected program name after CALL, found {:?}", t))),
+        };
+        let mut args: Vec<(String, Pass)> = Vec::new();
+        if self.at_word("USING") {
+            self.eat();
+            loop {
+                let pass = if self.at_word("BY") {
+                    self.eat();
+                    if self.at_word("REFERENCE") {
+                        self.eat();
+                        Pass::Ref
+                    } else if self.at_word("CONTENT") || self.at_word("VALUE") {
+                        self.eat();
+                        Pass::Content
+                    } else {
+                        return Err(self.perr(
+                            "expected REFERENCE, CONTENT or VALUE after BY".into()));
+                    }
+                } else {
+                    Pass::Ref
+                };
+                let a = match self.eat() {
+                    Tok::Word(w) => w,
+                    t => return Err(self.perr(format!("expected argument name, found {:?}", t))),
+                };
+                args.push((a, pass));
+                if matches!(self.peek(), Tok::Comma) {
+                    self.eat();
+                    continue;
+                }
+                break;
+            }
+        }
+        let mut returning = None;
+        if self.at_word("RETURNING") {
+            self.eat();
+            returning = Some(match self.eat() {
+                Tok::Word(w) => w,
+                t => return Err(self.perr(format!("expected field name after RETURNING, found {:?}", t))),
+            });
+        }
+        Ok(Stmt::Call { name, args, returning })
+    }
+
     fn stmt_close(&mut self) -> Result<Stmt, String> {
         self.eat(); // CLOSE
         let file = match self.eat() {
@@ -430,6 +540,8 @@ impl Parser {
             && !self.at_word("FILE")
             && !self.at_word("FD")
             && !self.at_word("WORKING-STORAGE")
+            && !self.at_word("LINKAGE")
+            && !self.at_word("IDENTIFICATION")
         {
             if matches!(self.peek(), Tok::Dot) {
                 self.eat();
@@ -621,10 +733,17 @@ impl Parser {
                     self.eat();
                     value = Some(Item::Num(0));
                 } else {
+                    let neg = if matches!(self.peek(), Tok::Op(o) if o == "-") {
+                        self.eat();
+                        true
+                    } else {
+                        false
+                    };
                     match self.eat() {
                         Tok::StrLit(s) => value = Some(Item::Str(s)),
-                        Tok::Num(n) => value = Some(Item::Num(n * 100)),
-                        Tok::Dec(v) => value = Some(Item::Num(v)),
+                        Tok::Num(n) => value =
+                            Some(Item::Num(if neg { -n * 100 } else { n * 100 })),
+                        Tok::Dec(v) => value = Some(Item::Num(if neg { -v } else { v })),
                         Tok::Word(w) => value = Some(Item::Var(w)),
                         t => return Err(self.perr(format!("bad VALUE clause, found {:?}", t))),
                     }
@@ -703,6 +822,16 @@ impl Parser {
         let mut cur_lines: Vec<u32> = Vec::new();
 
         while !matches!(self.peek(), Tok::Eof) {
+            // Unit boundaries end this procedure division: an explicit
+            // `END PROGRAM name.` or the start of the next program unit.
+            if self.at_unit_end() {
+                break;
+            }
+            if self.at_word("IDENTIFICATION")
+                && matches!(self.peek_at(1), Tok::Word(w) if w == "DIVISION")
+            {
+                break;
+            }
             // paragraph header: non-keyword word followed by '.'
             if let Tok::Word(w) = self.peek() {
                 let is_kw = STMT_KEYWORDS.contains(&w.as_str());
@@ -782,6 +911,7 @@ impl Parser {
                 }
             }
             "GOBACK" => { self.eat(); Ok(Stmt::GoBack) }
+            "CALL" => self.stmt_call(),
             "STOP" => { self.eat(); self.eat_word("RUN")?; Ok(Stmt::StopRun) }
             "OPEN" => self.stmt_open(),
             "WRITE" => self.stmt_write(),

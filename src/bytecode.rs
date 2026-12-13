@@ -71,6 +71,25 @@ pub enum Ins {
     /// alphanumeric views as the declarations require. Used to keep REDEFINES
     /// overlays in sync after either alias is stored to.
     AliasCopy { src: usize, dst: usize },
+    /// Static call to another program unit in the same file. `target` is
+    /// the first instruction of the callee (resolved at link time); `binds`
+    /// pair caller slots with the callee's LINKAGE slots, positionally.
+    /// Copy-in happens here; copy-back (for by-reference binds) happens at
+    /// the matching Ret, which finds the binds via the shadow call frame.
+    CallUnit { target: usize, binds: Vec<CallBind> },
+}
+
+/// One CALL ... USING argument binding: caller slot `src`, callee LINKAGE
+/// slot `dst`. `bytes` = copy as a byte string of `len` characters instead
+/// of an 8-byte numeric; `writeback` = BY REFERENCE (copy back on return)
+/// vs BY CONTENT / BY VALUE (copy in only).
+#[derive(Debug, Clone)]
+pub struct CallBind {
+    pub src: usize,
+    pub dst: usize,
+    pub bytes: bool,
+    pub len: i64,
+    pub writeback: bool,
 }
 
 /// Sentinel for "this FD has no STATUS area".
@@ -130,10 +149,17 @@ pub struct Compiled {
 }
 
 #[derive(Debug, Clone)]
-enum Target { Label(usize), Para(String) }
+enum Target { Label(usize), Para(String), Unit(usize) }
 
 struct CG {
     pub strs: Vec<String>,
+    /// PROGRAM-ID of every unit in the file (for CALL name resolution).
+    unit_ids: Vec<String>,
+    /// LINKAGE parameter slots of every unit, in declaration order.
+    unit_linkage: Vec<Vec<usize>>,
+    /// true while codegenning the entry unit: GOBACK there ends the run,
+    /// in any other unit it returns to the caller
+    in_entry: bool,
     var_index: HashMap<String, usize>,
     groups: HashMap<String, (usize, usize, usize, Vec<usize>)>, // OCCURS name -> (base var id, total count, dep var, dims)
     cond_index: HashMap<String, usize>,
@@ -154,7 +180,7 @@ struct CG {
     cur_par: usize,
     next_label: usize,
     // completed paragraphs: (ins, lines, fixups)
-    done: Vec<(Vec<Ins>, Vec<u32>, Vec<(usize, usize, Target)>)>, // fixup: (par, local, target)
+    done: Vec<(Vec<Ins>, Vec<u32>, Vec<(usize, Target)>)>, // fixup: (par, local, target)
 }
 
 impl CG {
@@ -509,7 +535,18 @@ impl CG {
 
     fn gen_stmt(&mut self, s: &Stmt) -> Result<(), String> {
         match s {
-            Stmt::GoBack | Stmt::StopRun => self.emit(Ins::Halt),
+            Stmt::StopRun => self.emit(Ins::Halt),
+
+            Stmt::GoBack => {
+                // GOBACK ends the run in the entry unit; in a called unit
+                // it returns to the caller (the paragraph's trailing Ret
+                // copies BY REFERENCE arguments back first).
+                if self.in_entry {
+                    self.emit(Ins::Halt);
+                } else {
+                    self.emit(Ins::Ret);
+                }
+            }
 
             Stmt::Display(items) => {
                 for it in items {
@@ -835,6 +872,60 @@ impl CG {
                 }
             }
 
+            Stmt::Call { name, args, returning } => {
+                let tu = self
+                    .unit_ids
+                    .iter()
+                    .position(|id| id.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| {
+                        format!("CALL '{}': no such program in this file", name)
+                    })?;
+                let callee: Vec<usize> = self.unit_linkage[tu].clone();
+                let mut pairs: Vec<(String, bool)> =
+                    args.iter().map(|(a, p)| (a.clone(), matches!(p, Pass::Ref))).collect();
+                if let Some(r) = returning {
+                    pairs.push((r.clone(), true));
+                }
+                if pairs.len() != callee.len() {
+                    return Err(format!(
+                        "CALL '{}': program declares {} LINKAGE parameter(s) \
+                         but {} argument(s) given",
+                        name,
+                        callee.len(),
+                        pairs.len()
+                    ));
+                }
+                let mut binds = Vec::new();
+                for (k, ((aname, wb), &cslot)) in pairs.iter().zip(callee.iter()).enumerate() {
+                    let aslot = *self.var_index.get(aname.as_str()).ok_or_else(|| {
+                        format!("CALL '{}': undefined argument '{}'", name, aname)
+                    })?;
+                    let (ad, cd) = (&self.var_decls[aslot], &self.var_decls[cslot]);
+                    if ad.alnum != cd.alnum {
+                        return Err(format!(
+                            "CALL '{}': argument {} ('{}') is {} but the \
+                             callee's LINKAGE parameter is {} — \
+                             numeric/alphanumeric mismatch",
+                            name,
+                            k + 1,
+                            aname,
+                            if ad.alnum { "alphanumeric" } else { "numeric" },
+                            if cd.alnum { "alphanumeric" } else { "numeric" }
+                        ));
+                    }
+                    binds.push(CallBind {
+                        src: aslot,
+                        dst: cslot,
+                        bytes: ad.alnum,
+                        len: if ad.alnum { ad.len.min(cd.len) as i64 } else { 0 },
+                        writeback: *wb,
+                    });
+                }
+                let idx = self.here();
+                self.emit(Ins::CallUnit { target: usize::MAX, binds });
+                self.fixups.push((idx, Target::Unit(tu)));
+            }
+
             Stmt::GoTo(p) => self.jmp(Target::Para(p.clone())),
 
             Stmt::PerformPara(p) => self.jmp_op(Ins::Call, Target::Para(p.clone())),
@@ -964,10 +1055,11 @@ fn fold_constants(ins: &mut Vec<Ins>, lines: &mut Vec<u32>) {
     }
     *lines = nl;
     *ins = out;
-    // remap instruction-index operands (jumps and paragraph calls)
+    // remap instruction-index operands (jumps, paragraph and unit calls)
     for j in ins.iter_mut() {
         let t = match *j {
             Ins::Jmp(t) | Ins::JmpT(t) | Ins::JmpF(t) | Ins::Call(t) => t,
+            Ins::CallUnit { target, .. } => target,
             _ => continue,
         };
         let nt = map.get(t).copied().unwrap_or(t);
@@ -976,107 +1068,214 @@ fn fold_constants(ins: &mut Vec<Ins>, lines: &mut Vec<u32>) {
             Ins::JmpT(_) => *j = Ins::JmpT(nt),
             Ins::JmpF(_) => *j = Ins::JmpF(nt),
             Ins::Call(_) => *j = Ins::Call(nt),
+            Ins::CallUnit { binds, .. } => {
+                let b = binds.clone();
+                *j = Ins::CallUnit { target: nt, binds: b };
+            }
             _ => {}
         }
     }
 }
 
 pub fn compile(prog: &Program) -> Result<Compiled, String> {
-    let mut var_decls: Vec<VarDecl> = Vec::new();
-    let mut var_index: HashMap<String, usize> = HashMap::new();
-    let mut groups: HashMap<String, (usize, usize, usize, Vec<usize>)> = HashMap::new();
-    for d in &prog.data {
-        if d.cond88.is_some() {
-            continue; // 88-level condition names are not variables
-        }
-        let dep = match &d.odo {
-            Some(n) => *var_index
-                .get(n.as_str())
-                .ok_or_else(|| format!("DEPENDING ON '{}' is not a defined variable", n))?,
-            None => usize::MAX,
-        };
-        let dims: Vec<usize> = d.occurs.iter().map(|n| *n as usize).collect();
-        let n: usize = if dims.is_empty() { 1 } else { dims.iter().product() };
-        if n > 1 {
-            groups.insert(d.name.clone(), (var_decls.len(), n, dep, dims));
-        }
-        for k in 0..n {
-            if k == 0 {
-                var_index.insert(d.name.clone(), var_decls.len());
-            }
-            var_decls.push(VarDecl {
-                name: d.name.clone(),
-                alnum: d.alnum,
-                int_digits: d.int_digits,
-                dec_digits: d.dec_digits,
-                len: d.len,
-                init: if k == 0 { d.value.clone() } else { None },
-                link: None,
-            });
-        }
-        // REDEFINES: link this item's slot with the original's. Both keep
-        // their own slot; every store to either side propagates through an
-        // AliasCopy instruction (see CG::emit_store).
-        if let Some(orig) = &d.redefines {
-            if !d.occurs.is_empty() || d.odo.is_some() {
-                return Err(format!(
-                    "REDEFINES '{}': cannot combine with OCCURS", d.name));
-            }
-            if groups.contains_key(orig) {
-                return Err(format!(
-                    "REDEFINES '{}': '{}' is an OCCURS table (overlaying tables not supported)",
-                    d.name, orig));
-            }
-            let os = *var_index.get(orig.as_str()).ok_or_else(|| {
-                format!("REDEFINES '{}': '{}' is not a defined data item", d.name, orig)
-            })?;
-            if var_decls[os].link.is_some() {
-                return Err(format!(
-                    "REDEFINES '{}': '{}' is itself a REDEFINES (chaining not supported)",
-                    d.name, orig));
-            }
-            let ns = *var_index.get(d.name.as_str()).ok_or_else(|| {
-                format!("REDEFINES '{}': internal error resolving own slot", d.name)
-            })?;
-            var_decls[os].link = Some(ns);
-            var_decls[ns].link = Some(os);
-        }
+    compile_units(std::slice::from_ref(prog), 0)
+}
+
+/// Compile every program unit in one source file into a single flat
+/// instruction stream. `entry` selects the unit that starts execution
+/// (normally the one whose PROGRAM-ID matches the file name); it is laid
+/// out first, followed by the remaining units in file order. Each non-final
+/// unit ends with a `Halt` barrier so that falling off the end of one unit
+/// can never run into the next unit's code.
+///
+/// Name scopes are per unit: WORKING-STORAGE/LINKAGE items, paragraphs,
+/// OCCURS tables, 88-level condition names and FDs resolve only inside
+/// their own unit, so two units may reuse names freely. `CALL 'name'`
+/// binds positionally to the callee's LINKAGE SECTION parameters.
+pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String> {
+    if progs.is_empty() {
+        return Err("no program unit in source".into());
     }
-    let mut para_map: HashMap<String, usize> = HashMap::new();
-    for (i, (name, _, _)) in prog.paragraphs.iter().enumerate() {
-        para_map.insert(name.clone(), i);
+    if entry >= progs.len() {
+        return Err("entry program out of range".into());
+    }
+    let mut order: Vec<usize> = vec![entry];
+    for i in 0..progs.len() {
+        if i != entry {
+            order.push(i);
+        }
     }
 
-    let mut file_index: HashMap<String, usize> = HashMap::new();
-    let mut rec_file: HashMap<String, usize> = HashMap::new();
-    let mut file_status: HashMap<usize, usize> = HashMap::new();
-    for (i, f) in prog.files.iter().enumerate() {
-        file_index.insert(f.name.clone(), i);
-        rec_file.insert(f.record.clone(), i);
-        if let Some(sname) = &f.status {
-            let slot = *var_index.get(sname.as_str()).ok_or_else(|| {
-                format!("FILE STATUS '{}' of file '{}' is not a declared data item",
-                        sname, f.name)
-            })?;
-            file_status.insert(i, slot);
+    // ---- pass 1: one flat variable table across all units ----
+    let mut var_decls: Vec<VarDecl> = Vec::new();
+    let mut unit_var: Vec<HashMap<String, usize>> = Vec::new();
+    let mut unit_groups: Vec<HashMap<String, (usize, usize, usize, Vec<usize>)>> = Vec::new();
+    let mut unit_linkage: Vec<Vec<usize>> = Vec::new();
+    for prog in progs {
+        let mut var_index: HashMap<String, usize> = HashMap::new();
+        let mut groups: HashMap<String, (usize, usize, usize, Vec<usize>)> = HashMap::new();
+        for d in &prog.data {
+            if d.cond88.is_some() {
+                continue; // 88-level condition names are not variables
+            }
+            let dep = match &d.odo {
+                Some(n) => *var_index
+                    .get(n.as_str())
+                    .ok_or_else(|| format!("DEPENDING ON '{}' is not a defined variable", n))?,
+                None => usize::MAX,
+            };
+            let dims: Vec<usize> = d.occurs.iter().map(|n| *n as usize).collect();
+            let n: usize = if dims.is_empty() { 1 } else { dims.iter().product() };
+            if n > 1 {
+                groups.insert(d.name.clone(), (var_decls.len(), n, dep, dims));
+            }
+            for k in 0..n {
+                if k == 0 {
+                    var_index.insert(d.name.clone(), var_decls.len());
+                }
+                var_decls.push(VarDecl {
+                    name: d.name.clone(),
+                    alnum: d.alnum,
+                    int_digits: d.int_digits,
+                    dec_digits: d.dec_digits,
+                    len: d.len,
+                    init: if k == 0 { d.value.clone() } else { None },
+                    link: None,
+                });
+            }
+            // REDEFINES: link this item's slot with the original's, within
+            // the unit (cross-unit overlays are not a thing).
+            if let Some(orig) = &d.redefines {
+                if !d.occurs.is_empty() || d.odo.is_some() {
+                    return Err(format!(
+                        "REDEFINES '{}': cannot combine with OCCURS", d.name));
+                }
+                if groups.contains_key(orig) {
+                    return Err(format!(
+                        "REDEFINES '{}': '{}' is an OCCURS table (overlaying tables not supported)",
+                        d.name, orig));
+                }
+                let os = *var_index.get(orig.as_str()).ok_or_else(|| {
+                    format!("REDEFINES '{}': '{}' is not a defined data item", d.name, orig)
+                })?;
+                if var_decls[os].link.is_some() {
+                    return Err(format!(
+                        "REDEFINES '{}': '{}' is itself a REDEFINES (chaining not supported)",
+                        d.name, orig));
+                }
+                let ns = *var_index.get(d.name.as_str()).ok_or_else(|| {
+                    format!("REDEFINES '{}': internal error resolving own slot", d.name)
+                })?;
+                var_decls[os].link = Some(ns);
+                var_decls[ns].link = Some(os);
+            }
         }
+        let mut link_slots = Vec::new();
+        for n in &prog.linkage {
+            let s = *var_index.get(n.as_str()).ok_or_else(|| {
+                format!("LINKAGE parameter '{}' is not a defined data item", n)
+            })?;
+            link_slots.push(s);
+        }
+        unit_var.push(var_index);
+        unit_groups.push(groups);
+        unit_linkage.push(link_slots);
+    }
+
+    // ---- pass 2: file table (global slots, per-unit name maps) ----
+    let mut unit_file_index: Vec<HashMap<String, usize>> = Vec::new();
+    let mut unit_rec_file: Vec<HashMap<String, usize>> = Vec::new();
+    let mut file_status: HashMap<usize, usize> = HashMap::new();
+    let mut file_slot = 0usize;
+    for (u, prog) in progs.iter().enumerate() {
+        let mut fi: HashMap<String, usize> = HashMap::new();
+        let mut rf: HashMap<String, usize> = HashMap::new();
+        for f in &prog.files {
+            fi.insert(f.name.clone(), file_slot);
+            rf.insert(f.record.clone(), file_slot);
+            if let Some(sname) = &f.status {
+                let slot = *unit_var[u].get(sname.as_str()).ok_or_else(|| {
+                    format!("FILE STATUS '{}' of file '{}' is not a declared data item",
+                            sname, f.name)
+                })?;
+                file_status.insert(file_slot, slot);
+            }
+            file_slot += 1;
+        }
+        unit_file_index.push(fi);
+        unit_rec_file.push(rf);
+    }
+
+    // ---- pass 3: 88-level condition names (per-unit index, global defs) ----
+    let mut strs0: Vec<String> = vec![
+        "subscript out of range".to_string(),
+        "division by zero".to_string(),
+        "type mismatch in comparison".to_string(),
+        "type mismatch in function".to_string(),
+    ];
+    let mut cond88_defs: Vec<Cond88Def> = Vec::new();
+    let mut unit_cond: Vec<HashMap<String, usize>> = Vec::new();
+    for (u, prog) in progs.iter().enumerate() {
+        let mut ci: HashMap<String, usize> = HashMap::new();
+        let mut last_plain: Option<String> = None;
+        for d in &prog.data {
+            match &d.cond88 {
+                Some(spec) => {
+                    let parent_name = last_plain.as_ref().ok_or_else(|| {
+                        format!("88-level '{}' has no parent data item", d.name)
+                    })?;
+                    let parent = *unit_var[u].get(parent_name.as_str()).ok_or_else(|| {
+                        format!("88-level '{}' parent '{}' is not a variable", d.name, parent_name)
+                    })?;
+                    let (any, lo, hi, sval) = if spec.any {
+                        (true, 0, 0, None)
+                    } else if let Some(s) = &spec.sval {
+                        let idx = strs0.len();
+                        strs0.push(s.clone());
+                        (false, 0, 0, Some(idx))
+                    } else {
+                        (false, spec.lo.unwrap_or(0), spec.hi.unwrap_or(0), None)
+                    };
+                    ci.insert(d.name.clone(), cond88_defs.len());
+                    cond88_defs.push(Cond88Def { parent, any, lo, hi, sval });
+                }
+                None => last_plain = Some(d.name.clone()),
+            }
+        }
+        unit_cond.push(ci);
+    }
+
+    // ---- pass 4: paragraph indices (global) and per-unit para maps ----
+    let mut unit_paras: Vec<Vec<usize>> = Vec::new();
+    let mut unit_para_map: Vec<HashMap<String, usize>> = Vec::new();
+    let mut unit_of_par: Vec<usize> = Vec::new();
+    let mut total_paras = 0usize;
+    for (u, prog) in progs.iter().enumerate() {
+        let mut pm: HashMap<String, usize> = HashMap::new();
+        let mut gpis: Vec<usize> = Vec::new();
+        for (name, _, _) in &prog.paragraphs {
+            pm.insert(name.clone(), total_paras);
+            gpis.push(total_paras);
+            unit_of_par.push(u);
+            total_paras += 1;
+        }
+        unit_paras.push(gpis);
+        unit_para_map.push(pm);
     }
 
     let mut cg = CG {
-        strs: vec![
-            "subscript out of range".to_string(),
-            "division by zero".to_string(),
-            "type mismatch in comparison".to_string(),
-            "type mismatch in function".to_string(),
-        ],
-        var_index,
-        groups,
+        strs: strs0,
+        unit_ids: progs.iter().map(|p| p.program_id.clone()).collect(),
+        unit_linkage: unit_linkage.clone(),
+        in_entry: true,
+        var_index: HashMap::new(),
+        groups: HashMap::new(),
         cond_index: HashMap::new(),
-        cond88_defs: Vec::new(),
+        cond88_defs,
         var_decls,
-        para_map,
-        file_index,
-        rec_file,
+        para_map: HashMap::new(),
+        file_index: HashMap::new(),
+        rec_file: HashMap::new(),
         file_status,
         ins: Vec::new(),
         lines: Vec::new(),
@@ -1088,78 +1287,79 @@ pub fn compile(prog: &Program) -> Result<Compiled, String> {
         done: Vec::new(),
     };
 
-    // resolve 88-level condition names: parent = nearest preceding non-88 item
-    let mut last_plain: Option<String> = None;
-    for d in &prog.data {
-        match &d.cond88 {
-            Some(spec) => {
-                let parent_name = last_plain.as_ref().ok_or_else(|| {
-                    format!("88-level '{}' has no parent data item", d.name)
-                })?;
-                let parent = cg.var_index.get(parent_name).copied().ok_or_else(|| {
-                    format!("88-level '{}' parent '{}' is not a variable", d.name, parent_name)
-                })?;
-                let (any, lo, hi, sval) = if spec.any {
-                    (true, 0, 0, None)
-                } else if let Some(s) = &spec.sval {
-                    let idx = cg.strs.len();
-                    cg.strs.push(s.clone());
-                    (false, 0, 0, Some(idx))
-                } else {
-                    (false, spec.lo.unwrap_or(0), spec.hi.unwrap_or(0), None)
-                };
-                cg.cond_index.insert(d.name.clone(), cg.cond88_defs.len());
-                cg.cond88_defs.push(Cond88Def { parent, any, lo, hi, sval });
-            }
-            None => last_plain = Some(d.name.clone()),
+    // ---- pass 5: codegen each unit under its own name scopes ----
+    for u in 0..progs.len() {
+        cg.in_entry = u == entry;
+        cg.var_index = unit_var[u].clone();
+        cg.groups = unit_groups[u].clone();
+        cg.para_map = unit_para_map[u].clone();
+        cg.cond_index = unit_cond[u].clone();
+        cg.file_index = unit_file_index[u].clone();
+        cg.rec_file = unit_rec_file[u].clone();
+        for (k, (name, body, body_lines)) in progs[u].paragraphs.iter().enumerate() {
+            let gpi = unit_paras[u][k];
+            cg.cur_par = gpi;
+            cg.ins = Vec::new();
+            cg.lines = Vec::new();
+            cg.fixups = Vec::new();
+            cg.cur_line = body_lines.first().copied().unwrap_or(1);
+            cg.gen_stmts(body, body_lines)?;
+            cg.emit(Ins::Ret);
+            let fixups_local: Vec<(usize, Target)> =
+                cg.fixups.iter().map(|(i, t)| (*i, t.clone())).collect();
+            let chunk_ins = std::mem::take(&mut cg.ins);
+            let chunk_lines = std::mem::take(&mut cg.lines);
+            cg.done.push((chunk_ins, chunk_lines, fixups_local));
+            let _ = name;
         }
     }
 
-    for (pi, (_, body, body_lines)) in prog.paragraphs.iter().enumerate() {
-        cg.cur_par = pi;
-        cg.ins = Vec::new();
-        cg.lines = Vec::new();
-        cg.fixups = Vec::new();
-        cg.cur_line = body_lines.first().copied().unwrap_or(1);
-        cg.gen_stmts(body, body_lines)?;
-        cg.emit(Ins::Ret);
-        let fixups_with_par: Vec<(usize, usize, Target)> =
-            cg.fixups.iter().map(|(i, t)| (pi, *i, t.clone())).collect();
-        let chunk_ins = std::mem::take(&mut cg.ins);
-        let chunk_lines = std::mem::take(&mut cg.lines);
-        cg.done.push((chunk_ins, chunk_lines, fixups_with_par));
-    }
-
-    // layout
+    // ---- layout: entry unit first; Halt barrier between units ----
     let mut ins: Vec<Ins> = Vec::new();
     let mut lines: Vec<u32> = Vec::new();
-    let mut bases = Vec::new();
-    for (para_ins, para_lines, _) in &cg.done {
-        bases.push(ins.len());
-        ins.extend(para_ins.iter().cloned());
-        lines.extend(para_lines.iter().copied());
+    let mut par_base = vec![0usize; total_paras];
+    let mut unit_base = vec![0usize; progs.len()];
+    for (ui, &u) in order.iter().enumerate() {
+        unit_base[u] = ins.len();
+        for &gpi in &unit_paras[u] {
+            par_base[gpi] = ins.len();
+            let (ci, cl, _) = &cg.done[gpi];
+            ins.extend(ci.iter().cloned());
+            lines.extend(cl.iter().copied());
+        }
+        if ui + 1 < order.len() {
+            // barrier: a unit that falls off its end halts cleanly instead
+            // of running into the next unit's first paragraph
+            ins.push(Ins::Halt);
+            lines.push(0);
+        }
     }
 
-    // resolve fixups
-    for (pi, local, target) in cg.done.iter().flat_map(|(_, _, f)| f.iter().cloned()) {
-        let abs = bases[pi] + local;
-        let tgt = match &target {
-            Target::Label(l) => match cg.label_defs.get(l) {
-                Some((lp, pos)) => bases[*lp] + *pos,
-                None => return Err(format!("internal: unresolved label {}", l)),
-            },
-            Target::Para(name) => match cg.para_map.get(name) {
-                Some(p) => bases[*p],
-                None => return Err(format!("undefined paragraph '{}'", name)),
-            },
-        };
-        ins[abs] = match &ins[abs] {
-            Ins::Jmp(_) => Ins::Jmp(tgt),
-            Ins::JmpT(_) => Ins::JmpT(tgt),
-            Ins::JmpF(_) => Ins::JmpF(tgt),
-            Ins::Call(_) => Ins::Call(tgt),
-            _ => return Err("internal: bad fixup slot".into()),
-        };
+    // ---- resolve fixups ----
+    for gpi in 0..total_paras {
+        let unit = unit_of_par[gpi];
+        for (local, target) in cg.done[gpi].2.iter() {
+            let abs = par_base[gpi] + *local;
+            let tgt = match target {
+                Target::Label(l) => match cg.label_defs.get(l) {
+                    Some((lp, pos)) => par_base[*lp] + *pos,
+                    None => return Err(format!("internal: unresolved label {}", l)),
+                },
+                Target::Para(name) => match unit_para_map[unit].get(name.as_str()) {
+                    Some(p) => par_base[*p],
+                    None => return Err(format!("undefined paragraph '{}'", name)),
+                },
+                Target::Unit(u2) => unit_base[*u2],
+            };
+            ins[abs] = match &ins[abs] {
+                Ins::Jmp(_) => Ins::Jmp(tgt),
+                Ins::JmpT(_) => Ins::JmpT(tgt),
+                Ins::JmpF(_) => Ins::JmpF(tgt),
+                Ins::Call(_) => Ins::Call(tgt),
+                Ins::CallUnit { binds, .. } => Ins::CallUnit { target: tgt, binds: binds.clone() },
+                _ => return Err("internal: bad fixup slot".into()),
+            };
+        }
     }
 
     // optimization: constant folding (semantics-preserving)
@@ -1186,6 +1386,7 @@ fn dce(ins: &mut Vec<Ins>, lines: &mut Vec<u32>) {
             Ins::Jmp(t) => vec![*t],
             Ins::JmpT(t) | Ins::JmpF(t) => vec![pc + 1, *t],
             Ins::Call(t) => vec![pc + 1, *t],
+            Ins::CallUnit { target, .. } => vec![pc + 1, *target],
             Ins::Halt | Ins::Raise(_) => vec![],
             _ => vec![pc + 1],
         };
@@ -1209,6 +1410,7 @@ fn dce(ins: &mut Vec<Ins>, lines: &mut Vec<u32>) {
     for it in out.iter_mut() {
         match it {
             Ins::Jmp(t) | Ins::JmpT(t) | Ins::JmpF(t) | Ins::Call(t) => *t = map[*t],
+            Ins::CallUnit { target, .. } => *target = map[*target],
             _ => {}
         }
     }
@@ -1244,6 +1446,15 @@ pub fn disasm(comp: &Compiled) {
             Ins::FnMax => println!("FNMAX"),
             Ins::FnMin => println!("FNMIN"),
             Ins::Call(t) => println!("CALL {}", t),
+            Ins::CallUnit { target, binds } => {
+                println!("CALLUNIT {} ({} binds)", target, binds.len());
+                for b in binds {
+                    println!("        bind {} -> {} {}{}",
+                        b.src, b.dst,
+                        if b.bytes { format!("bytes({}) ", b.len) } else { String::new() },
+                        if b.writeback { "byref" } else { "bycontent" });
+                }
+            }
             Ins::Ret => println!("RET"),
             Ins::DisplayVar(i) => println!("DISPV {}", comp.vars[*i].name),
             Ins::DisplayVarS(b, c, _dep) => println!("DISPVS {}[1..{}]", comp.vars[*b].name, c),

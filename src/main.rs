@@ -15,7 +15,7 @@ mod vm;
 use std::env;
 use std::path::Path;
 
-use crate::bytecode::{compile, disasm};
+use crate::bytecode::{compile_units, disasm};
 use crate::lexer::Lexer;
 use crate::parser::Parser;
 use crate::vm::VM;
@@ -155,14 +155,25 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let prog = match Parser::new(toks, lines).parse() {
+    let progs = match Parser::new(toks, lines).parse_all() {
         Ok(p) => p,
         Err(e) => {
             eprintln!("parse error: {}", e);
             std::process::exit(1);
         }
     };
-    let comp = match compile(&prog) {
+    // Entry unit: the one whose PROGRAM-ID matches the file name (without
+    // extension, case-insensitive); otherwise the first unit in the file.
+    let stem = Path::new(&path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_uppercase())
+        .unwrap_or_default();
+    let entry = progs
+        .iter()
+        .position(|p| p.program_id.eq_ignore_ascii_case(&stem))
+        .unwrap_or(0);
+    let comp = match compile_units(&progs, entry) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("codegen error: {}", e);
@@ -170,13 +181,26 @@ fn main() {
         }
     };
 
-    eprintln!(
-        "compiled {} ({} data items, {} paragraphs, {} instructions)",
-        prog.program_id,
-        prog.data.len(),
-        prog.paragraphs.len(),
-        comp.ins.len()
-    );
+    let n_data: usize = progs.iter().map(|p| p.data.len()).sum();
+    let n_paras: usize = progs.iter().map(|p| p.paragraphs.len()).sum();
+    if progs.len() == 1 {
+        eprintln!(
+            "compiled {} ({} data items, {} paragraphs, {} instructions)",
+            progs[entry].program_id,
+            n_data,
+            n_paras,
+            comp.ins.len()
+        );
+    } else {
+        eprintln!(
+            "compiled {} ({} data items, {} paragraphs, {} programs, {} instructions)",
+            progs[entry].program_id,
+            n_data,
+            n_paras,
+            progs.len(),
+            comp.ins.len()
+        );
+    }
 
     if asm {
         disasm(&comp);

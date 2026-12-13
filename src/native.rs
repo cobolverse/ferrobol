@@ -52,6 +52,7 @@ const HELPERS: &[(&str, &[ir::Type], Option<ir::Type>)] = &[
     ("rt_trim_len",     &[I64, I64], Some(I64)),
     ("rt_cat_part",     &[I64, I64, I64, I64, I64, I64, I64, I64], Some(I64)),
     ("rt_err",          &[I64, I64, I64], None),
+    ("rt_bind_copy",    &[I64, I64], None),
 ];
 
 struct Nat {
@@ -872,6 +873,61 @@ impl Nat {
                 cx.call("rt_copy", &[cx.iadd(dst, off), src, m]);
                 cx.retn(cx.iadd(off, m));
             })?;
+
+        // rt_bind_copy(block, mode) — CALL argument copy engine.
+        // `block` points at a site block: [count i64] followed by count
+        // 32-byte entries (src_off, dst_off, len, flags); flags bit0 =
+        // byte-string copy, bit1 = writeback. mode 0 = copy-in (every
+        // bind, src -> dst); mode 1 = copy-back (writeback binds only,
+        // dst -> src). Offsets are relative to the `vars` global.
+        let sig = self.sig_of("rt_bind_copy");
+        self.build_fn("rt_bind_copy", Linkage::Local, &sig,
+            &["vars"],
+            &[("rt_copy", self.fids["rt_copy"])],
+            &|cx: &mut Cx| {
+                let block = cx.param(0);
+                let mode = cx.param(1);
+                let count = cx.ld(block, 0);
+                let i = cx.var(); cx.dvar(i, cx.c(0));
+                let outer = cx.blk(); let cont = cx.blk();
+                let done = cx.blk(); let next = cx.blk();
+                cx.br(outer);
+                cx.at(outer);
+                let iv = cx.uvar(i);
+                cx.brif(cx.icmp(IntCC::SignedLessThan, iv, count), cont, done);
+                cx.at(cont);
+                let e = cx.iadd(cx.iadd(block, cx.c(8)),
+                                cx.imul(cx.uvar(i), cx.c(32)));
+                let src = cx.ld(e, 0);
+                let dst = cx.ld(e, 8);
+                let len = cx.ld(e, 16);
+                let flags = cx.ld(e, 24);
+                let mode1 = cx.icmp(IntCC::Equal, mode, cx.c(1));
+                let from = cx.sel(mode1, dst, src);
+                let to = cx.sel(mode1, src, dst);
+                let wb = cx.icmp(IntCC::NotEqual,
+                                 cx.band(flags, cx.c(2)), cx.c(0));
+                let act = cx.bor(cx.icmp(IntCC::Equal, mode, cx.c(0)), wb);
+                let actb = cx.blk(); let numb = cx.blk();
+                cx.brif(act, actb, next);
+                cx.at(actb);
+                let isb = cx.icmp(IntCC::NotEqual,
+                                  cx.band(flags, cx.c(1)), cx.c(0));
+                let bytesb = cx.blk();
+                cx.brif(isb, bytesb, numb);
+                cx.at(bytesb);
+                cx.call("rt_copy", &[to, from, len]);
+                cx.br(next);
+                cx.at(numb);
+                let v = cx.ld(from, 0);
+                cx.st(to, 0, v);
+                cx.br(next);
+                cx.at(next);
+                cx.dvar(i, cx.iadd(cx.uvar(i), cx.c(1)));
+                cx.br(outer);
+                cx.at(done);
+                cx.ret();
+            })?;
         Ok(())
     }
 }
@@ -1025,7 +1081,7 @@ impl Nat {
         self.def_zeroinit("scratch", 65536)?;
         self.def_zeroinit("tmpbuf", 256)?;
         self.def_zeroinit("fmtbuf", 512)?;
-        self.def_zeroinit("callstack", 8 * 8192)?;
+        self.def_zeroinit("callstack", 16 * 8192)?;
         self.def_zeroinit("sp", 8)?;
         let mut pow10: Vec<u8> = Vec::new();
         for i in 0..19 { pow10.extend_from_slice(&10i64.pow(i as u32).to_le_bytes()); }
@@ -1037,6 +1093,34 @@ impl Nat {
         self.def_data("errmid", Linkage::Local, false, b" (line ".to_vec())?;
         self.def_data("errend", Linkage::Local, false, b")\n".to_vec())?;
         self.def_zeroinit("errnum", 24)?;
+        // ---- CALL bind tables ----
+        // One site block per CallUnit instruction, in instruction order:
+        //   [count i64] then count x 32-byte entries
+        //   (src_off i64, dst_off i64, len i64, flags i64)
+        // flags: bit0 = byte-string copy (else 8-byte numeric), bit1 =
+        // writeback (BY REFERENCE). Byte offsets are resolved here against
+        // the final __vars layout.
+        let mut cb_bytes: Vec<u8> = Vec::new();
+        for ins in &comp.ins {
+            if let Ins::CallUnit { binds, .. } = ins {
+                cb_bytes.extend_from_slice(&(binds.len() as i64).to_le_bytes());
+                for b in binds {
+                    let (ss, ds) = (&self.vars[b.src], &self.vars[b.dst]);
+                    cb_bytes.extend_from_slice(&(ss.off as i64).to_le_bytes());
+                    cb_bytes.extend_from_slice(&(ds.off as i64).to_le_bytes());
+                    cb_bytes.extend_from_slice(&b.len.to_le_bytes());
+                    let mut flags: i64 = 0;
+                    if b.bytes {
+                        flags |= 1;
+                    }
+                    if b.writeback {
+                        flags |= 2;
+                    }
+                    cb_bytes.extend_from_slice(&flags.to_le_bytes());
+                }
+            }
+        }
+        self.def_data("callbinds", Linkage::Local, false, cb_bytes)?;
 
         // ---- runtime helpers ----
         for (name, _, _) in HELPERS {
@@ -1615,10 +1699,22 @@ impl Nat {
         frels.push(("closehandle", self.f_closehandle));
         frels.push(("exit", self.f_exit));
         let gnames = ["vars", "strs", "callstack", "sp", "outh", "errmsg", "scratch",
-                      "files", "nread", "written"];
+                      "files", "nread", "written", "callbinds"];
         let site_k: std::collections::HashMap<usize, usize> =
             self.sites.iter().enumerate()
                 .map(|(k, (ii, _))| (*ii, k)).collect();
+        // CALL bind-site byte offsets into the callbinds table
+        let mut bind_site: std::collections::HashMap<usize, i64> =
+            std::collections::HashMap::new();
+        {
+            let mut off = 0i64;
+            for (i, ins) in comp.ins.iter().enumerate() {
+                if let Ins::CallUnit { binds, .. } = ins {
+                    bind_site.insert(i, off);
+                    off += 8 + 32 * binds.len() as i64;
+                }
+            }
+        }
         let mut sig = Signature::new(isa::CallConv::WindowsFastcall);
         sig.returns.push(AbiParam::new(I64));
         self.build_fn("cobol_main", Linkage::Export, &sig, &gnames, &frels,
@@ -1636,6 +1732,7 @@ impl Nat {
                 // variables would otherwise need at every instruction.
                 let is_term = |ins: &Ins| match ins {
                     Ins::Jmp(_) | Ins::JmpT(_) | Ins::JmpF(_) | Ins::Call(_)
+                    | Ins::CallUnit { .. }
                     | Ins::Ret | Ins::Halt | Ins::Raise(_) | Ins::Div
                     | Ins::FnLen | Ins::FnInt | Ins::OpenFile { .. }
                     | Ins::LoadVarS(..) | Ins::StoreVarS(..)
@@ -1652,6 +1749,9 @@ impl Nat {
                     match ins {
                         Ins::Jmp(t) | Ins::JmpT(t) | Ins::JmpF(t) | Ins::Call(t) => {
                             forced[*t] = true;
+                        }
+                        Ins::CallUnit { target, .. } => {
+                            forced[*target] = true;
                         }
                         _ => {}
                     }
@@ -1673,7 +1773,7 @@ impl Nat {
                 let mut is_ret = vec![false; n + 1];
                 let mut max_ret = 0usize;
                 for (i, ins) in comp.ins.iter().enumerate() {
-                    if matches!(ins, Ins::Call(_)) {
+                    if matches!(ins, Ins::Call(_) | Ins::CallUnit { .. }) {
                         is_ret[i + 1] = true;
                         max_ret = max_ret.max(i + 1);
                     }
@@ -2024,10 +2124,24 @@ impl Nat {
                             // shadow call stack: push return address
                             let sp = cx.ld(cx.sym("sp"), 0);
                             let addr = cx.iadd(cx.sym("callstack"),
-                                               cx.imul(sp, cx.c(8)));
+                                               cx.imul(sp, cx.c(16)));
                             cx.st(addr, 0, cx.c((i + 1) as i64));
+                            cx.st(addr, 8, cx.c(-1));
                             cx.st(cx.sym("sp"), 0, cx.iadd(sp, cx.c(1)));
                             cx.br(tgt[*t]);
+                        }
+                        Ins::CallUnit { target, .. } => {
+                            // copy args in, push a unit frame (ret, bind site)
+                            let soff = bind_site[&i];
+                            let base = cx.iadd(cx.sym("callbinds"), cx.c(soff));
+                            cx.call("rt_bind_copy", &[base, cx.c(0)]);
+                            let sp = cx.ld(cx.sym("sp"), 0);
+                            let addr = cx.iadd(cx.sym("callstack"),
+                                               cx.imul(sp, cx.c(16)));
+                            cx.st(addr, 0, cx.c((i + 1) as i64));
+                            cx.st(addr, 8, cx.c(soff));
+                            cx.st(cx.sym("sp"), 0, cx.iadd(sp, cx.c(1)));
+                            cx.br(tgt[*target]);
                         }
                         Ins::Ret => {
                             let sp = cx.ld(cx.sym("sp"), 0);
@@ -2038,8 +2152,20 @@ impl Nat {
                             let sp2 = cx.isub(sp, cx.c(1));
                             cx.st(cx.sym("sp"), 0, sp2);
                             let addr = cx.iadd(cx.sym("callstack"),
-                                               cx.imul(sp2, cx.c(8)));
+                                               cx.imul(sp2, cx.c(16)));
                             let saved = cx.ld(addr, 0);
+                            let site = cx.ld(addr, 8);
+                            // unit frames carry a bind site: BY REFERENCE
+                            // arguments copy back into the caller's fields
+                            let cb = cx.blk();
+                            let plain = cx.blk();
+                            cx.brif(cx.icmp(IntCC::SignedGreaterThanOrEqual,
+                                            site, cx.c(0)), cb, plain);
+                            cx.at(cb);
+                            let cbase = cx.iadd(cx.sym("callbinds"), site);
+                            cx.call("rt_bind_copy", &[cbase, cx.c(1)]);
+                            cx.br(plain);
+                            cx.at(plain);
                             cx.ret_dispatch(saved, &ret_table, bh[exit]);
                         }
                         Ins::DisplayVar(v) => {

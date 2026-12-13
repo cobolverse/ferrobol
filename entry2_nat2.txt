@@ -1,0 +1,2 @@
+compiled ENTRY2 (0 data items, 2 paragraphs, 2 programs, 3 instructions)
+ENTRY2 RAN

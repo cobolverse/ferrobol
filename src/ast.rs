@@ -58,11 +58,26 @@ pub enum Stmt {
     StopRun,
     Continue,
     Exit,
+    /// `CALL 'name' USING [BY REFERENCE|BY CONTENT] arg, ... [RETURNING field]`
+    /// — a static call to another program unit in the same source file.
+    /// Each USING argument carries its passing mode; RETURNING is an extra
+    /// by-reference argument bound to the callee's last LINKAGE parameter.
+    Call { name: String, args: Vec<(String, Pass)>, returning: Option<String> },
     // ---- file I/O ----
     Open { file: String, mode: FileMode },
     Write { record: String },
     Read { file: String, into: String, at_end: Vec<Stmt> },
     Close { file: String },
+}
+
+/// Argument passing mode for CALL ... USING.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Pass {
+    /// BY REFERENCE (the default): the callee sees the caller's field and
+    /// writes propagate back on return.
+    Ref,
+    /// BY CONTENT / BY VALUE: copy in only; writes stay in the callee.
+    Content,
 }
 
 /// File access mode for OPEN.
@@ -179,5 +194,9 @@ pub struct Program {
     pub files: Vec<FileDecl>,
     /// (paragraph name, statements, source line of each statement)
     pub paragraphs: Vec<(String, Vec<Stmt>, Vec<u32>)>,
+    /// LINKAGE SECTION parameter names, in declaration order. A program
+    /// unit reached by CALL binds its USING arguments (plus RETURNING) to
+    /// these slots, positionally.
+    pub linkage: Vec<String>,
 }
 

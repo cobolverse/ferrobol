@@ -12,10 +12,23 @@ pub enum Value {
     Str(String),
 }
 
+/// One shadow-call frame. `Para` is a plain paragraph call (PERFORM);
+/// `Unit` is a CALL to another program unit in the same file, carrying the
+/// argument bindings (caller slot, callee slot, writeback) so BY REFERENCE
+/// arguments copy back into the caller's fields on return.
+enum Frame {
+    Para(usize),
+    Unit { ret: usize, binds: Vec<(usize, usize, bool)> },
+}
+
+/// Shadow-call depth limit, matching the native backend's fixed 8192-entry
+/// callstack. Guards against runaway CALL recursion.
+pub const CALL_LIMIT: usize = 8192;
+
 pub struct VM<'a> {
     comp: &'a Compiled,
     stack: Vec<Value>,
-    callstack: Vec<usize>,
+    callstack: Vec<Frame>,
     vars: Vec<Value>,
     files: HashMap<usize, File>, // file-table slot -> open handle
     pc: usize,
@@ -548,13 +561,42 @@ impl<'a> VM<'a> {
                     self.stack.push(Value::Num(r));
                 }
                 Ins::Call(t) => {
-                    self.callstack.push(self.pc);
+                    if self.callstack.len() >= CALL_LIMIT {
+                        return Err("call stack overflow".into());
+                    }
+                    self.callstack.push(Frame::Para(self.pc));
                     self.pc = t;
+                }
+                Ins::CallUnit { target, binds } => {
+                    if self.callstack.len() >= CALL_LIMIT {
+                        return Err("call stack overflow".into());
+                    }
+                    // copy-in: caller field -> callee LINKAGE field, with
+                    // the callee's declaration driving any conversion
+                    for b in &binds {
+                        let v = self.vars[b.src].clone();
+                        self.vars[b.dst] = VM::convert(v, &self.comp.vars[b.dst]);
+                    }
+                    let fb: Vec<(usize, usize, bool)> = binds
+                        .iter().map(|b| (b.src, b.dst, b.writeback)).collect();
+                    self.callstack.push(Frame::Unit { ret: self.pc, binds: fb });
+                    self.pc = target;
                 }
                 Ins::Ret => {
                     match self.callstack.pop() {
-                        Some(r) => self.pc = r,
-                        None => {} // fall through to next paragraph
+                        Some(Frame::Para(r)) => self.pc = r,
+                        Some(Frame::Unit { ret, binds }) => {
+                            // BY REFERENCE args copy back into the caller
+                            for &(caller, callee, wb) in &binds {
+                                if wb {
+                                    let v = self.vars[callee].clone();
+                                    self.vars[caller] =
+                                        VM::convert(v, &self.comp.vars[caller]);
+                                }
+                            }
+                            self.pc = ret;
+                        }
+                        None => {} // fall through to next paragraph / end
                     }
                 }
                 Ins::DisplayVar(i) => {
