@@ -7,8 +7,13 @@
 <meta name="description" content="Ferrobol compiles a practical subset of COBOL to stack bytecode (built-in VM) or native x64 machine code via Cranelift — standalone Windows .exe in ~100 ms, no runtime, no MSVC, no MinGW.">
 <meta name="theme-color" content="#0a0e14">
 <meta property="og:title" content="Ferrobol — a COBOL compiler written in Rust">
-<meta property="og:description" content="Two backends, one frontend: stack bytecode VM + Cranelift native x64. Byte-identical output across 37 test programs.">
+<meta property="og:description" content="Two backends, one frontend: stack bytecode VM + Cranelift native x64. 45 regression programs on both backends, plus a WebAssembly playground.">
 <meta property="og:type" content="website">
+<meta property="og:url" content="https://iladin.github.io/ferrobol/">
+<meta property="og:image" content="https://iladin.github.io/ferrobol/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d1420'/%3E%3Ctext x='6' y='23' font-family='monospace' font-size='17' font-weight='bold' fill='%233ddc84'%3E%26gt;_%3C/text%3E%3C/svg%3E">
 <style>
 :root{
@@ -107,6 +112,7 @@ h1 .grad{background:linear-gradient(100deg,var(--green),var(--cyan));-webkit-bac
 
 /* ---------- demo ---------- */
 .demo-grid{display:grid;grid-template-columns:1.05fr .95fr;gap:18px;align-items:start}
+.demo-grid>*,.hero .wrap>*{min-width:0}
 .code{background:var(--panel2);border:1px solid var(--border);border-radius:12px;overflow:hidden}
 .code .term-bar .term-title{color:var(--muted)}
 .code pre{padding:16px 18px;font-family:var(--mono);font-size:.8rem;line-height:1.7;overflow-x:auto;color:#c9d4e0}
@@ -138,6 +144,26 @@ h1 .grad{background:linear-gradient(100deg,var(--green),var(--cyan));-webkit-bac
 .quick .term pre{font-size:.85rem}
 .quick .cm{color:#7d8a9c}
 
+/* ---------- try it ---------- */
+#try textarea{display:block;width:100%;min-height:540px;resize:vertical;background:var(--panel2);color:#c9d4e0;border:0;padding:16px 18px;font-family:var(--mono);font-size:.8rem;line-height:1.6;white-space:pre;tab-size:8}
+#try textarea:focus{outline:1px solid var(--green);outline-offset:-1px}
+#try pre{min-height:120px;white-space:pre-wrap}
+#try .err{color:var(--red)}
+.run-btn{margin-left:auto;background:#12351f;border:1px solid #1d5c33;color:var(--green);font-family:var(--mono);font-size:.78rem;font-weight:700;border-radius:6px;padding:3px 12px;cursor:pointer}
+.run-btn:hover:not(:disabled){background:#164527}
+.run-btn:disabled{opacity:.6;cursor:default}
+#try-stats{color:var(--muted);margin-left:6px}
+/* ---------- limits ---------- */
+.lang.warn{border-color:rgba(251,191,36,.45)}
+.lang.warn h3{color:var(--amber)}
+.lang.warn li::before{color:var(--amber)}
+/* ---------- family ---------- */
+.family{padding-top:24px}
+.fam-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
+.fam{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:14px 16px;color:var(--text)}
+.fam:hover{border-color:rgba(61,220,132,.4);text-decoration:none}
+.fam b{display:block;font-family:var(--mono);color:var(--green);font-size:.9rem}
+.fam span{color:var(--muted);font-size:.82rem}
 /* ---------- footer ---------- */
 footer{border-top:1px solid var(--border);padding:34px 0 44px;color:var(--muted);font-size:.85rem}
 footer .wrap{display:flex;flex-wrap:wrap;gap:12px;justify-content:space-between;align-items:center}
@@ -166,8 +192,10 @@ footer .mono{font-family:var(--mono)}
     <div class="links">
       <a href="#features">Features</a>
       <a href="#demo">Demo</a>
+      <a href="#try">Try it</a>
       <a href="#perf">Performance</a>
       <a href="#language">Language</a>
+      <a href="#limits">Limits</a>
       <a href="#quickstart">Quick start</a>
       <a class="gh-btn" href="https://github.com/iladin/ferrobol">GitHub ↗</a>
     </div>
@@ -185,6 +213,7 @@ footer .mono{font-family:var(--mono)}
         <span class="badge">x64 · Windows</span>
         <span class="badge">zero runtime deps</span>
         <span class="badge">COBOL-85 subset</span>
+        <span class="badge">WebAssembly playground</span>
       </div>
       <div class="cta">
         <a class="btn btn-primary" href="#quickstart">Get started</a>
@@ -213,8 +242,8 @@ iteration 005
 <div class="stats">
   <div class="wrap">
     <div class="stat"><b>2</b><span>backends, one frontend</span></div>
-    <div class="stat"><b>37×2</b><span>test programs × backends</span></div>
-    <div class="stat"><b>100%</b><span>byte-identical output</span></div>
+    <div class="stat"><b>45×2</b><span>test programs × backends</span></div>
+    <div class="stat"><b>12</b><span>must-fail negative tests</span></div>
     <div class="stat"><b>~14×</b><span>native speedup</span></div>
     <div class="stat"><b>~100ms</b><span>compile + link</span></div>
     <div class="stat"><b>0</b><span>runtime dependencies</span></div>
@@ -265,7 +294,7 @@ iteration 005
     <h2>A practical COBOL subset — done properly</h2>
     <p class="lead">Not a toy grammar: exact decimals, real tables, COBOL operator precedence, and file I/O with FILE STATUS — implemented consistently on <em>both</em> backends.</p>
     <div class="grid">
-      <div class="card"><div class="ico">⚡</div><h3>Two backends, identical results</h3><p>Run on the bytecode VM or emit a native <code>.exe</code>. All 37 test programs produce <strong>byte-identical output</strong> on both.</p></div>
+      <div class="card"><div class="ico">⚡</div><h3>Two backends, identical results</h3><p>Run on the bytecode VM or emit a native <code>.exe</code>. 44 of the 45 regression programs produce <strong>byte-identical output</strong> on both, runtime errors included (native multi-unit <code>CALL</code> is still catching up).</p></div>
       <div class="card"><div class="ico">🔢</div><h3>Exact decimal arithmetic</h3><p>Numerics are <code>i64</code> scaled ×100 — <code>37.50 × 25.00 = 937.50</code> exactly, never a float approximation. <code>ROUNDED</code> rounds half away from zero, per the standard.</p></div>
       <div class="card"><div class="ico">📊</div><h3>Real OCCURS tables</h3><p>Runtime subscripts <code>T(I)</code>, nested dimensions <code>GRID(I,J)</code>, <code>DEPENDING ON</code> variable bounds — every subscript bounds-checked on both backends.</p></div>
       <div class="card"><div class="ico">🏷️</div><h3>88-level condition names</h3><p><code>VALUE 1 THRU 9</code>, <code>VALUE "LITERAL"</code> — conditions as first-class citizens in <code>IF</code> and <code>EVALUATE</code>.</p></div>
@@ -275,6 +304,9 @@ iteration 005
       <div class="card"><div class="ico">💾</div><h3>File I/O with FILE STATUS</h3><p><code>OPEN</code> / <code>READ … AT END</code> / <code>WRITE</code> / <code>CLOSE</code>, and <code>FD … STATUS IS area</code> reporting <code>00</code>/<code>10</code>/<code>35</code>/<code>30</code> — Win32 APIs natively, <code>std::fs</code> on the VM.</p></div>
       <div class="card"><div class="ico">📚</div><h3>COPY books</h3><p>Textual <code>.cpy</code> inclusion, nested up to depth 16, searched in the source dir and <code>copybooks/</code>.</p></div>
       <div class="card"><div class="ico">🎯</div><h3>COBOL-faithful details</h3><p><code>MOVE</code> with type coercion both ways, <code>GIVING</code> arithmetic forms, <code>SET … UP/DOWN BY</code>, <code>USAGE INDEX</code>, <code>REDEFINES</code> overlays.</p></div>
+      <div class="card"><div class="ico">📞</div><h3>Multi-program CALL</h3><p>Several <code>IDENTIFICATION DIVISION</code> units per file, <code>LINKAGE SECTION</code> parameters, <code>CALL 'name' USING BY REFERENCE / BY CONTENT … RETURNING</code>. Arity and type mismatches are compile errors.</p></div>
+      <div class="card"><div class="ico">🧬</div><h3>Real bytes under REDEFINES</h3><p>An alphanumeric/numeric <code>REDEFINES</code> pair shares true storage: zoned decimal with overpunch signs, or <code>COMP-3</code> packed nibbles with a <code>C</code>/<code>D</code> sign. Hex literals <code>X'4D4341'</code> give raw bytes.</p></div>
+      <div class="card"><div class="ico">🌐</div><h3>Runs in your browser</h3><p>The compiler and VM also build for <code>wasm32</code>: <a href="#try">try it below</a> or open the <a href="playground.html">full playground</a>. Nothing is sent to a server.</p></div>
       <div class="card"><div class="ico">🧹</div><h3>Built-in optimizer</h3><p>Constant folding with jump/call target remapping (division by zero never folded), plus BFS dead-code elimination.</p></div>
       <div class="card"><div class="ico">📦</div><h3>Standalone executables</h3><p>~100 ms compile + link via <code>rust-lld</code> and a self-contained kernel32 import library. The <code>.exe</code> needs nothing installed — no VC++ redist, no MinGW.</p></div>
     </div>
@@ -354,6 +386,25 @@ iteration 005</pre>
   </div>
 </section>
 
+<section id="try">
+  <div class="wrap">
+    <div class="kicker">// try it</div>
+    <h2>Run COBOL right here</h2>
+    <p class="lead">This is the real compiler, built for WebAssembly (~320&nbsp;KB), running the bytecode VM in your browser. Edit the program and press Run, or open the <a href="playground.html">full playground</a> for more samples and share links.</p>
+    <div class="demo-grid">
+      <div class="term">
+        <div class="term-bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span><span class="term-title">payroll.cbl — editable</span>
+          <button id="try-run" class="run-btn" disabled>loading…</button></div>
+        <textarea id="try-src" spellcheck="false" aria-label="COBOL source"></textarea>
+      </div>
+      <div class="term">
+        <div class="term-bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span><span class="term-title">output <span id="try-stats"></span></span></div>
+        <pre id="try-out" aria-live="polite"><span class="dim">The compiler loads when this section scrolls into view.</span></pre>
+      </div>
+    </div>
+  </div>
+</section>
+
 <section id="perf">
   <div class="wrap">
     <div class="kicker">// performance</div>
@@ -393,7 +444,8 @@ iteration 005</pre>
           <li><code>VALUE</code> clauses — literals or other variables</li>
           <li><code>88</code>-level condition names (<code>THRU</code>, string values)</li>
           <li><code>OCCURS</code> tables — nested dims, <code>DEPENDING ON</code></li>
-          <li><code>USAGE INDEX</code>, <code>REDEFINES</code> overlays</li>
+          <li><code>USAGE INDEX</code>, <code>USAGE COMP-3</code> / <code>PACKED-DECIMAL</code></li>
+          <li><code>REDEFINES</code> with true zoned/packed bytes; hex literals <code>X'..'</code></li>
           <li><code>FD</code> records, <code>STATUS IS</code> areas, <code>COPY</code> books</li>
         </ul>
       </div>
@@ -404,6 +456,7 @@ iteration 005</pre>
           <li><code>EVALUATE … WHEN … ALSO … WHEN OTHER</code></li>
           <li><code>PERFORM</code> para / <code>n TIMES</code> / <code>UNTIL</code></li>
           <li><code>GO TO</code>, <code>GOBACK</code>, <code>STOP RUN</code>, <code>CONTINUE</code></li>
+          <li><code>CALL … USING BY REFERENCE / BY CONTENT … RETURNING</code> between units in one file</li>
           <li><code>MOVE</code> with coercion; <code>ADD</code>/<code>SUBTRACT</code> multi-operand + <code>GIVING</code> + <code>ROUNDED</code></li>
           <li><code>COMPUTE</code> with parens, unary minus, intrinsics (<code>LENGTH INTEGER MAX MIN SUM MEAN NUMVAL</code>)</li>
         </ul>
@@ -423,11 +476,42 @@ iteration 005</pre>
   </div>
 </section>
 
+<section id="limits">
+  <div class="wrap">
+    <div class="kicker">// limits</div>
+    <h2>What it doesn't do (yet)</h2>
+    <p class="lead">Most COBOL that Ferrobol can't handle is rejected at compile time. A few things compile but behave differently from GnuCOBOL, and those come first. Each item was checked against the current build; the <a href="https://github.com/iladin/ferrobol/blob/main/TODO.md">roadmap</a> tracks what's next.</p>
+    <div class="lang-grid">
+      <div class="lang warn">
+        <h3>Compiles, but differs</h3>
+        <ul>
+          <li>Numbers are <code>i64</code> scaled ×100, so <strong>at most 2 decimal places</strong>. A <code>PIC 9V999</code> item compiles but holds the wrong value.</li>
+          <li>Group items act as numbers: <code>DISPLAY</code> of a group prints <code>0</code>, not its bytes.</li>
+          <li>Numeric to alphanumeric <code>MOVE</code> zero-fills right-justified (<code>"00042"</code>, where GnuCOBOL gives <code>"042&nbsp;&nbsp;"</code>).</li>
+          <li><code>--native</code> emits Windows x64 (COFF/PE). On Linux and macOS, use the VM.</li>
+          <li>File I/O and <code>COPY</code> are off in the browser build.</li>
+        </ul>
+      </div>
+      <div class="lang">
+        <h3>Not supported, rejected at compile time</h3>
+        <ul>
+          <li><code>PERFORM VARYING</code>, <code>PERFORM … THRU</code>, <code>SECTION</code> headers</li>
+          <li>Edited pictures (<code>PIC ZZ,ZZ9.99</code>), <code>COMP-5</code></li>
+          <li><code>SEARCH</code>, <code>INDEXED BY</code></li>
+          <li>Figurative constants such as <code>HIGH-VALUE</code>, class tests (<code>IS NUMERIC</code>)</li>
+          <li><code>INSPECT CONVERTING</code>, <code>COPY … REPLACING</code></li>
+          <li>Free-format source; <code>CALL</code> to a separately compiled file</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
 <section id="quickstart" class="quick">
   <div class="wrap">
     <div class="kicker">// quick start</div>
     <h2>Build it in seconds</h2>
-    <p class="lead">Needs only a Rust toolchain (edition 2024) and Windows for the native backend. The VM backend runs anywhere Cranelift does.</p>
+    <p class="lead">Needs only a Rust toolchain (edition 2024), plus Windows for the native backend. The VM backend runs anywhere Rust does: on Linux, build with <code>RUSTUP_TOOLCHAIN=stable</code>, because <code>rust-toolchain.toml</code> pins the windows-gnu toolchain.</p>
     <div class="term">
       <div class="term-bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span><span class="term-title">quickstart</span></div>
 <pre><span class="p">$</span> <span class="cmd">git clone https://github.com/iladin/ferrobol &amp;&amp; cd ferrobol</span>
@@ -442,20 +526,106 @@ iteration 005</pre>
 <span class="cm"># disassemble the bytecode</span>
 <span class="p">$</span> <span class="cmd">./target/release/ferrobol demo.cbl --asm</span>
 
-<span class="cm"># regression suite: 37 programs × 2 backends, diffed vs saved references</span>
+<span class="cm"># regression suite: 45 programs × 2 backends + 12 must-fail programs, diffed vs saved references</span>
 <span class="p">$</span> <span class="cmd">bash scripts/run_tests.sh</span>
 <span class="ok">----
-pass=74 fail=0 new_references=0</span></pre>
+pass=90 fail=0 neg_ok=12 neg_fail=0 new_references=0</span></pre>
+    </div>
+  </div>
+</section>
+
+<section id="family" class="family">
+  <div class="wrap">
+    <div class="kicker">// family</div>
+    <h2>Part of a COBOL toolbox</h2>
+    <div class="fam-grid">
+      <a class="fam" href="https://github.com/iladin/cobol2rust"><b>cobol2rust</b><span>COBOL to Rust transpiler</span></a>
+      <a class="fam" href="https://github.com/iladin/cobolc"><b>cobolc</b><span>a C compiler written in COBOL (it runs DOOM)</span></a>
+      <a class="fam" href="https://github.com/iladin/crustsmith"><b>crustsmith</b><span>random COBOL programs for differential fuzzing</span></a>
+      <a class="fam" href="https://github.com/iladin/couple-relay"><b>couple-relay</b><span>a COBOL MCP server on gcobol</span></a>
+      <a class="fam" href="https://iladin.github.io/Awesome-COBOL/"><b>Awesome COBOL</b><span>a curated list of COBOL compilers, tools and learning</span></a>
     </div>
   </div>
 </section>
 
 <footer>
   <div class="wrap">
-    <div class="mono">&gt; ferrobol <span style="color:var(--muted)">— Rust + Cranelift, ~6.5k lines, one crate</span></div>
+    <div class="mono">&gt; ferrobol <span style="color:var(--muted)">— Rust + Cranelift, ~8.4k lines, one crate</span></div>
     <div><a href="https://github.com/iladin/ferrobol">Source on GitHub</a> · <a href="https://github.com/iladin/ferrobol/blob/main/docs/index.html">this site lives in docs/</a> · <a href="https://github.com/iladin/ferrobol/blob/main/TODO.md">roadmap</a></div>
   </div>
 </footer>
 
+<script>
+// "Try it": the same wasm API as playground.html (fb_compile / fb_run over raw pointers).
+(() => {
+  const SRC = `       IDENTIFICATION DIVISION.
+       PROGRAM-ID. PAYROLL.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 WS-NAME     PIC X(12)   VALUE "ADA LOVELACE".
+       01 WS-HOURS    PIC 9(3)V99 VALUE 37.50.
+       01 WS-RATE     PIC 9(3)V99 VALUE 25.00.
+       01 WS-GROSS    PIC 9(5)V99 VALUE 0.
+       01 WS-COUNT    PIC 9(3)    VALUE 0.
+       PROCEDURE DIVISION.
+       MAIN-LOGIC.
+           DISPLAY "=== PAYROLL DEMO ==="
+           DISPLAY "Employee: " WS-NAME
+           COMPUTE WS-GROSS = WS-HOURS * WS-RATE
+           DISPLAY "GROSS PAY = " WS-GROSS
+           IF WS-GROSS > 1000
+               DISPLAY "Status: TAXABLE"
+           ELSE
+               DISPLAY "Status: BELOW THRESHOLD"
+           END-IF
+           PERFORM 3 TIMES
+               ADD 1 TO WS-COUNT
+               DISPLAY "iteration " WS-COUNT
+           END-PERFORM
+           STOP RUN.
+`;
+  const SRC_OFF = 1024, OUT_OFF = 4096, OUT_MAX = 20480, ERR_OFF = 32768, ERRL_OFF = 36864, OUTL_OFF = 53248;
+  const $ = id => document.getElementById(id);
+  const srcEl = $('try-src'), btn = $('try-run'), out = $('try-out'), stats = $('try-stats');
+  srcEl.value = SRC;
+  let W = null, loading = null;
+  const mem = () => new Uint8Array(W.memory.buffer);
+  const i32 = off => new Int32Array(W.memory.buffer, off, 1);
+  const txt = (off, len) => len > 0 ? new TextDecoder().decode(mem().slice(off, off + len)) : '';
+  function load() {
+    loading = loading || WebAssembly.instantiateStreaming(fetch('ferrobol.wasm'), {}).then(({ instance }) => {
+      W = instance.exports; W.memory.grow(8);
+      btn.disabled = false; btn.textContent = '\u25B6 Run'; run();
+    }).catch(e => { btn.textContent = 'unavailable'; out.innerHTML = ''; const s = document.createElement('span'); s.className = 'err'; s.textContent = 'Could not load the compiler: ' + e; out.appendChild(s); });
+    return loading;
+  }
+  function run() {
+    if (!W) return;
+    const t0 = performance.now();
+    const src = new TextEncoder().encode(srcEl.value);
+    out.textContent = '';
+    if (src.length >= OUT_OFF - SRC_OFF) { out.textContent = 'Program too long here; use the full playground.'; return; }
+    mem().fill(0, SRC_OFF, SRC_OFF + src.length + 1); mem().set(src, SRC_OFF);
+    i32(ERRL_OFF)[0] = 0; i32(OUTL_OFF)[0] = 0;
+    let rc = W.fb_compile(SRC_OFF, src.length, ERR_OFF, ERRL_OFF), text = '', err = txt(ERR_OFF, i32(ERRL_OFF)[0]);
+    if (rc === 0) {
+      i32(ERRL_OFF)[0] = 0;
+      rc = W.fb_run(OUT_OFF, OUT_MAX, OUTL_OFF, ERR_OFF, ERRL_OFF);
+      text = txt(OUT_OFF, i32(OUTL_OFF)[0]); err = txt(ERR_OFF, i32(ERRL_OFF)[0]);
+    }
+    if (text) out.appendChild(document.createTextNode(text));
+    if (rc !== 0) { const s = document.createElement('span'); s.className = 'err'; s.textContent = err || 'error'; out.appendChild(s); }
+    stats.textContent = '\u00B7 ' + (rc === 0 ? 'ok' : 'failed') + ' in ' + (performance.now() - t0).toFixed(1) + ' ms';
+  }
+  btn.addEventListener('click', run);
+  srcEl.addEventListener('keydown', e => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); run(); }
+  });
+  if ('IntersectionObserver' in window) {
+    const io = new IntersectionObserver(es => { if (es.some(e => e.isIntersecting)) { io.disconnect(); load(); } }, { rootMargin: '300px' });
+    io.observe($('try'));
+  } else load();
+})();
+</script>
 </body>
 </html>

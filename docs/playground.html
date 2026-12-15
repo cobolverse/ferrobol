@@ -51,6 +51,7 @@
         <option value="hexlit">Hex literals</option>
         <option value="blank">Blank</option>
       </select>
+      <button id="share" title="Copy a link to this program">Share</button>
       <span class="hint">Ctrl+Enter runs &middot; COBOL is fixed-format, keywords case-insensitive</span>
     </div>
     <textarea id="src" spellcheck="false"></textarea>
@@ -114,7 +115,7 @@ arith: `       IDENTIFICATION DIVISION.
            MOVE 3.33 TO T(3)
            COMPUTE X = 0
            PERFORM 3 TIMES
-               ADD T(I) TO X
+               COMPUTE X = X + T(I)
                SET I UP BY 1
            END-PERFORM
            DISPLAY 'SUM = ' X
@@ -131,7 +132,7 @@ string: `       IDENTIFICATION DIVISION.
        01 N PIC 9(2).
        PROCEDURE DIVISION.
            UNSTRING WORDS DELIMITED BY SPACE
-               INTO W1 W2 W3 TALLYING N
+               INTO W1 W2 W3 TALLYING IN N
            DISPLAY '1: ' W1
            DISPLAY '2: ' W2
            DISPLAY '3: ' W3
@@ -207,42 +208,72 @@ async function boot() {
   W = instance.exports;
   W.memory.grow(8);
   $('run').disabled = false;
+  run();
 }
 
+// The wasm memory can grow during fb_compile / fb_run, which detaches any
+// typed-array view made before the call: always take fresh views after it.
+const bytes = () => new Uint8Array(W.memory.buffer);
+const i32at = off => new Int32Array(W.memory.buffer, off, 1)[0];
+const text = (off, len) => len > 0 ? new TextDecoder().decode(bytes().slice(off, off + len)) : '';
 function run() {
+  if (!W) return;
   const t0 = performance.now();
-  const srcEl = $('src');
-  const src = new TextEncoder().encode(srcEl.value);
-  const heap = new Uint8Array(W.memory.buffer);
-  heap.fill(0, SRC_OFF, SRC_OFF + src.length + 1);
-  heap.set(src, SRC_OFF);
-  const errLenI = new Int32Array(W.memory.buffer, ERRL_OFF, 1);
-  const outLenI = new Int32Array(W.memory.buffer, OUTL_OFF, 1);
-  let rc = W.fb_compile(SRC_OFF, src.length, ERR_OFF, ERRL_OFF);
-  const errLen = errLenI[0];
-  const err = errLen > 0 ? new TextDecoder().decode(heap.slice(ERR_OFF, ERR_OFF + errLen)) : '';
-  let out = '', rc2 = rc;
-  if (rc === 0) {
-    rc2 = W.fb_run(OUT_OFF, OUT_MAX, OUTL_OFF, ERR_OFF, ERRL_OFF);
-    const outLen = outLenI[0];
-    out = new TextDecoder().decode(heap.slice(OUT_OFF, OUT_OFF + outLen));
-    const el2 = errLenI[0];
-    if (el2 > 0) err2 = new TextDecoder().decode(heap.slice(ERR_OFF, ERR_OFF + el2));
+  const src = new TextEncoder().encode($('src').value);
+  if (src.length >= OUT_OFF - SRC_OFF) {
+    showResult('', 'source too long for the playground (max ' + (OUT_OFF - SRC_OFF - 1) + ' bytes)', 1, 0);
+    return;
   }
-  const ms = (performance.now() - t0).toFixed(1);
+  bytes().fill(0, SRC_OFF, SRC_OFF + src.length + 1);
+  bytes().set(src, SRC_OFF);
+  new Int32Array(W.memory.buffer, ERRL_OFF, 1)[0] = 0;
+  new Int32Array(W.memory.buffer, OUTL_OFF, 1)[0] = 0;
+  let rc = W.fb_compile(SRC_OFF, src.length, ERR_OFF, ERRL_OFF);
+  let err = text(ERR_OFF, i32at(ERRL_OFF)), out = '';
+  if (rc === 0) {
+    new Int32Array(W.memory.buffer, ERRL_OFF, 1)[0] = 0;
+    rc = W.fb_run(OUT_OFF, OUT_MAX, OUTL_OFF, ERR_OFF, ERRL_OFF);
+    out = text(OUT_OFF, i32at(OUTL_OFF));
+    err = text(ERR_OFF, i32at(ERRL_OFF));
+  }
+  showResult(out, err, rc, performance.now() - t0);
+}
+function showResult(out, err, rc, ms) {
   const outEl = $('out');
   outEl.textContent = '';
   if (out) outEl.appendChild(document.createTextNode(out));
-  if (rc2 !== 0) {
+  if (rc !== 0) {
     const e = document.createElement('span');
     e.className = 'err';
-    e.textContent = (out ? '\n' : '') + err2 || err || 'error';
+    e.textContent = (out && !out.endsWith('\n') ? '\n' : '') + (err || 'error (exit code ' + rc + ')');
     outEl.appendChild(e);
   }
-  $('stats').textContent = rc2 === 0 ? `ok in ${ms} ms` : `failed in ${ms} ms`;
+  $('stats').textContent = (rc === 0 ? 'ok in ' : 'failed in ') + ms.toFixed(1) + ' ms';
 }
-let err2 = '';
-
+// Share links: #sample=NAME loads a sample, #src=BASE64 loads source.
+function fromHash() {
+  const h = new URLSearchParams(location.hash.slice(1));
+  if (h.get('sample') && SAMPLES[h.get('sample')] !== undefined) {
+    $('samples').value = h.get('sample');
+    return SAMPLES[h.get('sample')];
+  }
+  if (h.get('src')) {
+    try {
+      const b = atob(h.get('src').replace(/-/g, '+').replace(/_/g, '/'));
+      return new TextDecoder().decode(Uint8Array.from(b, c => c.charCodeAt(0)));
+    } catch (e) { /* fall through to the default sample */ }
+  }
+  return null;
+}
+function share() {
+  const b = new TextEncoder().encode($('src').value);
+  let bin = ''; for (const c of b) bin += String.fromCharCode(c);
+  const enc = btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  history.replaceState(null, '', '#src=' + enc);
+  const done = () => { $('stats').textContent = 'link copied to clipboard'; };
+  if (navigator.clipboard) navigator.clipboard.writeText(location.href).then(done, () => { $('stats').textContent = 'link is in the address bar'; });
+  else $('stats').textContent = 'link is in the address bar';
+}
 $('samples').addEventListener('change', e => {
   $('src').value = SAMPLES[e.target.value] ?? '';
 });
@@ -259,7 +290,8 @@ $('run').disabled = true;
 boot().catch(e => {
   $('out').innerHTML = '<span class="err">Failed to load the compiler: ' + e + '</span>';
 });
-$('src').value = SAMPLES.hello;
+$('src').value = fromHash() ?? SAMPLES.hello;
+$('share').addEventListener('click', share);
 </script>
 </body>
 </html>
