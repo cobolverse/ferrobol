@@ -1,0 +1,8 @@
+compiled HEXLIT (4 data items, 1 paragraphs, 26 instructions)
+HELLO WORLD
+John!
+John
+EQ
+Jon.
+WORLD
+HELLO WORLD, ALSO

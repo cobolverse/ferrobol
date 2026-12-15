@@ -254,6 +254,7 @@ impl Parser {
                     odo: None,
                     redefines: None,
                     comp3: false,
+                    signed: false,
                 name: rec_name.clone(),
                 level: 1,
                 alnum: true, // records are flat byte buffers
@@ -595,11 +596,13 @@ impl Parser {
                     odo: None,
                     redefines: None,
                     comp3: false,
+                    signed: false,
                 });
                 continue;
             }
 
             let mut alnum = false;
+            let mut signed = false; // PIC carried a leading S
             let mut int_digits = 0;
             let mut dec_digits = 0;
             let mut have_pic = false;
@@ -684,10 +687,13 @@ impl Parser {
                                 None => int_digits += c,
                             }
                         }
-                        // Signed numeric PIC: "S9", "S9(3)", "S99" — the S
-                        // is documentation only (storage is i64 either way).
+                        // Signed numeric PIC: "S9", "S9(3)", "S99". The S
+                        // now drives true storage sign: negative values get
+                        // the overpunch / D-nibble when the field is part of
+                        // a byte-level REDEFINES group (see bytes.rs).
                         Tok::Word(w) if w.len() > 1 && w.starts_with('S')
                                 && w[1..].chars().all(|c| c.is_ascii_digit()) => {
+                            signed = true;
                             int_digits += (w.len() - 1) as i32;
                             if let Some(c) = repeat(self) { int_digits *= c; }
                         }
@@ -766,6 +772,7 @@ impl Parser {
                     };
                     match self.eat() {
                         Tok::StrLit(s) => value = Some(Item::Str(s)),
+                        Tok::Hex(b) => value = Some(Item::Hex(b)),
                         Tok::Num(n) => value =
                             Some(Item::Num(if neg { -n * 100 } else { n * 100 })),
                         Tok::Dec(v) => value = Some(Item::Num(if neg { -v } else { v })),
@@ -834,6 +841,7 @@ impl Parser {
             if !have_pic {
                 match &value {
                     Some(Item::Str(s)) => { alnum = true; int_digits = s.len() as i32; }
+                    Some(Item::Hex(b)) => { alnum = true; int_digits = b.len() as i32; }
                     _ => { int_digits = 9; dec_digits = 2; }
                 }
             }
@@ -842,7 +850,7 @@ impl Parser {
                 return Err(self.perr(
                     "USAGE COMP-3 requires a numeric PIC — an alphanumeric item cannot be packed".into()));
             }
-            items.push(DataItem { name, level, alnum, int_digits, dec_digits, len, value, cond88: None, occurs, odo, redefines, comp3 });
+            items.push(DataItem { name, level, alnum, int_digits, dec_digits, len, value, cond88: None, occurs, odo, redefines, comp3, signed });
             self.eat_dot();
         }
         Ok(items)
@@ -961,6 +969,7 @@ impl Parser {
             Tok::Num(n) => Ok(Item::Num(n * 100)),
             Tok::Dec(v) => Ok(Item::Num(v)),
             Tok::StrLit(s) => Ok(Item::Str(s)),
+            Tok::Hex(b) => Ok(Item::Hex(b)),
             Tok::Word(w) => {
                 if matches!(self.peek(), Tok::LParen) {
                     // subscripted item: NAME(expr)
@@ -1148,7 +1157,7 @@ impl Parser {
         let mut items = Vec::new();
         loop {
             match self.peek() {
-                Tok::StrLit(_) | Tok::Num(_) => items.push(self.item()?),
+                Tok::StrLit(_) | Tok::Num(_) | Tok::Hex(_) => items.push(self.item()?),
                 Tok::Word(w) => {
                     if STMT_KEYWORDS.contains(&w.as_str()) {
                         break;
@@ -1316,6 +1325,8 @@ impl Parser {
             let src = self.item()?;
             match src {
                 Item::Num(_) | Item::Var(_) => Ok(Stmt::Move { src, dst: var, sub: None }),
+                Item::Hex(_) => Err(self.perr(format!(
+                    "SET target '{}' is numeric; a hex literal is not valid here", var))),
                 Item::Str(s) => Err(self.perr(format!(
                     "SET target '{}' is numeric; string literal {:?} is not valid",
                     var, s))),

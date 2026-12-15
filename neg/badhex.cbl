@@ -1,0 +1,8 @@
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. BADHEX.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 B          PIC X(4) VALUE X'41ZZ'.
+       PROCEDURE DIVISION.
+           DISPLAY B
+           STOP RUN.

@@ -1,6 +1,6 @@
 use crate::ast::{CmpOp, Item};
 use crate::bytecode::{Compiled, Cond88Def, Ins, NO_STATUS, StrDelim, StrSrc, VarDecl};
-use crate::emit_out;
+use crate::{bytes, emit_bytes, emit_out};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Write as _};
@@ -127,6 +127,7 @@ pub fn init_values(comp: &Compiled) -> Vec<Value> {
                         None => continue,
                     }
                 }
+                Item::Hex(b) => Value::Str(b.iter().map(|&c| c as char).collect()),
                 Item::Sub(..) => continue,
             };
             vars[i] = VM::convert(v, d);
@@ -144,7 +145,53 @@ pub fn init_values(comp: &Compiled) -> Vec<Value> {
             vars[dst] = VM::convert(vars[src].clone(), &comp.vars[dst]);
         }
     }
+    // Byte-level REDEFINES groups: the shared storage bytes come from the
+    // winning member's VALUE clause (encoded per the numeric member's PIC),
+    // and both members' values are re-derived from those bytes — the numeric
+    // member holds the strict decode of exactly what the alnum buffer shows.
+    for g in 0..comp.byte_groups.len() {
+        let grp = &comp.byte_groups[g];
+        let raw = group_init_bytes(comp, g);
+        let alen = comp.vars[grp.alnum].len.max(0) as usize;
+        vars[grp.alnum] = Value::Str(raw.iter().take(alen).map(|&b| b as char).collect());
+        vars[grp.num] = Value::Num(bytes::decode(&raw, &grp.spec()));
+    }
     vars
+}
+
+/// Shared-storage init bytes for byte-group `g`: the winning member's
+/// VALUE clause (lower slot if it has one, else the higher), encoded per
+/// the numeric member's PIC — zoned or packed — space-padded to the group's
+/// buffer length. Both backends derive their initial overlay bytes from
+/// this one function so they agree exactly. `Item::Var` init cannot be
+/// resolved statically and falls back to the zero encoding.
+pub fn group_init_bytes(comp: &Compiled, g: usize) -> Vec<u8> {
+    let grp = &comp.byte_groups[g];
+    let lower = grp.num.min(grp.alnum);
+    let winner = if comp.vars[lower].init.is_some() { lower } else { grp.num.max(grp.alnum) };
+    let bytes: Vec<u8> = if winner == grp.num {
+        match &comp.vars[grp.num].init {
+            Some(Item::Num(v)) => bytes::encode(*v, &grp.spec()),
+            // a string VALUE on a numeric member: the string's characters
+            // are the field's bytes — decode strictly, re-encode per the PIC
+            Some(Item::Str(s)) => {
+                let bs: Vec<u8> = s.chars().map(|c| c as u8).collect();
+                bytes::encode(bytes::decode(&bs, &grp.spec()), &grp.spec())
+            }
+            // a hex VALUE on a numeric member: already true storage bytes
+            Some(Item::Hex(b)) => b.clone(),
+            _ => bytes::encode(0, &grp.spec()),
+        }
+    } else {
+        match &comp.vars[grp.alnum].init {
+            Some(Item::Str(s)) => s.chars().map(|c| c as u8).collect(),
+            Some(Item::Hex(b)) => b.clone(),
+            _ => Vec::new(),
+        }
+    };
+    let mut out = bytes;
+    out.resize(grp.buf_len.max(0) as usize, b' ');
+    out
 }
 
 impl<'a> VM<'a> {
@@ -159,6 +206,10 @@ impl<'a> VM<'a> {
             let len = d.len.max(0) as usize;
             let s = match v {
                 Value::Str(s) => s,
+                // byte-group alnum member: numbers store as their true bytes
+                // (zoned or packed), not formatted text
+                Value::Num(n) if d.bgroup.is_some() => bytes::encode(n, &d.spec())
+                    .iter().map(|&b| b as char).collect(),
                 Value::Num(n) => format_num(n, d.dec_digits, d.int_digits),
             };
             let mut s = s.chars().take(len).collect::<String>();
@@ -631,7 +682,10 @@ impl<'a> VM<'a> {
                         Value::Num(n) => emit_out(&format_num(*n, d.dec_digits, d.int_digits)),
                     }
                 }
-                Ins::DisplayStr(i) => emit_out(&self.comp.strs[i]),
+                Ins::DisplayStr(i) => match self.comp.hexstrs.get(&i) {
+                    Some(raw) => emit_bytes(raw),
+                    None => emit_out(&self.comp.strs[i]),
+                },
                 Ins::DisplayNum(n) => {
                     // n is scaled by 100; print cleanly
                     if n % 100 == 0 {
@@ -736,6 +790,34 @@ impl<'a> VM<'a> {
                 Ins::AliasCopy { src, dst } => {
                     let v = self.vars[src].clone();
                     self.vars[dst] = VM::convert(v, &self.comp.vars[dst]);
+                }
+                Ins::ByteSync { g, stored } => {
+                    let grp = self.comp.byte_groups[g].clone();
+                    if stored == grp.num {
+                        // numeric member written: re-encode its value into the
+                        // shared buffer, preserving any trailing bytes
+                        let n = match self.vars[grp.num].clone() {
+                            Value::Num(x) => x, _ => 0
+                        };
+                        let raw = bytes::encode(n, &grp.spec());
+                        let mut chars: Vec<char> = match &self.vars[grp.alnum] {
+                            Value::Str(s) => s.chars().collect(),
+                            _ => Vec::new(),
+                        };
+                        for (k, b) in raw.iter().enumerate() {
+                            if k < chars.len() {
+                                chars[k] = *b as char;
+                            }
+                        }
+                        self.vars[grp.alnum] = Value::Str(chars.into_iter().collect());
+                    } else {
+                        // alnum member written: strict-decode the buffer bytes
+                        let bs: Vec<u8> = match &self.vars[grp.alnum] {
+                            Value::Str(s) => s.chars().map(|c| c as u8).collect(),
+                            _ => Vec::new(),
+                        };
+                        self.vars[grp.num] = Value::Num(bytes::decode(&bs, &grp.spec()));
+                    }
                 }
                 Ins::Halt => return Ok(()),
                 Ins::Raise(i) => return Err(self.comp.strs[i].clone()),

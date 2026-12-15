@@ -7,6 +7,12 @@ pub enum CmpOp { Eq, Ne, Lt, Le, Gt, Ge }
 pub enum Item {
     Num(i64),
     Str(String),
+    /// Hex literal `X'0123AB'`: true raw storage bytes. In the VM these
+    /// travel as `Str` whose chars *are* the bytes (Latin-1 convention);
+    /// the native backend's string pool stores them raw (see
+    /// `Compiled::hexstrs`). Used for byte-level REDEFINES inspection and
+    /// COMP-3 values.
+    Hex(Vec<u8>),
     Var(String),
     /// `NAME(i)` / `NAME(i,j)` — subscripted reference into an OCCURS table
     Sub(String, Vec<Expr>),
@@ -185,7 +191,8 @@ pub struct DataItem {
     pub occurs: Vec<i32>, // OCCURS dimensions (empty = plain item; several = nested table)
     pub odo: Option<String>, // DEPENDING ON var name (None = fixed-length table)
     pub redefines: Option<String>, // REDEFINES <name>: this item overlays that one
-    pub comp3: bool, // USAGE COMP-3 / PACKED-DECIMAL: packed-decimal intent (values still held scaled; byte-level packing is future work)
+    pub comp3: bool, // USAGE COMP-3 / PACKED-DECIMAL: packed-decimal storage bytes (true nibble packing when overlaid by a REDEFINES X-field)
+    pub signed: bool, // PIC carried a leading S: negative values get true storage sign (overpunch / D nibble)
 }
 
 #[derive(Debug)]

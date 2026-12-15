@@ -6,6 +6,9 @@ pub enum Tok {
     Num(i64),     // integer literal
     Dec(i64),     // decimal literal, already scaled by 100 (fixed point)
     StrLit(String),
+    /// Hex literal `X'0123AB'` — the raw bytes between the quotes.
+    /// Parsed at lex time so the AST sees the true storage bytes.
+    Hex(Vec<u8>),
     Op(String), // + - * / = <> > < >= <=
     LParen,
     RParen,
@@ -54,7 +57,17 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 b'0'..=b'9' => toks.push(self.lex_number()),
-                b'a'..=b'z' | b'A'..=b'Z' => toks.push(Tok::Word(self.lex_word())),
+                b'a'..=b'z' | b'A'..=b'Z' => {
+                    let w = self.lex_word();
+                    // X'...' / X"..." hex literal: the X is immediately
+                    // followed by a quote, distinguishing it from the PIC
+                    // field type X(5) or a plain identifier.
+                    if w == "X" && matches!(self.peek(0), Some(b'\'') | Some(b'"')) {
+                        toks.push(self.lex_hex()?);
+                    } else {
+                        toks.push(Tok::Word(w));
+                    }
+                }
                 b'(' => { self.pos += 1; toks.push(Tok::LParen); }
                 b')' => { self.pos += 1; toks.push(Tok::RParen); }
                 b',' => { self.pos += 1; toks.push(Tok::Comma); }
@@ -119,6 +132,46 @@ impl<'a> Lexer<'a> {
             }
             break;
         }
+    }
+
+    /// Hex literal body: quoted digits, optional spaces between nibbles.
+    /// Errors on an unterminated literal, an odd number of digits, or any
+    /// non-hex character — all with line numbers.
+    fn lex_hex(&mut self) -> Result<Tok, String> {
+        let quote = self.src[self.pos];
+        self.pos += 1;
+        let start = self.pos;
+        while self.pos < self.src.len() && self.src[self.pos] != quote {
+            self.pos += 1;
+        }
+        if self.pos >= self.src.len() {
+            return Err(format!("line {}: unterminated hex literal", self.line));
+        }
+        let raw = &self.src[start..self.pos];
+        self.pos += 1; // closing quote
+        let mut bytes = Vec::new();
+        let mut hi: Option<u8> = None;
+        for &c in raw {
+            if c == b' ' || c == b'\t' {
+                continue; // spaces inside hex literals are insignificant
+            }
+            let d = match c {
+                b'0'..=b'9' => c - b'0',
+                b'a'..=b'f' => c - b'a' + 10,
+                b'A'..=b'F' => c - b'A' + 10,
+                _ => return Err(format!(
+                    "line {}: invalid hex digit {:?} in hex literal", self.line, c as char)),
+            };
+            match hi {
+                None => hi = Some(d),
+                Some(h) => { bytes.push(h * 16 + d); hi = None; }
+            }
+        }
+        if hi.is_some() {
+            return Err(format!(
+                "line {}: hex literal has an odd number of digits", self.line));
+        }
+        Ok(Tok::Hex(bytes))
     }
 
     fn lex_string(&mut self) -> Result<Tok, String> {

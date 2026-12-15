@@ -71,6 +71,12 @@ pub enum Ins {
     /// alphanumeric views as the declarations require. Used to keep REDEFINES
     /// overlays in sync after either alias is stored to.
     AliasCopy { src: usize, dst: usize },
+    /// Byte-level REDEFINES sync: a mixed numeric/alphanumeric overlay pair
+    /// shares true storage bytes (zoned or packed per the numeric member's
+    /// PIC) held in the alnum member's buffer. `stored` is the slot just
+    /// written: when it is the numeric member, re-encode its value into the
+    /// buffer; when it is the alnum member, decode the buffer into it.
+    ByteSync { g: usize, stored: usize },
     /// Static call to another program unit in the same file. `target` is
     /// the first instruction of the callee (resolved at link time); `binds`
     /// pair caller slots with the callee's LINKAGE slots, positionally.
@@ -136,6 +142,46 @@ pub struct VarDecl {
     pub init: Option<Item>,
     /// REDEFINES partner slot (set on both sides of the pair).
     pub link: Option<usize>,
+    /// PIC carried a leading S — drives negative overpunch encoding.
+    pub signed: bool,
+    /// USAGE COMP-3 / PACKED-DECIMAL.
+    pub comp3: bool,
+    /// Byte-group index (into `Compiled::byte_groups`) when this slot is a
+    /// member of a mixed numeric/alphanumeric REDEFINES overlay.
+    pub bgroup: Option<usize>,
+}
+
+/// A byte-level REDEFINES group: a numeric member and an alphanumeric
+/// member overlaying the same storage. The numeric member's value lives in
+/// the alnum member's buffer as true bytes — zoned decimal (ASCII digits,
+/// negative overpunch) or packed decimal (COMP-3 nibbles) per the numeric
+/// member's PIC. The two stay in sync via `Ins::ByteSync` after stores.
+#[derive(Debug, Clone)]
+pub struct ByteGroup {
+    pub num: usize,
+    pub alnum: usize,
+    /// total PIC digits of the numeric member (integer + decimal places)
+    pub ndigits: i32,
+    pub dec: i32,
+    pub signed: bool,
+    pub comp3: bool,
+    /// buffer size in bytes: max of the encoding's byte length and the alnum field's length
+    pub buf_len: i32,
+}
+
+impl ByteGroup {
+    pub fn spec(&self) -> crate::bytes::NumSpec {
+        crate::bytes::NumSpec { ndigits: self.ndigits, dec: self.dec, signed: self.signed, comp3: self.comp3 }
+    }
+}
+
+impl VarDecl {
+    /// Numeric encoding parameters for this slot (meaningful on numeric
+    /// members of byte-level REDEFINES groups).
+    pub fn spec(&self) -> crate::bytes::NumSpec {
+        crate::bytes::NumSpec { ndigits: self.int_digits + self.dec_digits,
+                                dec: self.dec_digits, signed: self.signed, comp3: self.comp3 }
+    }
 }
 
 #[derive(Debug)]
@@ -146,6 +192,11 @@ pub struct Compiled {
     pub strs: Vec<String>,
     pub vars: Vec<VarDecl>,
     pub cond88: Vec<Cond88Def>,
+    /// Byte-level REDEFINES groups (mixed numeric/alnum overlays).
+    pub byte_groups: Vec<ByteGroup>,
+    /// strs-pool indices holding true raw bytes (hex literals X'..'): the VM
+    /// travels them as chars-as-bytes; native stores them raw in the pool.
+    pub hexstrs: HashMap<usize, Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -153,6 +204,8 @@ enum Target { Label(usize), Para(String), Unit(usize) }
 
 struct CG {
     pub strs: Vec<String>,
+    /// raw bytes for hex-literal pool entries (parallel to `strs`)
+    hexstrs: HashMap<usize, Vec<u8>>,
     /// PROGRAM-ID of every unit in the file (for CALL name resolution).
     unit_ids: Vec<String>,
     /// LINKAGE parameter slots of every unit, in declaration order.
@@ -309,6 +362,10 @@ impl CG {
                 self.strs.push(s.clone());
                 self.emit(Ins::PushStr(idx));
             }
+            Item::Hex(_) => {
+                let idx = self.const_lit(it);
+                self.emit(Ins::PushStr(idx));
+            }
             Item::Var(v) => {
                 let id = self.var_id(v)?;
                 self.emit(Ins::LoadVar(id));
@@ -436,6 +493,9 @@ impl CG {
             Item::Str(s) => {
                 self.emit(Ins::PushNum(if !s.trim_end().is_empty() { 1 } else { 0 }))
             }
+            Item::Hex(b) => {
+                self.emit(Ins::PushNum(if b.iter().any(|&c| c != b' ') { 1 } else { 0 }))
+            }
             Item::Sub(..) => {
                 return Err("subscripted item is not valid in a condition".into())
             }
@@ -473,6 +533,7 @@ impl CG {
                 self.strs.push(s.clone());
                 Ok(StrSrc::Lit(idx))
             }
+            Item::Hex(_) => Ok(StrSrc::Lit(self.const_lit(it))),
             Item::Num(_) | Item::Sub(..) => {
                 Err("STRING/UNSTRING source must be alphanumeric".into())
             }
@@ -501,6 +562,23 @@ impl CG {
         Ok(())
     }
 
+    /// Register a literal (string, or hex bytes as chars-as-bytes) in the
+    /// constant pool. Hex literals additionally record their raw bytes in
+    /// `hexstrs` so both backends present the true storage bytes.
+    fn const_lit(&mut self, it: &Item) -> usize {
+        match it {
+            Item::Str(s) => { let idx = self.strs.len(); self.strs.push(s.clone()); idx }
+            Item::Hex(b) => {
+                let s: String = b.iter().map(|&c| c as char).collect();
+                let idx = self.strs.len();
+                self.strs.push(s);
+                self.hexstrs.insert(idx, b.clone());
+                idx
+            }
+            _ => unreachable!("const_lit called with a non-literal item"),
+        }
+    }
+
     fn add_hidden_var(&mut self, decl: VarDecl) -> usize {
         let id = self.var_decls.len();
         self.var_index.insert(decl.name.clone(), id);
@@ -509,8 +587,12 @@ impl CG {
     }
 
     /// Propagate a store into slot `slot` to its REDEFINES partner, if any.
+    /// Byte-level overlay pairs sync through their shared storage bytes;
+    /// same-kind pairs use a straight converting copy.
     fn emit_alias(&mut self, slot: usize) {
-        if let Some(partner) = self.var_decls[slot].link {
+        if let Some(g) = self.var_decls[slot].bgroup {
+            self.emit(Ins::ByteSync { g, stored: slot });
+        } else if let Some(partner) = self.var_decls[slot].link {
             self.emit(Ins::AliasCopy { src: slot, dst: partner });
         }
     }
@@ -555,6 +637,10 @@ impl CG {
                         Item::Str(t) => {
                             let idx = self.strs.len();
                             self.strs.push(t.clone());
+                            self.emit(Ins::DisplayStr(idx));
+                        }
+                        Item::Hex(_) => {
+                            let idx = self.const_lit(it);
                             self.emit(Ins::DisplayStr(idx));
                         }
                         Item::Var(v) => {
@@ -939,6 +1025,9 @@ impl CG {
                     len: 11,
                     init: None,
                     link: None,
+                    signed: false,
+                    comp3: false,
+                    bgroup: None,
                 });
                 self.emit(Ins::PushNum(0));
                 self.emit(Ins::StoreVar(ctr));
@@ -1141,6 +1230,9 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
                     len: d.len,
                     init: if k == 0 { d.value.clone() } else { None },
                     link: None,
+                    signed: d.signed,
+                    comp3: d.comp3,
+                    bgroup: None,
                 });
             }
             // REDEFINES: link this item's slot with the original's, within
@@ -1180,6 +1272,47 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
         unit_var.push(var_index);
         unit_groups.push(groups);
         unit_linkage.push(link_slots);
+    }
+
+    // ---- byte-level REDEFINES groups ----
+    // A REDEFINES pair where exactly one member is alphanumeric shares true
+    // storage bytes: the numeric member's value lives in the alnum member's
+    // buffer as zoned decimal (plain PIC) or packed decimal (COMP-3). Same-kind
+    // pairs keep the existing converting value-copy sync (AliasCopy).
+    // Runs after pass 1 (links resolved) and BEFORE codegen, so emit_alias
+    // sees bgroup and emits Ins::ByteSync for these pairs.
+    let mut byte_groups: Vec<ByteGroup> = Vec::new();
+    for i in 0..var_decls.len() {
+        let link = match var_decls[i].link {
+            Some(l) => l,
+            None => continue,
+        };
+        if link > i {
+            continue; // handle each pair once, at the higher slot
+        }
+        let (lo, hi) = (link, i);
+        if var_decls[lo].alnum == var_decls[hi].alnum {
+            continue; // same-kind pair: value-copy sync, not byte-level
+        }
+        let (num, aln) = if var_decls[lo].alnum { (hi, lo) } else { (lo, hi) };
+        let nd = var_decls[num].int_digits + var_decls[num].dec_digits;
+        let nb = if var_decls[num].comp3 {
+            (nd + 2) / 2 // ceil((nd+1)/2): digit nibbles + sign nibble
+        } else {
+            nd.max(0)
+        };
+        let g = byte_groups.len();
+        byte_groups.push(ByteGroup {
+            num,
+            alnum: aln,
+            ndigits: nd,
+            dec: var_decls[num].dec_digits,
+            signed: var_decls[num].signed,
+            comp3: var_decls[num].comp3,
+            buf_len: nb.max(var_decls[aln].len.max(0)),
+        });
+        var_decls[num].bgroup = Some(g);
+        var_decls[aln].bgroup = Some(g);
     }
 
     // ---- pass 2: file table (global slots, per-unit name maps) ----
@@ -1265,6 +1398,7 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
 
     let mut cg = CG {
         strs: strs0,
+        hexstrs: HashMap::new(),
         unit_ids: progs.iter().map(|p| p.program_id.clone()).collect(),
         unit_linkage: unit_linkage.clone(),
         in_entry: true,
@@ -1368,7 +1502,8 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
     // optimization: dead code elimination (unreachable after Jmp/Halt)
     dce(&mut ins, &mut lines);
 
-    Ok(Compiled { ins, lines, strs: cg.strs, vars: cg.var_decls, cond88: cg.cond88_defs })
+    Ok(Compiled { ins, lines, strs: cg.strs, vars: cg.var_decls, cond88: cg.cond88_defs,
+                  byte_groups, hexstrs: cg.hexstrs })
 }
 
 // Dead-code elimination: keep instructions reachable from pc 0 or any
@@ -1478,6 +1613,8 @@ pub fn disasm(comp: &Compiled) {
             Ins::Round(m) => println!("ROUND step={}", m),
             Ins::AliasCopy { src, dst } => println!(
                 "ALIAS {} := {}", comp.vars[*dst].name, comp.vars[*src].name),
+            Ins::ByteSync { g, stored } => println!(
+                "BYTESYNC g={} via {}", g, comp.vars[*stored].name),
             Ins::StrCat { parts, dst } => {
                 println!("STRCAT -> {} ({} parts)", comp.vars[*dst].name, parts.len())
             }

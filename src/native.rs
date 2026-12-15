@@ -33,7 +33,12 @@ fn merr<E: std::fmt::Display>(e: E) -> String { e.to_string() }
 
 /// Layout of one data variable inside __vars.
 #[derive(Clone)]
-struct VarSlot { off: u32, len: usize, alnum: bool, dec: i32, int: i32 }
+struct VarSlot {
+    off: u32, len: usize, alnum: bool, dec: i32, int: i32,
+    /// byte-group index when this slot is a member of a mixed
+    /// numeric/alnum REDEFINES overlay (shared true storage bytes)
+    bg: Option<usize>,
+}
 
 /// Runtime helpers: (name, params, ret).
 const HELPERS: &[(&str, &[ir::Type], Option<ir::Type>)] = &[
@@ -45,6 +50,8 @@ const HELPERS: &[(&str, &[ir::Type], Option<ir::Type>)] = &[
     ("rt_print_scaled", &[I64], None),
     ("rt_format_num",   &[I64, I64, I64, I64, I64], Some(I64)),
     ("rt_parse_num",    &[I64, I64], Some(I64)),
+    ("rt_pack",         &[I64, I64, I64, I64, I64, I64], None),
+    ("rt_unpack",       &[I64, I64, I64, I64], Some(I64)),
     ("rt_str_cmp",      &[I64, I64, I64, I64], Some(I64)),
     ("rt_copy",         &[I64, I64, I64], None),
     ("rt_pad",          &[I64, I64], None),
@@ -428,6 +435,198 @@ impl Nat {
 // ------------------------------------------------------------- helpers B
 impl Nat {
     fn emit_helpers_b(&mut self) -> Res<()> {
+        // rt_pack(buf, val, ndigits, dec, signed, comp3) — write a
+        // byte-group numeric's true storage bytes into the alnum buffer:
+        // zoned decimal (ASCII digits; negative overpunch '{' for 0 and
+        // 'A'..'I' for 1..9 on the last digit) or packed decimal (COMP-3
+        // nibbles, sign C/D). Byte-for-byte parity with
+        // crate::bytes::{encode_zoned, encode_comp3}.
+        let sig = self.sig_of("rt_pack");
+        self.build_fn("rt_pack", Linkage::Local, &sig,
+            &["pow10"], &[],
+            &|cx: &mut Cx| {
+                let buf = cx.param(0); let val = cx.param(1); let nd = cx.param(2);
+                let dec = cx.param(3); let signed = cx.param(4); let comp3 = cx.param(5);
+                let done = cx.blk(); let packed = cx.blk(); let zoned = cx.blk();
+                cx.brif(cx.icmp(IntCC::NotEqual, comp3, cx.c(0)), packed, zoned);
+                // digit_at(d, p) = (d / 10^min(p,18)) % 10
+                let digit_at = |cx: &mut Cx, d: ir::Value, p: ir::Value| -> ir::Value {
+                    let p18 = cx.sel(cx.icmp(IntCC::SignedGreaterThan, p, cx.c(18)),
+                                     cx.c(18), p);
+                    cx.srem(cx.sdiv(d, cx.ld(cx.iadd(cx.sym("pow10"),
+                                             cx.imul(p18, cx.c(8))), 0)), cx.c(10))
+                };
+                // ---- zoned path ----
+                cx.at(zoned);
+                let ndc = cx.sel(cx.icmp(IntCC::SignedLessThan, nd, cx.c(0)), cx.c(0),
+                             cx.sel(cx.icmp(IntCC::SignedGreaterThan, nd, cx.c(18)),
+                                    cx.c(18), nd));
+                // |val| (two's-complement negate; never i64::MIN here)
+                let av = cx.sel(cx.icmp(IntCC::SignedLessThan, val, cx.c(0)),
+                                cx.isub(cx.c(0), val), val);
+                // D = (|val| / 10^max(2-dec,0)) % 10^nd — truncated to field
+                let e = cx.sel(cx.icmp(IntCC::SignedLessThan,
+                                       cx.isub(cx.c(2), dec), cx.c(0)),
+                               cx.c(0), cx.isub(cx.c(2), dec));
+                let d0 = cx.srem(cx.sdiv(av, cx.ld(cx.iadd(cx.sym("pow10"),
+                                       cx.imul(e, cx.c(8))), 0)),
+                                 cx.ld(cx.iadd(cx.sym("pow10"), cx.imul(ndc, cx.c(8))), 0));
+                let neg = cx.band(cx.sel(cx.icmp(IntCC::NotEqual, signed, cx.c(0)),
+                                         cx.c(1), cx.c(0)),
+                                  cx.sel(cx.icmp(IntCC::SignedLessThan, val, cx.c(0)),
+                                         cx.c(1), cx.c(0)));
+                let negb = cx.icmp(IntCC::NotEqual, neg, cx.c(0));
+                let i = cx.var(); cx.dvar(i, cx.c(0));
+                let cnd = cx.blk(); let bd = cx.blk();
+                cx.br(cnd);
+                cx.at(cnd);
+                let iv = cx.uvar(i);
+                cx.brif(cx.icmp(IntCC::UnsignedLessThan, iv, ndc), bd, done);
+                cx.at(bd);
+                let p = cx.isub(cx.isub(ndc, cx.c(1)), iv);
+                let digit = digit_at(cx, d0, p);
+                let ch = cx.iadd(cx.c(48), digit);
+                let islastb = cx.icmp(IntCC::Equal, iv, cx.isub(ndc, cx.c(1)));
+                let isovb = cx.band(negb, islastb);
+                let iszerob = cx.icmp(IntCC::Equal, digit, cx.c(0));
+                let ch = cx.sel(isovb,
+                                cx.sel(iszerob, cx.c(123), cx.iadd(cx.c(64), digit)),
+                                ch);
+                cx.stb(cx.iadd(buf, iv), ch);
+                cx.dvar(i, cx.iadd(iv, cx.c(1)));
+                cx.br(cnd);
+                // ---- packed path ----
+                cx.at(packed);
+                let ndc = cx.sel(cx.icmp(IntCC::SignedLessThan, nd, cx.c(0)), cx.c(0),
+                             cx.sel(cx.icmp(IntCC::SignedGreaterThan, nd, cx.c(18)),
+                                    cx.c(18), nd));
+                let av = cx.sel(cx.icmp(IntCC::SignedLessThan, val, cx.c(0)),
+                                cx.isub(cx.c(0), val), val);
+                let e = cx.sel(cx.icmp(IntCC::SignedLessThan,
+                                       cx.isub(cx.c(2), dec), cx.c(0)),
+                               cx.c(0), cx.isub(cx.c(2), dec));
+                let d0 = cx.srem(cx.sdiv(av, cx.ld(cx.iadd(cx.sym("pow10"),
+                                       cx.imul(e, cx.c(8))), 0)),
+                                 cx.ld(cx.iadd(cx.sym("pow10"), cx.imul(ndc, cx.c(8))), 0));
+                let neg = cx.band(cx.sel(cx.icmp(IntCC::NotEqual, signed, cx.c(0)),
+                                         cx.c(1), cx.c(0)),
+                                  cx.sel(cx.icmp(IntCC::SignedLessThan, val, cx.c(0)),
+                                         cx.c(1), cx.c(0)));
+                let negb = cx.icmp(IntCC::NotEqual, neg, cx.c(0));
+                let sign = cx.sel(negb, cx.c(13), cx.c(12)); // 0xD negative / 0xC positive
+                let bsn = cx.sdiv(cx.iadd(ndc, cx.c(2)), cx.c(2)); // ceil((nd+1)/2)
+                let stream = cx.imul(bsn, cx.c(2));
+                let lastidx = cx.isub(stream, cx.c(1));
+                let nib_at = |cx: &mut Cx, d: ir::Value, s: ir::Value| -> ir::Value {
+                    let islast = cx.icmp(IntCC::Equal, s, lastidx);
+                    let p = cx.isub(cx.isub(stream, cx.c(2)), s);
+                    let dv = digit_at(cx, d, p);
+                    cx.sel(islast, sign, dv)
+                };
+                let j = cx.var(); cx.dvar(j, cx.c(0));
+                let cnd2 = cx.blk(); let bd2 = cx.blk();
+                cx.br(cnd2);
+                cx.at(cnd2);
+                let jv = cx.uvar(j);
+                cx.brif(cx.icmp(IntCC::UnsignedLessThan, jv, bsn), bd2, done);
+                cx.at(bd2);
+                let s0 = cx.imul(jv, cx.c(2));
+                let n0 = nib_at(cx, d0, s0);
+                let n1 = nib_at(cx, d0, cx.iadd(s0, cx.c(1)));
+                cx.stb(cx.iadd(buf, jv), cx.iadd(cx.imul(n0, cx.c(16)), n1));
+                cx.dvar(j, cx.iadd(jv, cx.c(1)));
+                cx.br(cnd2);
+                cx.at(done);
+                cx.ret();
+            })?;
+        // rt_unpack(buf, ndigits, dec, comp3) -> i64 — strict decode of a
+        // byte-group buffer's true storage bytes (inverse of rt_pack).
+        // Any non-digit in a zoned field (except a final overpunch
+        // '{' / 'A'..'I') makes the whole field garbage and yields 0 —
+        // parity with crate::bytes::{decode_zoned, decode_comp3}.
+        let sig = self.sig_of("rt_unpack");
+        self.build_fn("rt_unpack", Linkage::Local, &sig,
+            &["pow10"], &[],
+            &|cx: &mut Cx| {
+                let buf = cx.param(0); let nd = cx.param(1);
+                let dec = cx.param(2); let comp3 = cx.param(3);
+                let pdone = cx.blk(); let packed = cx.blk(); let zoned = cx.blk();
+                cx.brif(cx.icmp(IntCC::NotEqual, comp3, cx.c(0)), packed, zoned);
+                // ---- zoned path ----
+                cx.at(zoned);
+                let ndc = cx.sel(cx.icmp(IntCC::SignedLessThan, nd, cx.c(0)), cx.c(0),
+                             cx.sel(cx.icmp(IntCC::SignedGreaterThan, nd, cx.c(18)),
+                                    cx.c(18), nd));
+                // scale = 10^max(2-dec, 0)
+                let e = cx.sel(cx.icmp(IntCC::SignedLessThan,
+                                       cx.isub(cx.c(2), dec), cx.c(0)),
+                               cx.c(0), cx.isub(cx.c(2), dec));
+                let scale = cx.ld(cx.iadd(cx.sym("pow10"), cx.imul(e, cx.c(8))), 0);
+                let zd = cx.var(); let zneg = cx.var(); let zbad = cx.var();
+                cx.dvar(zd, cx.c(0)); cx.dvar(zneg, cx.c(0)); cx.dvar(zbad, cx.c(0));
+                let i = cx.var(); cx.dvar(i, cx.c(0));
+                let cnd = cx.blk(); let bd = cx.blk(); let zdone = cx.blk();
+                cx.br(cnd);
+                cx.at(cnd);
+                let iv = cx.uvar(i);
+                cx.brif(cx.icmp(IntCC::UnsignedLessThan, iv, ndc), bd, zdone);
+                cx.at(bd);
+                let b = cx.ldb(cx.iadd(buf, iv));
+                let isdigb = cx.icmp(IntCC::UnsignedLessThan,
+                                     cx.isub(b, cx.c(48)), cx.c(10));
+                let islastb = cx.icmp(IntCC::Equal, iv, cx.isub(ndc, cx.c(1)));
+                let isbrb = cx.icmp(IntCC::Equal, b, cx.c(123)); // '{' = negative 0
+                let isaib = cx.icmp(IntCC::UnsignedLessThan,
+                                    cx.isub(b, cx.c(65)), cx.c(9)); // 'A'..'I'
+                let notdig = cx.icmp(IntCC::NotEqual,
+                                     cx.sel(isdigb, cx.c(0), cx.c(1)), cx.c(0));
+                let ov = cx.band(islastb, cx.band(notdig, cx.bor(isbrb, isaib)));
+                let valid = cx.bor(isdigb, cx.band(islastb, cx.bor(isbrb, isaib)));
+                let digit = cx.sel(isdigb, cx.isub(b, cx.c(48)),
+                               cx.sel(isbrb, cx.c(0), cx.isub(b, cx.c(65))));
+                cx.dvar(zd, cx.iadd(cx.imul(cx.uvar(zd), cx.c(10)), digit));
+                cx.dvar(zneg, cx.bor(cx.uvar(zneg), cx.sel(ov, cx.c(1), cx.c(0))));
+                cx.dvar(zbad, cx.bor(cx.uvar(zbad), cx.sel(valid, cx.c(0), cx.c(1))));
+                cx.dvar(i, cx.iadd(iv, cx.c(1)));
+                cx.br(cnd);
+                cx.at(zdone);
+                let scaled = cx.imul(cx.uvar(zd), scale);
+                let badb = cx.icmp(IntCC::NotEqual, cx.uvar(zbad), cx.c(0));
+                let negb = cx.icmp(IntCC::NotEqual, cx.uvar(zneg), cx.c(0));
+                cx.retn(cx.sel(badb, cx.c(0),
+                           cx.sel(negb, cx.isub(cx.c(0), scaled), scaled)));
+                // ---- packed path ----
+                cx.at(packed);
+                let ndc = cx.sel(cx.icmp(IntCC::SignedLessThan, nd, cx.c(0)), cx.c(0),
+                             cx.sel(cx.icmp(IntCC::SignedGreaterThan, nd, cx.c(18)),
+                                    cx.c(18), nd));
+                let e = cx.sel(cx.icmp(IntCC::SignedLessThan,
+                                       cx.isub(cx.c(2), dec), cx.c(0)),
+                               cx.c(0), cx.isub(cx.c(2), dec));
+                let scale = cx.ld(cx.iadd(cx.sym("pow10"), cx.imul(e, cx.c(8))), 0);
+                let bsn = cx.sdiv(cx.iadd(ndc, cx.c(2)), cx.c(2));
+                let stream = cx.imul(bsn, cx.c(2));
+                let pd = cx.var(); cx.dvar(pd, cx.c(0));
+                let s = cx.var(); cx.dvar(s, cx.c(0));
+                let cnd2 = cx.blk(); let bd2 = cx.blk();
+                cx.br(cnd2);
+                cx.at(cnd2);
+                let sv = cx.uvar(s);
+                let limit = cx.isub(stream, cx.c(1));
+                cx.brif(cx.icmp(IntCC::UnsignedLessThan, sv, limit), bd2, pdone);
+                cx.at(bd2);
+                let byte = cx.ldb(cx.iadd(buf, cx.sdiv(sv, cx.c(2))));
+                let evenb = cx.icmp(IntCC::Equal, cx.band(sv, cx.c(1)), cx.c(0));
+                let nib = cx.sel(evenb, cx.sdiv(byte, cx.c(16)), cx.band(byte, cx.c(15)));
+                cx.dvar(pd, cx.iadd(cx.imul(cx.uvar(pd), cx.c(10)), nib));
+                cx.dvar(s, cx.iadd(sv, cx.c(1)));
+                cx.br(cnd2);
+                cx.at(pdone);
+                let lastb = cx.ldb(cx.iadd(buf, cx.isub(bsn, cx.c(1))));
+                let negb = cx.icmp(IntCC::Equal, cx.band(lastb, cx.c(15)), cx.c(13));
+                let scaled = cx.imul(cx.uvar(pd), scale);
+                cx.retn(cx.sel(negb, cx.isub(cx.c(0), scaled), scaled));
+            })?;
         // rt_print_int(v)
         let sig = self.sig_of("rt_print_int");
         self.build_fn("rt_print_int", Linkage::Local, &sig,
@@ -937,33 +1136,61 @@ impl Nat {
 impl Nat {
     fn new(comp: &Compiled) -> Res<Nat> {
         // ---- data layout ----
+        // Byte-group membership: the alnum member of a mixed REDEFINES
+        // overlay owns a `buf_len`-byte buffer holding the shared true
+        // storage bytes; the numeric member keeps its 8-byte i64 slot.
+        let mut alnum_bg: HashMap<usize, usize> = HashMap::new();
+        let mut num_bg: HashMap<usize, usize> = HashMap::new();
+        for (g, grp) in comp.byte_groups.iter().enumerate() {
+            alnum_bg.insert(grp.alnum, g);
+            num_bg.insert(grp.num, g);
+        }
         let mut vars = Vec::new();
         let mut vars_bytes: Vec<u8> = Vec::new();
-        for d in &comp.vars {
+        for (di, d) in comp.vars.iter().enumerate() {
             let len = d.len.max(0) as usize;
             let off = vars_bytes.len();
             if d.alnum {
-                let mut b = vec![b' '; len];
-                if let Some(Item::Str(s)) = &d.init {
-                    let sb = s.as_bytes();
-                    let m = sb.len().min(len);
-                    b[..m].copy_from_slice(&sb[..m]);
+                let g = alnum_bg.get(&di).copied();
+                let region = match g {
+                    Some(g) => comp.byte_groups[g].buf_len.max(0) as usize,
+                    None => len,
+                };
+                let mut b = vec![b' '; region];
+                match g {
+                    Some(g) => {
+                        // shared group buffer: true init bytes, space-padded
+                        let raw = crate::vm::group_init_bytes(comp, g);
+                        let m = raw.len().min(region);
+                        b[..m].copy_from_slice(&raw[..m]);
+                    }
+                    None => {
+                        if let Some(Item::Str(s)) = &d.init {
+                            let sb = s.as_bytes();
+                            let m = sb.len().min(len);
+                            b[..m].copy_from_slice(&sb[..m]);
+                        }
+                    }
                 }
                 vars_bytes.extend_from_slice(&b);
                 vars.push(VarSlot { off: off as u32, len, alnum: true,
-                                    dec: d.dec_digits, int: d.int_digits });
+                                    dec: d.dec_digits, int: d.int_digits, bg: g });
             } else {
                 let v = match &d.init { Some(Item::Num(n)) => *n, _ => 0 };
                 vars_bytes.extend_from_slice(&v.to_le_bytes());
                 vars.push(VarSlot { off: off as u32, len: 8, alnum: false,
-                                    dec: d.dec_digits, int: d.int_digits });
+                                    dec: d.dec_digits, int: d.int_digits,
+                                    bg: num_bg.get(&di).copied() });
             }
         }
         let mut strs = Vec::new();
         let mut strs_bytes: Vec<u8> = Vec::new();
-        for s in &comp.strs {
-            strs.push((strs_bytes.len() as u32, s.len()));
-            strs_bytes.extend_from_slice(s.as_bytes());
+        for (si, s) in comp.strs.iter().enumerate() {
+            // hex-literal entries pool their true raw bytes
+            let raw = comp.hexstrs.get(&si).cloned()
+                .unwrap_or_else(|| s.as_bytes().to_vec());
+            strs.push((strs_bytes.len() as u32, raw.len()));
+            strs_bytes.extend_from_slice(&raw);
             strs_bytes.push(0); // NUL-terminate: C APIs (CreateFileA) need it
         }
         let mut pow10: Vec<u8> = Vec::new();
@@ -1054,6 +1281,22 @@ impl Nat {
         // to the native layout: 8-byte LE numerics, space-padded alnum.
         let mut vars_bytes: Vec<u8> = Vec::new();
         for (v, slot) in init_values(comp).iter().zip(self.vars.iter()) {
+            if slot.alnum {
+                if let Some(g) = slot.bg {
+                    // byte-group buffer: raw storage bytes (may contain
+                    // bytes >= 0x80 that the UTF-8 chars view would corrupt)
+                    let raw = crate::vm::group_init_bytes(comp, g);
+                    vars_bytes.extend_from_slice(&raw);
+                    continue;
+                }
+                let mut b = vec![b' '; slot.len];
+                let sb = match v { Value::Str(s) => s.clone(), _ => String::new() };
+                let sb = sb.as_bytes();
+                let m = sb.len().min(slot.len);
+                b[..m].copy_from_slice(&sb[..m]);
+                vars_bytes.extend_from_slice(&b);
+                continue;
+            }
             match v {
                 Value::Str(s) => {
                     let mut b = vec![b' '; slot.len];
@@ -1067,8 +1310,10 @@ impl Nat {
         }
         self.def_data("vars", Linkage::Local, true, vars_bytes)?;
         let mut strs_bytes: Vec<u8> = Vec::new();
-        for s in &comp.strs {
-            strs_bytes.extend_from_slice(s.as_bytes());
+        for (si, s) in comp.strs.iter().enumerate() {
+            let raw = comp.hexstrs.get(&si).cloned()
+                .unwrap_or_else(|| s.as_bytes().to_vec());
+            strs_bytes.extend_from_slice(&raw);
             strs_bytes.push(0); // keep in sync with the offset table above
         }
         self.def_data("strs", Linkage::Local, false, strs_bytes)?;
@@ -1736,7 +1981,7 @@ impl Nat {
                     | Ins::Ret | Ins::Halt | Ins::Raise(_) | Ins::Div
                     | Ins::FnLen | Ins::FnInt | Ins::OpenFile { .. }
                     | Ins::LoadVarS(..) | Ins::StoreVarS(..)
-                    | Ins::DisplayVarS(..) => true,
+                    | Ins::DisplayVarS(..) | Ins::ByteSync { .. } => true,
                     Ins::WriteRec { st, .. } | Ins::ReadRec { st, .. } => {
                         *st != NO_STATUS
                     }
@@ -1815,11 +2060,27 @@ impl Nat {
                             if sl.alnum {
                                 match sty {
                                     StTy::Num => {
-                                        cx.call("rt_format_num",
-                                            &[dst, val,
-                                              cx.c(sl.dec as i64),
-                                              cx.c(sl.int as i64),
-                                              cx.c(sl.len as i64)]);
+                                        if let Some(g) = sl.bg {
+                                            // byte-group alnum member: store
+                                            // the true storage bytes
+                                            // (zoned or packed), space-filled
+                                            // to the group buffer length
+                                            let grp = &comp.byte_groups[g];
+                                            cx.call("rt_pad",
+                                                &[dst, cx.c(grp.buf_len.max(0) as i64)]);
+                                            cx.call("rt_pack",
+                                                &[dst, val,
+                                                  cx.c(grp.ndigits as i64),
+                                                  cx.c(grp.dec as i64),
+                                                  cx.c(grp.signed as i64),
+                                                  cx.c(grp.comp3 as i64)]);
+                                        } else {
+                                            cx.call("rt_format_num",
+                                                &[dst, val,
+                                                  cx.c(sl.dec as i64),
+                                                  cx.c(sl.int as i64),
+                                                  cx.c(sl.len as i64)]);
+                                        }
                                     }
                                     StTy::Str(slen) => {
                                         let m = sl.len.min(slen);
@@ -1840,6 +2101,10 @@ impl Nat {
                                         cx.st(cx.sym("vars"), sl.off as i32, val);
                                     }
                                     StTy::Str(slen) => {
+                                        // MOVE string -> numeric field is
+                                        // always a numeric conversion; the
+                                        // raw-bytes rule belongs to the alnum
+                                        // member of a byte group.
                                         let x = cx.call("rt_parse_num",
                                             &[val, cx.c(slen as i64)]).unwrap();
                                         cx.st(cx.sym("vars"), sl.off as i32, x);
@@ -2464,6 +2729,35 @@ impl Nat {
                                     cx.st(cx.sym("vars"), dd.off as i32, v);
                                 }
                             }
+                            cx.br(next);
+                        }
+                        Ins::ByteSync { g, stored } => {
+                            // byte-level REDEFINES overlay: the alnum member's
+                            // buffer holds the shared true storage bytes.
+                            // Numeric side stored -> re-encode its value;
+                            // alnum side stored -> strict-decode the buffer.
+                            let grp = &comp.byte_groups[*g];
+                            let ns = &vars[grp.num];
+                            let als = &vars[grp.alnum];
+                            let na = cx.iadd(cx.sym("vars"), cx.c(ns.off as i64));
+                            let aa = cx.iadd(cx.sym("vars"), cx.c(als.off as i64));
+                            let bsd = cx.blk(); let nside = cx.blk(); let aside = cx.blk();
+                            let isnum = cx.icmp(IntCC::Equal,
+                                cx.c(*stored as i64), cx.c(grp.num as i64));
+                            cx.brif(isnum, nside, aside);
+                            cx.at(nside);
+                            let v = cx.ld(na, 0);
+                            cx.call("rt_pack", &[aa, v,
+                                cx.c(grp.ndigits as i64), cx.c(grp.dec as i64),
+                                cx.c(grp.signed as i64), cx.c(grp.comp3 as i64)]);
+                            cx.br(bsd);
+                            cx.at(aside);
+                            let x = cx.call("rt_unpack", &[aa,
+                                cx.c(grp.ndigits as i64), cx.c(grp.dec as i64),
+                                cx.c(grp.comp3 as i64)]).unwrap();
+                            cx.st(cx.sym("vars"), ns.off as i32, x);
+                            cx.br(bsd);
+                            cx.at(bsd);
                             cx.br(next);
                         }
                         Ins::StrCat { .. } | Ins::StrSplit { .. }
