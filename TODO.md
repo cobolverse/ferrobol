@@ -1,7 +1,7 @@
 # Ferrobol — status & next ideas
 
 ## Status (green)
-- 41-program suite (82 backend runs) passes on both backends (stack VM + Cranelift native .exe), output identical; negative tests live in neg/ (must exit 1) and are automated in scripts/run_tests.sh. GitHub Actions CI (.github/workflows/test.yml) runs build + the whole suite on every push (windows-latest; GNU toolchain via rust-toolchain.toml).
+- 43-program suite (86 backend runs) passes on both backends (stack VM + Cranelift native .exe), output identical; negative tests live in neg/ (must exit 1) and are automated in scripts/run_tests.sh. GitHub Actions CI (.github/workflows/test.yml) runs build + the whole suite on every push (windows-latest; GNU toolchain via rust-toolchain.toml).
 - Dual backends: `ferrobol prog.cbl` (VM), `ferrobol prog.cbl --native` (standalone exe via rust-lld).
 - Constant folding with jump/call target remapping (bytecode.rs: fold_constants).
 - Intrinsics: LENGTH, INTEGER, MAX, MIN, SUM, MEAN, NUMVAL (numeric results scaled ×100).
@@ -50,14 +50,29 @@
   neg/call-argc, neg/call-unknown, neg/call-type.
 - VALUE clauses accept a leading minus sign; DATA DIVISION is optional
   (a unit may be just ID + PROCEDURE DIVISION).
+- Hex literals: `X'4D4341'` (even digit count only) lex/parse to raw
+  storage bytes usable in VALUE clauses, MOVEs, STRING, DISPLAY and
+  comparisons; both backends carry the true bytes (Compiled.hexstrs).
+  Tests hexlit.cbl, neg/badhex.cbl, neg/badhex2.cbl
+- USAGE COMP-3 / PACKED-DECIMAL: parsed, validated (alnum items are a
+  compile error) and given true packed-byte storage whenever the item
+  participates in a byte-level REDEFINES pair (nibble digits + C/D sign).
+- Byte-level REDEFINES: an alnum/numeric REDEFINES pair now shares its
+  target's TRUE storage bytes (src/bytes.rs zoned+packed encode/decode,
+  EBCDIC-style overpunch signs 1-9->A-I, 0->{). Detection runs after
+  link resolution and before codegen; stores emit Ins::ByteSync which
+  both backends lower (native: rt_pack/rt_unpack + block-splitting,
+  ByteSync is a block terminator in the dispatch layout). MOVE string ->
+  numeric member stays a numeric conversion; the raw-bytes rule applies
+  to the alnum member. Same-kind pairs keep converting value-copy sync.
+  Test bytere.cbl; redef.cbl references regenerated (true-byte output).
 
 ## Next ideas (pick one)
 - REDEFINES on OCCURS tables (needs per-element alias propagation).
-- Zoned-decimal byte-level REDEFINES semantics (current model converts values).
 - SET with multiple targets (`SET a, b TO n`) and POINTER usage.
-- Byte-level REDEFINES model (raw zoned/packed decimal bytes) — the
-  prerequisite for true COMP-3 packed storage (USAGE COMP-3 is accepted
-  and validated today; values stay in the scaled-numeric form).
+- Chained byte-level REDEFINES (A REDEFINES B REDEFINES C) — pairs are
+  detected pairwise today; three-way chains are rejected.
+- COPY ... REPLACING (string substitution inside copybooks).
 
 ## Gotchas learned
 - Paragraph code is emitted per-chunk and concatenated; branch targets patched directly with paragraph-local positions are WRONG — always register fixups (Target::Label + new_label) so the layout bases get added.
