@@ -12,6 +12,7 @@
 - OCCURS tables with runtime subscripts (LoadVarS/StoreVarS, bounds-checked on both backends).
 
 ## Done since last check
+- EXIT PARAGRAPH / EXIT PERFORM [CYCLE] / EXIT PROGRAM: EXIT PARAGRAPH jumps to the paragraph's trailing Ret (a label placed when the paragraph ends), EXIT PERFORM [CYCLE] uses a loop-label stack for inline PERFORM TIMES/UNTIL, EXIT PROGRAM is GOBACK in a called unit and a no-op in the entry unit. EXIT SECTION and EXIT PERFORM outside a loop are compile errors. Output of exitpara.cbl matches GnuCOBOL 3.1.2 byte for byte; tests exitpara.cbl, neg/exitperf-outside.cbl, neg/exitsection.cbl
 - ROUNDED clause: `ROUNDED` on COMPUTE/ADD/SUBTRACT/MULTIPLY/DIVIDE rounds the result to the receiving field's decimal places (half away from zero) via the new Ins::Round opcode; both backends; test rounded.cbl
 - SET/INDEX: `SET v TO n`, `SET v UP BY n`, `SET v DOWN BY n` (desugared to MOVE/ADD/SUBTRACT in the parser); `USAGE INDEX` data clause accepted; string operands rejected (neg/setstr.cbl); test setidx.cbl
 - REDEFINES: overlay items link in VarDecl (`link`); every named-variable store propagates via the new Ins::AliasCopy (converts Num<->Str per the partner's PIC); init values propagate in vm::init_values (shared by VM and native, later declaration wins); REDEFINES on OCCURS tables / unknown targets / chained redefinitions rejected at compile time; tests redef.cbl, neg/redef-unknown.cbl, neg/redef-table.cbl

@@ -232,6 +232,12 @@ struct CG {
     label_defs: HashMap<usize, (usize, usize)>, // label -> (para idx, local pos)
     cur_par: usize,
     next_label: usize,
+    /// Label of the current paragraph's trailing Ret, allocated by the
+    /// first `EXIT PARAGRAPH` in it and placed when the paragraph ends.
+    para_exit: Option<usize>,
+    /// Enclosing inline PERFORM loops, innermost last:
+    /// (next-iteration label, loop-end label) for EXIT PERFORM [CYCLE].
+    loop_stack: Vec<(usize, usize)>,
     // completed paragraphs: (ins, lines, fixups)
     done: Vec<(Vec<Ins>, Vec<u32>, Vec<(usize, Target)>)>, // fixup: (par, local, target)
 }
@@ -727,6 +733,40 @@ impl CG {
 
             Stmt::Continue | Stmt::Exit => {}
 
+            Stmt::ExitParagraph => {
+                let l = match self.para_exit {
+                    Some(l) => l,
+                    None => {
+                        let l = self.new_label();
+                        self.para_exit = Some(l);
+                        l
+                    }
+                };
+                self.jmp(Target::Label(l));
+            }
+
+            Stmt::ExitPerform { cycle } => {
+                let (next, end) = match self.loop_stack.last() {
+                    Some(&p) => p,
+                    None => {
+                        return Err(format!(
+                            "EXIT PERFORM{} outside an inline PERFORM (line {})",
+                            if *cycle { " CYCLE" } else { "" },
+                            self.cur_line
+                        ))
+                    }
+                };
+                self.jmp(Target::Label(if *cycle { next } else { end }));
+            }
+
+            Stmt::ExitProgram => {
+                // Standard COBOL: EXIT PROGRAM in a program that was not
+                // called is ignored; in a called unit it is GOBACK.
+                if !self.in_entry {
+                    self.emit(Ins::Ret);
+                }
+            }
+
             Stmt::Open { file, mode } => {
                 let fidx = *self.file_index.get(file.as_str()).ok_or_else(|| {
                     format!("OPEN of '{}' which has no FD in FILE SECTION", file)
@@ -1038,7 +1078,12 @@ impl CG {
                 self.emit(Ins::Cmp(CmpOp::Lt));
                 let lend = self.new_label();
                 self.jmp_op(Ins::JmpF, Target::Label(lend));
-                self.gen_stmts(body, &[])?;
+                let lnext = self.new_label();
+                self.loop_stack.push((lnext, lend));
+                let r = self.gen_stmts(body, &[]);
+                self.loop_stack.pop();
+                r?;
+                self.label_defs.insert(lnext, (self.cur_par, self.here()));
                 self.emit(Ins::LoadVar(ctr));
                 self.emit(Ins::PushNum(100));
                 self.emit(Ins::Add);
@@ -1053,7 +1098,10 @@ impl CG {
                 self.gen_cond(cond)?;
                 let lend = self.new_label();
                 self.jmp_op(Ins::JmpT, Target::Label(lend));
-                self.gen_stmts(body, &[])?;
+                self.loop_stack.push((lstart, lend));
+                let r = self.gen_stmts(body, &[]);
+                self.loop_stack.pop();
+                r?;
                 self.jmp(Target::Label(lstart));
                 self.label_defs.insert(lend, (self.cur_par, self.here()));
             }
@@ -1444,6 +1492,8 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
         label_defs: HashMap::new(),
         cur_par: 0,
         next_label: 0,
+        para_exit: None,
+        loop_stack: Vec::new(),
         done: Vec::new(),
     };
 
@@ -1463,7 +1513,14 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
             cg.lines = Vec::new();
             cg.fixups = Vec::new();
             cg.cur_line = body_lines.first().copied().unwrap_or(1);
+            cg.para_exit = None;
             cg.gen_stmts(body, body_lines)?;
+            // EXIT PARAGRAPH lands on the paragraph's own Ret, so a PERFORM
+            // returns to its caller and fall-through continues to the next
+            // paragraph exactly as if the body had run to its end.
+            if let Some(l) = cg.para_exit.take() {
+                cg.label_defs.insert(l, (cg.cur_par, cg.here()));
+            }
             cg.emit(Ins::Ret);
             let fixups_local: Vec<(usize, Target)> =
                 cg.fixups.iter().map(|(i, t)| (*i, t.clone())).collect();

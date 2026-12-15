@@ -63,7 +63,16 @@ pub enum Stmt {
     GoBack,
     StopRun,
     Continue,
+    /// Plain `EXIT` — a no-op that only marks the end of a paragraph.
     Exit,
+    /// `EXIT PARAGRAPH` — jump to the end of the current paragraph (its
+    /// implicit return), skipping the statements after it.
+    ExitParagraph,
+    /// `EXIT PERFORM` / `EXIT PERFORM CYCLE` inside an inline PERFORM:
+    /// leave the loop, or skip to its next iteration.
+    ExitPerform { cycle: bool },
+    /// `EXIT PROGRAM` — GOBACK in a called unit; ignored in the entry unit.
+    ExitProgram,
     /// `CALL 'name' USING [BY REFERENCE|BY CONTENT] arg, ... [RETURNING field]`
     /// — a static call to another program unit in the same source file.
     /// Each USING argument carries its passing mode; RETURNING is an extra
