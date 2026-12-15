@@ -58,11 +58,18 @@ variables), and `88`-level condition names (`VALUE n`, `VALUE n THRU m`,
 `VALUE "literal"`). Alphanumerics are space-padded to fixed length and
 right-trimmed on display; numerics are zero-padded per the PIC and
 stored as exact i64 fixed-point scaled by 100. `USAGE INDEX` items
-(numeric, subscript-friendly) and `REDEFINES` overlays are supported:
-a redefining item shares its target's storage at the value level —
-storing to either alias converts and propagates to the other (byte-level
-zoned-decimal semantics are approximated; REDEFINES on OCCURS tables
-and chained redefinitions are rejected at compile time).
+(numeric, subscript-friendly) and `REDEFINES` overlays are supported.
+A REDEFINES pair that overlays an alphanumeric field with a numeric one
+shares **true storage bytes**: the numeric value lives in the alnum
+member's buffer as zoned decimal (`PIC 9`/`S9` with EBCDIC-style
+overpunch signs — digits 1-9 map to `A`-`I`, 0 to `{`) or COMP-3 packed
+decimal (digit nibbles plus a low-order sign nibble, `C`/`D`), and
+storing to either member re-encodes or strict-decodes through the
+shared buffer (garbage decodes to 0). Same-kind pairs (numeric/numeric,
+alnum/alnum) keep value-copy sync. Hex literals `X'4D4341'` (even
+number of hex digits only) give raw byte values — for `VALUE` clauses
+and MOVEs. REDEFINES on OCCURS tables and chained redefinitions are
+rejected at compile time.
 
 **Statements:**
 - `DISPLAY` (strings, variables, numbers; multiple items per line)
@@ -98,10 +105,11 @@ and chained redefinitions are rejected at compile time).
 - `ROUNDED` on `COMPUTE` / `ADD` / `SUBTRACT` / `MULTIPLY` / `DIVIDE`:
   the result is rounded to the receiving field's decimal places (half
   away from zero), e.g. `COMPUTE B = A / 3 ROUNDED` with `B PIC 9(3)`
-- `USAGE COMP-3` / `PACKED-DECIMAL` on numeric items: accepted and
-  validated (alphanumeric items are a compile error). Values are held in
-  the compiler's scaled-numeric form; true packed-byte storage is part of
-  the future byte-level REDEFINES model.
+- `USAGE COMP-3` / `PACKED-DECIMAL` on numeric items: parsed and
+  validated (alphanumeric items are a compile error). Values are held
+  in the compiler's scaled-numeric form; when the item participates in
+  a byte-level REDEFINES pair the shared buffer uses true packed-byte
+  storage (digit nibbles + low-order sign nibble `C`/`D`).
 - `COPY bookname.` — textual inclusion of a `.cpy` copybook (searched in
   the including file's directory, then its `copybooks/` subdir); COPYs
   may nest inside copybooks (max depth 16); keyword is case-insensitive;
