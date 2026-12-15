@@ -837,6 +837,33 @@ impl Parser {
                 }
             }
 
+            // second chance: OCCURS written after REDEFINES
+            // (standard order is PIC, REDEFINES, OCCURS)
+            // OCCURS n TIMES clause (chains for nested / multi-dimensional tables)
+            while self.at_word("OCCURS") {
+                self.eat();
+                let mut dim = match self.eat() {
+                    Tok::Num(n) if n >= 1 => n as i32,
+                    t => return Err(self.perr(format!("bad OCCURS count, found {:?}", t))),
+                };
+                if self.at_word("TO") {
+                    self.eat();
+                    dim = match self.eat() {
+                        Tok::Num(n) if n >= 1 => n as i32,
+                        t => return Err(self.perr(format!("bad OCCURS max, found {:?}", t))),
+                    };
+                }
+                self.eat_word("TIMES")?;
+                if self.at_word("DEPENDING") {
+                    self.eat();
+                    self.eat_word("ON")?;
+                    odo = match self.eat() {
+                        Tok::Word(w) => Some(w),
+                        t => return Err(self.perr(format!("bad DEPENDING ON name, found {:?}", t))),
+                    };
+                }
+                occurs.push(dim);
+            }
             // defaults when PIC omitted
             if !have_pic {
                 match &value {

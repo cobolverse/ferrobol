@@ -1,0 +1,10 @@
+compiled OCURRED (4 data items, 1 paragraphs, 49 instructions)
+123
+456
+789
+000
+123
+A1B
+0011
+0022
+0033

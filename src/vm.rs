@@ -518,6 +518,33 @@ impl<'a> VM<'a> {
                     }
                     let idx = base + (sub - 1) as usize;
                     self.vars[idx] = VM::convert(v, &self.comp.vars[idx]);
+                    // per-element REDEFINES sync: the partner element
+                    // mirrors the stored value in its own type. For a
+                    // byte-group member the alnum side holds the true
+                    // storage bytes (zoned/packed), so encode/decode;
+                    // otherwise convert like the named-store alias path.
+                    if let Some(lk) = self.comp.vars[idx].link {
+                        let sd = self.comp.vars[idx].clone();
+                        let pd = self.comp.vars[lk].clone();
+                        let src = self.vars[idx].clone();
+                        if let Some(g) = sd.bgroup.or(pd.bgroup) {
+                            if pd.alnum {
+                                if let Value::Num(n) = &src {
+                                    let mut s: String = bytes::encode(*n, &sd.spec())
+                                        .iter().map(|&b| b as char).collect();
+                                    let w = pd.len.max(0) as usize;
+                                    s.truncate(w);
+                                    while s.chars().count() < w { s.push(' '); }
+                                    self.vars[lk] = Value::Str(s);
+                                }
+                            } else if let Value::Str(s) = &src {
+                                let bs: Vec<u8> = s.chars().map(|c| c as u8).collect();
+                                self.vars[lk] = Value::Num(bytes::decode(&bs, &pd.spec()));
+                            }
+                        } else {
+                            self.vars[lk] = VM::convert(src, &pd);
+                        }
+                    }
                 }
                 Ins::Add | Ins::Sub | Ins::Mul | Ins::Div => {
                     let b = self.stack.pop().ok_or("stack underflow")?;

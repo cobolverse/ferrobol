@@ -1238,15 +1238,6 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
             // REDEFINES: link this item's slot with the original's, within
             // the unit (cross-unit overlays are not a thing).
             if let Some(orig) = &d.redefines {
-                if !d.occurs.is_empty() || d.odo.is_some() {
-                    return Err(format!(
-                        "REDEFINES '{}': cannot combine with OCCURS", d.name));
-                }
-                if groups.contains_key(orig) {
-                    return Err(format!(
-                        "REDEFINES '{}': '{}' is an OCCURS table (overlaying tables not supported)",
-                        d.name, orig));
-                }
                 let os = *var_index.get(orig.as_str()).ok_or_else(|| {
                     format!("REDEFINES '{}': '{}' is not a defined data item", d.name, orig)
                 })?;
@@ -1258,8 +1249,43 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
                 let ns = *var_index.get(d.name.as_str()).ok_or_else(|| {
                     format!("REDEFINES '{}': internal error resolving own slot", d.name)
                 })?;
-                var_decls[os].link = Some(ns);
-                var_decls[ns].link = Some(os);
+                if let Some(&(ot, on, odep, _)) = groups.get(orig) {
+                    // table redefines: both sides OCCURS with the same
+                    // element count; element k of this table overlays
+                    // element k of the target (per-element links, synced
+                    // by the subscripted store paths in VM and native)
+                    if d.odo.is_some() {
+                        return Err(format!(
+                            "REDEFINES '{}': cannot combine with DEPENDING ON", d.name));
+                    }
+                    if odep != usize::MAX {
+                        return Err(format!(
+                            "REDEFINES '{}': '{}' has a varying size (DEPENDING ON)",
+                            d.name, orig));
+                    }
+                    if d.occurs.is_empty() {
+                        return Err(format!(
+                            "REDEFINES '{}': '{}' is an OCCURS table but this item is not (scalar overlaying tables not supported)",
+                            d.name, orig));
+                    }
+                    let on_own: usize = d.occurs.iter().map(|n| *n as usize).product();
+                    if on_own != on {
+                        return Err(format!(
+                            "REDEFINES '{}': target table has {} elements, this table has {}",
+                            d.name, on, on_own));
+                    }
+                    for k in 0..on {
+                        var_decls[ot + k].link = Some(ns + k);
+                        var_decls[ns + k].link = Some(ot + k);
+                    }
+                } else {
+                    if !d.occurs.is_empty() || d.odo.is_some() {
+                        return Err(format!(
+                            "REDEFINES '{}': cannot combine with OCCURS", d.name));
+                    }
+                    var_decls[os].link = Some(ns);
+                    var_decls[ns].link = Some(os);
+                }
             }
         }
         let mut link_slots = Vec::new();

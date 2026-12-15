@@ -38,6 +38,9 @@ struct VarSlot {
     /// byte-group index when this slot is a member of a mixed
     /// numeric/alnum REDEFINES overlay (shared true storage bytes)
     bg: Option<usize>,
+    /// per-element REDEFINES partner slot (table overlays link element
+    /// k to element k; None for plain slots)
+    link: Option<usize>,
 }
 
 /// Runtime helpers: (name, params, ret).
@@ -1174,13 +1177,15 @@ impl Nat {
                 }
                 vars_bytes.extend_from_slice(&b);
                 vars.push(VarSlot { off: off as u32, len, alnum: true,
-                                    dec: d.dec_digits, int: d.int_digits, bg: g });
+                                    dec: d.dec_digits, int: d.int_digits, bg: g,
+                                    link: d.link });
             } else {
                 let v = match &d.init { Some(Item::Num(n)) => *n, _ => 0 };
                 vars_bytes.extend_from_slice(&v.to_le_bytes());
                 vars.push(VarSlot { off: off as u32, len: 8, alnum: false,
                                     dec: d.dec_digits, int: d.int_digits,
-                                    bg: num_bg.get(&di).copied() });
+                                    bg: num_bg.get(&di).copied(),
+                                    link: d.link });
             }
         }
         let mut strs = Vec::new();
@@ -2214,6 +2219,63 @@ impl Nat {
                                         let x = cx.call("rt_parse_num",
                                             &[val, cx.c(slen as i64)]).unwrap();
                                         cx.st(dst, 0, x);
+                                    }
+                                }
+                            }
+                            // per-element REDEFINES sync: the partner
+                            // element mirrors the stored value in its own
+                            // type (links are uniform across the table)
+                            if let Some(lk) = vars[*base].link {
+                                let sd = &vars[*base];
+                                let pd = &vars[lk];
+                                let pstride = if lk + 1 < vars.len() {
+                                    (vars[lk + 1].off - pd.off) as i64
+                                } else { 0 };
+                                let pdst = cx.iadd(
+                                    cx.iadd(cx.sym("vars"), cx.c(pd.off as i64)),
+                                    cx.imul(cx.isub(sub, cx.c(1)), cx.c(pstride)));
+                                if let Some(g) = sd.bg.or(pd.bg) {
+                                    let grp = &comp.byte_groups[g];
+                                    if pd.alnum {
+                                        let v = cx.ld(dst, 0);
+                                        cx.call("rt_pack",
+                                            &[pdst, v,
+                                              cx.c(grp.ndigits as i64),
+                                              cx.c(grp.dec as i64),
+                                              cx.c(grp.signed as i64),
+                                              cx.c(grp.comp3 as i64)]);
+                                    } else {
+                                        let x = cx.call("rt_unpack",
+                                            &[dst,
+                                              cx.c(grp.ndigits as i64),
+                                              cx.c(grp.dec as i64),
+                                              cx.c(grp.comp3 as i64)]).unwrap();
+                                        cx.st(pdst, 0, x);
+                                    }
+                                } else if sl.alnum {
+                                    if pd.alnum {
+                                        let m = sl.len.min(pd.len);
+                                        if m > 0 {
+                                            cx.call("rt_copy", &[pdst, dst, cx.c(m as i64)]);
+                                        }
+                                        if pd.len > m {
+                                            cx.call("rt_pad",
+                                                &[cx.iadd(pdst, cx.c(m as i64)),
+                                                  cx.c((pd.len - m) as i64)]);
+                                        }
+                                    } else {
+                                        let x = cx.call("rt_parse_num",
+                                            &[dst, cx.c(sl.len as i64)]).unwrap();
+                                        cx.st(pdst, 0, x);
+                                    }
+                                } else {
+                                    let v = cx.ld(dst, 0);
+                                    if pd.alnum {
+                                        cx.call("rt_format_num",
+                                            &[pdst, v, cx.c(pd.dec as i64),
+                                              cx.c(pd.int as i64), cx.c(pd.len as i64)]);
+                                    } else {
+                                        cx.st(pdst, 0, v);
                                     }
                                 }
                             }
