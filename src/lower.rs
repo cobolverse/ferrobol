@@ -415,7 +415,10 @@ fn data_value(v: &cf::Value, alnum: bool, len: i32, pos: Pos) -> R<Option<Item>>
         cf::Value::Figurative { fig, all: _ } => match fig {
             cf::Figurative::Zero => Some(Item::Num(0)),
             cf::Figurative::Space => fill(' '),
-            cf::Figurative::HighValue => fill('\u{FF}'),
+            // raw bytes: as a Str, the native backend would store U+00FF as
+            // two UTF-8 bytes
+            cf::Figurative::HighValue if alnum => Some(Item::Hex(vec![0xFF; len.max(1) as usize])),
+            cf::Figurative::HighValue => None,
             cf::Figurative::LowValue => fill('\0'),
             cf::Figurative::Quote => fill('"'),
             cf::Figurative::Null => return err(pos, "VALUE NULL is not supported"),
@@ -692,7 +695,9 @@ fn figurative(fig: cf::Figurative, n: usize, pos: Pos) -> R<Item> {
     let c = match fig {
         cf::Figurative::Zero => return Ok(Item::Num(0)),
         cf::Figurative::Space => ' ',
-        cf::Figurative::HighValue => '\u{FF}',
+        // raw bytes: as a Str, the native backend would store U+00FF as two
+        // UTF-8 bytes
+        cf::Figurative::HighValue => return Ok(Item::Hex(vec![0xFF; n.max(1)])),
         cf::Figurative::LowValue => '\u{0}',
         cf::Figurative::Quote => '"',
         cf::Figurative::Null => return err(pos, "NULL is not supported"),
