@@ -96,7 +96,7 @@ rejected at compile time.
   paragraphs with fall-through
 - `EVALUATE v WHEN ... ALSO ... WHEN OTHER END-EVALUATE`
 - `STRING a DELIMITED BY SIZE b DELIMITED BY SPACE "c" INTO dst`
-- `UNSTRING src DELIMITED BY "," INTO w1 w2 w3 ... TALLYING cnt`
+- `UNSTRING src DELIMITED BY "," INTO w1 w2 w3 ... TALLYING IN cnt`
 - `INSPECT v TALLYING n FOR ALL "x"` and
   `INSPECT v REPLACING ALL "x" BY "y"`
 - `SET idx TO n`, `SET idx UP BY n`, `SET idx DOWN BY n` — index-style
