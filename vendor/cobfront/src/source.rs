@@ -426,8 +426,10 @@ pub fn read_source(text: &str, file: u32, opts: &ReadOptions, diags: &mut Vec<Di
         }
         match open_q {
             Some(q) => {
-                // pad the previous line's literal out to column 72
-                if last_fmt == SourceFormat::Fixed {
+                // pad the previous line's literal out to column 72 (also
+                // when `no_column_72` lets lines run past it: a short line
+                // still ends at 72, as in cobc)
+                if last_fmt == SourceFormat::Fixed || (last_fmt == SourceFormat::Variable && opts.no_column_72) {
                     let mut col = last_end_col;
                     while col < 72 {
                         out.push(
@@ -544,6 +546,18 @@ mod tests {
     fn literal_continuation_pads_to_72() {
         let src = "           DISPLAY \"AB\n      -    \"CD\"\n";
         let t = read(src, SourceFormat::Fixed);
+        assert_eq!(t, format!("    DISPLAY \"AB{}CD\"", " ".repeat(72 - 22)));
+    }
+
+    #[test]
+    fn literal_continuation_pads_to_72_without_column_72_limit() {
+        let src = "           DISPLAY \"AB\n      -    \"CD\"\n";
+        let opts = ReadOptions {
+            no_column_72: true,
+            ..Default::default()
+        };
+        let mut d = vec![];
+        let t: String = read_source(src, 0, &opts, &mut d).chars.iter().collect();
         assert_eq!(t, format!("    DISPLAY \"AB{}CD\"", " ".repeat(72 - 22)));
     }
 

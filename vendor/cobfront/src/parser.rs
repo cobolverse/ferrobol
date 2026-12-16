@@ -1759,7 +1759,10 @@ impl<'a> Parser<'a> {
             } else if self.eat("INDEXED") {
                 self.eat("BY");
                 while self.at_kind(TokKind::Word) && !self.is_reserved(&self.peek().up) {
-                    o.indexed_by.push(self.peek().up.clone());
+                    let name = self.peek().up.clone();
+                    // an index name is a data name (`DISPLAY IX.` is not a paragraph IX)
+                    self.data_names.insert(name.clone());
+                    o.indexed_by.push(name);
                     self.i += 1;
                 }
             } else {
@@ -1855,7 +1858,10 @@ impl<'a> Parser<'a> {
     }
 
     fn at_section_header(&self) -> bool {
-        matches!(self.peek().kind, TokKind::Word | TokKind::Number)
+        let t = self.peek();
+        // `EXIT SECTION.` is a statement, not a section named EXIT
+        matches!(t.kind, TokKind::Word | TokKind::Number)
+            && !(t.kind == TokKind::Word && (VERBS.contains(&t.up.as_str()) || self.is_reserved(&t.up)))
             && self.at_k(1, "SECTION")
             && (self.peek_at(2).kind == TokKind::Period
                 || (self.peek_at(2).kind == TokKind::Number && self.peek_at(3).kind == TokKind::Period))
