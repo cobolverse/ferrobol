@@ -3,103 +3,13 @@
 //   ferrobol prog.cbl          compile and run (VM backend)
 //   ferrobol prog.cbl --asm    compile and disassemble the bytecode
 //
-// Modules: lexer -> parser (AST) -> bytecode (CG) -> vm | native (Cranelift).
+// Modules: cobfront (vendored parser) -> lower (AST) -> bytecode (CG) -> vm | native (Cranelift).
 
 use std::env;
 use std::path::Path;
 
 use ferrobol::bytecode::{compile_units, disasm};
-use ferrobol::lexer::Lexer;
-use ferrobol::parser::Parser;
 use ferrobol::vm::VM;
-
-// ============================== COPY preprocessor ==============================
-
-/// Expand `COPY bookname.` statements by textual inclusion. Books are
-/// searched as `<NAME>.cpy` in the directory of the including file, then
-/// in its `copybooks/` subdirectory. Nested COPYs expand recursively
-/// (max depth 16). The scan is textual and case-insensitive; `COPY ...`
-/// REPLACING is not supported.
-fn expand_copies(text: &str, dir: &Path, depth: u32) -> Result<String, String> {
-    if depth > 16 {
-        return Err("COPY nesting deeper than 16".to_string());
-    }
-    let b = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut pos = 0;
-    loop {
-        // find the next COPY keyword at a word boundary
-        let mut start = None;
-        let mut i = pos;
-        while i + 4 <= b.len() {
-            if b[i..i + 4].eq_ignore_ascii_case(b"COPY") {
-                let edge = |k: usize| {
-                    !b[k].is_ascii_alphanumeric() && b[k] != b'-'
-                };
-                let before_ok = i == 0 || edge(i - 1);
-                let after_ok = i + 4 >= b.len() || edge(i + 4);
-                if before_ok && after_ok {
-                    start = Some(i);
-                    break;
-                }
-            }
-            i += 1;
-        }
-        let Some(start) = start else {
-            out.push_str(&text[pos..]);
-            break;
-        };
-        // COPY <name> .
-        let mut j = start + 4;
-        while j < b.len() && b[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        let nstart = j;
-        while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'-' || b[j] == b'_') {
-            j += 1;
-        }
-        if j == nstart {
-            return Err("COPY without a book name".to_string());
-        }
-        let name = &text[nstart..j];
-        while j < b.len() && b[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if j >= b.len() || b[j] != b'.' {
-            return Err(format!("COPY {}: expected '.' after the book name", name));
-        }
-        // locate the book: <dir>/<NAME>.cpy, then <dir>/copybooks/<NAME>.cpy
-        let upper = name.to_uppercase();
-        let mut found = None;
-        for cand in [
-            dir.join(format!("{}.cpy", upper)),
-            dir.join(format!("{}.cpy", name)),
-            dir.join("copybooks").join(format!("{}.cpy", upper)),
-        ] {
-            if cand.is_file() {
-                found = Some(cand);
-                break;
-            }
-        }
-        let book = found.ok_or_else(|| {
-            format!(
-                "COPY {}: no {}.cpy found in {} (or its copybooks/ subdir)",
-                name,
-                upper,
-                dir.display()
-            )
-        })?;
-        let content = std::fs::read_to_string(&book).map_err(|e| {
-            format!("COPY {}: cannot read {}: {}", name, book.display(), e)
-        })?;
-        let book_dir = book.parent().unwrap_or(dir).to_path_buf();
-        let expanded = expand_copies(&content, &book_dir, depth + 1)?;
-        out.push_str(&text[pos..start]);
-        out.push_str(&expanded);
-        pos = j + 1;
-    }
-    Ok(out)
-}
 
 // ============================== main ==============================
 
@@ -121,34 +31,9 @@ fn main() {
         eprintln!("usage: ferrobol <file.cbl> [--asm] [--native] [--no-run]");
         std::process::exit(2);
     };
-    let src = match std::fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("error: cannot read {}: {}", path, e);
-            std::process::exit(1);
-        }
-    };
-
-    let src = match expand_copies(
-        &src,
-        Path::new(&path).parent().unwrap_or(Path::new(".")),
-        0,
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("copy error: {}", e);
-            std::process::exit(1);
-        }
-    };
-
-    let (toks, lines) = match Lexer::new(&src).run() {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("lex error: {}", e);
-            std::process::exit(1);
-        }
-    };
-    let progs = match Parser::new(toks, lines).parse_all() {
+    // cobfront reads the file, expands COPY books (next to it, then in its
+    // copybooks/ subdirectory) and parses; lower turns that into our AST
+    let progs = match ferrobol::lower::parse_file(Path::new(&path)) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("parse error: {}", e);

@@ -1,0 +1,5 @@
+compiled UNARYNEG (2 data items, 1 paragraphs, 27 instructions)
+-005.00
+-006.00
+-002.00
+-007.00

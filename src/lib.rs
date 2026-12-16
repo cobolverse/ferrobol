@@ -1,6 +1,7 @@
 //! Ferrobol — a compiler for a practical subset of COBOL, as a library.
 //!
-//! Front end: `lexer` -> `parser` (AST) -> `bytecode` (codegen).
+//! Front end: cobfront (vendor/cobfront: source formats, COPY, parser) ->
+//! `lower` (ferrobol's AST) -> `bytecode` (codegen).
 //! Back ends: `vm` (always) and `native` (Cranelift -> standalone exe,
 //! host targets only). The `wasm32-unknown-unknown` build exposes the
 //! compiler + VM through a small C API in `wasm_api` for the in-browser
@@ -9,8 +10,7 @@
 pub mod ast;
 pub mod bytes;
 pub mod bytecode;
-pub mod lexer;
-pub mod parser;
+pub mod lower;
 pub mod vm;
 pub mod wasm_api;
 

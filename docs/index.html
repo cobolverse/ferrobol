@@ -254,13 +254,13 @@ iteration 005
   <div class="wrap">
     <div class="kicker">// how it works</div>
     <h2>Source to machine code, one pass each</h2>
-    <p class="lead">The front end is shared: lexing, a recursive-descent parser, a semantic pass, and constant-folding + dead-code-elimination. Codegen then targets either the built-in stack VM or Cranelift IR.</p>
+    <p class="lead">The front end is shared: <a href="https://github.com/iladin/cobfront">cobfront</a> (source formats, COPY/REPLACE and a recursive-descent parser, shared with cobol2rust and crustsmith), a lowering to ferrobol's AST, a semantic pass, and constant-folding + dead-code-elimination. Codegen then targets either the built-in stack VM or Cranelift IR.</p>
     <div class="pipe">
       <div class="pnode src">payroll.cbl<small>source</small></div>
       <div class="parr">→</div>
-      <div class="pnode">lexer</div>
+      <div class="pnode">cobfront<small>COPY · parser</small></div>
       <div class="parr">→</div>
-      <div class="pnode">parser<small>recursive descent</small></div>
+      <div class="pnode">lower<small>ferrobol AST</small></div>
       <div class="parr">→</div>
       <div class="pnode">semantic pass<small>PIC · VALUE · 88s</small></div>
       <div class="parr">→</div>
@@ -302,7 +302,7 @@ iteration 005
       <div class="card"><div class="ico">🔁</div><h3>All the control flow</h3><p><code>PERFORM</code> paragraph / <code>n TIMES</code> / <code>UNTIL</code>, <code>GO TO</code>, <code>EVALUATE … WHEN … ALSO … WHEN OTHER</code>, fall-through paragraphs, <code>GOBACK</code>.</p></div>
       <div class="card"><div class="ico">✂️</div><h3>String manipulation</h3><p><code>STRING … DELIMITED BY SIZE/SPACE</code>, <code>UNSTRING … TALLYING</code>, <code>INSPECT … REPLACING ALL</code>, <code>LENGTH</code>, <code>NUMVAL</code>.</p></div>
       <div class="card"><div class="ico">💾</div><h3>File I/O with FILE STATUS</h3><p><code>OPEN</code> / <code>READ … AT END</code> / <code>WRITE</code> / <code>CLOSE</code>, and <code>FD … STATUS IS area</code> reporting <code>00</code>/<code>10</code>/<code>35</code>/<code>30</code> — Win32 APIs natively, <code>std::fs</code> on the VM.</p></div>
-      <div class="card"><div class="ico">📚</div><h3>COPY books</h3><p>Textual <code>.cpy</code> inclusion, nested up to depth 16, searched in the source dir and <code>copybooks/</code>.</p></div>
+      <div class="card"><div class="ico">📚</div><h3>COPY books</h3><p><code>COPY … REPLACING</code> and <code>REPLACE</code>, nested, searched in the source dir, <code>copybooks/</code> and <code>$COBCPY</code>.</p></div>
       <div class="card"><div class="ico">🎯</div><h3>COBOL-faithful details</h3><p><code>MOVE</code> with type coercion both ways, <code>GIVING</code> arithmetic forms, <code>SET … UP/DOWN BY</code>, <code>USAGE INDEX</code>, <code>REDEFINES</code> overlays.</p></div>
       <div class="card"><div class="ico">📞</div><h3>Multi-program CALL</h3><p>Several <code>IDENTIFICATION DIVISION</code> units per file, <code>LINKAGE SECTION</code> parameters, <code>CALL 'name' USING BY REFERENCE / BY CONTENT … RETURNING</code>. Arity and type mismatches are compile errors.</p></div>
       <div class="card"><div class="ico">🧬</div><h3>Real bytes under REDEFINES</h3><p>An alphanumeric/numeric <code>REDEFINES</code> pair shares true storage: zoned decimal with overpunch signs, or <code>COMP-3</code> packed nibbles with a <code>C</code>/<code>D</code> sign. Hex literals <code>X'4D4341'</code> give raw bytes.</p></div>

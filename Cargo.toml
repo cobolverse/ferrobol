@@ -18,6 +18,8 @@ default = ["cli"]
 cli = []
 
 [dependencies]
+# the parser: vendored from github.com/iladin/cobfront (scripts/sync-cobfront.sh)
+cobfront = { path = "vendor/cobfront" }
 
 # The Cranelift native backend is host-only; the wasm32 browser build
 # links none of it.
@@ -27,3 +29,8 @@ cranelift-frontend = "0.138.1"
 cranelift-module = "0.138.1"
 cranelift-object = "0.138.1"
 target-lexicon = "0.13"
+
+# The parser runs once per compile: build it for size (it is most of the
+# browser playground's wasm otherwise).
+[profile.release.package.cobfront]
+opt-level = "s"

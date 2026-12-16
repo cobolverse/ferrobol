@@ -5,15 +5,25 @@
 **🌐 Live site:** [iladin.github.io/ferrobol](https://iladin.github.io/ferrobol/)
 — features, demo output & benchmarks
 
-A single-crate, zero-dependency compiler for a practical subset of
-COBOL. It has **two backends**:
+A compiler for a practical subset of COBOL. It has **two backends**:
 
 ```
-source (.cbl) -> lexer -> recursive-descent parser -> semantic pass
+source (.cbl) -> cobfront (source formats, COPY/REPLACE, parser)
+              -> lower (ferrobol's AST) -> semantic pass
               -> codegen (stack bytecode)
                   |-> built-in VM runtime            (ferrobol prog.cbl)
                   |-> Cranelift IR -> COFF -> .exe   (ferrobol prog.cbl --native)
 ```
+
+The front end is [cobfront](https://github.com/iladin/cobfront), the
+COBOL parser shared with cobol2rust and crustsmith, built with its
+`ferrobol` extensions (area-B `*` comments, no column 72, `FD` anywhere
+and `FD ... STATUS IS`, functions without `FUNCTION`, `WHEN 1, 2`, ...).
+`src/lower.rs` turns cobfront's AST into ferrobol's and rejects, with a
+line number, anything the code generator doesn't support. cobfront is a
+SHA-256 git repository, which cargo can't fetch, so its library sources
+are vendored in `vendor/cobfront` (`scripts/sync-cobfront.sh ../cobfront`
+refreshes them; `vendor/cobfront/COMMIT` says from where).
 
 ## Usage
 
@@ -116,10 +126,11 @@ rejected at compile time.
   in the compiler's scaled-numeric form; when the item participates in
   a byte-level REDEFINES pair the shared buffer uses true packed-byte
   storage (digit nibbles + low-order sign nibble `C`/`D`).
-- `COPY bookname.` — textual inclusion of a `.cpy` copybook (searched in
-  the including file's directory, then its `copybooks/` subdir); COPYs
-  may nest inside copybooks (max depth 16); keyword is case-insensitive;
-  `REPLACING` is not supported
+- `COPY bookname [REPLACING ...].` — copybooks are searched in the
+  including file's directory, then its `copybooks/` subdir, then
+  `$COBCPY`, as `NAME`, `NAME.cpy`, `NAME.cbl`, ...; COPYs may nest, and
+  `REPLACE` / `COPY ... REPLACING` work (cobfront's preprocessor). Line
+  numbers in errors are those of the file the statement is in.
 - Multi-unit programs and `CALL`: one source file may contain several
   `IDENTIFICATION DIVISION` units, each with its own `LINKAGE SECTION`
   of `CALL` parameters. `CALL 'name' USING [BY REFERENCE|BY CONTENT]
@@ -148,6 +159,15 @@ folded so its runtime check is preserved.
 
 ## Semantics notes
 
+- A line whose first non-blank character is `*` is a comment, in any
+  column (ferrobol's dialect). So an expression continued onto a line
+  that starts with `*` is read as a comment line; break it before
+  another operator instead.
+- Figurative constants (`SPACE`, `ZERO`, `HIGH-VALUE`, `LOW-VALUE`,
+  `QUOTE`, singular or plural) fill the item they are moved to and pad
+  to the other side of a comparison; `MOVE ALL "x"` fills the receiver.
+  `DISPLAY SPACE` shows one space.
+
 - Decimals are exact: `VALUE 37.50` * `VALUE 25.00` = `937.50`, no
   floating-point rounding. Division by zero is a runtime error.
 - `PERFORM para` pushes a return address; the paragraph's final `Ret`
@@ -157,8 +177,10 @@ folded so its runtime check is preserved.
   are reported as `runtime error: ... (line N)` with exit code 1 —
   byte-identical on both backends (statements nested inside an
   `IF`/`PERFORM`/`EVALUATE` body report the enclosing statement's
-  line). Parse and lex errors carry the source line too:
-  `parse error: line 10: unknown statement 'THIS'`.
+  line). Parse errors carry the position too:
+  `parse error: prog.cbl:10:12: error: cobfront: ...` from the parser,
+  `parse error: line 10: PERFORM VARYING is not supported` for syntax
+  that parses but that ferrobol doesn't compile.
 - The VM and the native backend produce **byte-identical output** for
   every program in the test suite.
 
@@ -192,7 +214,8 @@ kernel32 import library from the Rust GNU toolchain.
 
 ## Files
 
-- `src/lexer.rs`, `src/parser.rs`, `src/ast.rs` — front end
+- `vendor/cobfront` — the parser (vendored cobfront library)
+- `src/lower.rs`, `src/ast.rs` — cobfront's AST to ferrobol's
 - `src/bytecode.rs` — stack-bytecode codegen + disassembler
 - `src/vm.rs` — bytecode VM runtime
 - `src/native.rs` — Cranelift native backend (x64 Windows, COFF + lld-link)
@@ -205,7 +228,9 @@ kernel32 import library from the Rust GNU toolchain.
 - `t.cbl`, `t2.cbl`, `t3.cbl`, `t4.cbl`, `t5.cbl`, `t88.cbl`, `ks.cbl`,
   `neg.cbl`, `sc.cbl`, `stress.cbl`, `giving.cbl` (GIVING arithmetic
   forms), `condlog.cbl` (AND/OR/NOT conditions), `nullsent.cbl`
-  (NEXT SENTENCE) — feature tests
+  (NEXT SENTENCE), `unaryneg.cbl` (unary minus), `figconst.cbl`
+  (figurative constants, `INDEXED BY`), `copyrepl.cbl` (`COPY ...
+  REPLACING`, `REPLACE`) — feature tests
 - `scripts/run_tests.sh` — regression runner: every `*.cbl` through
   both backends, diffed against saved `*_vm.txt` / `*_nat2.txt`
   outputs; saves references for new programs automatically

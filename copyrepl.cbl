@@ -1,0 +1,13 @@
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. COPYREPL.
+      * COPY ... REPLACING with pseudo-text, and REPLACE.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       COPY REPLBOOK REPLACING ==:P:== BY ==CUST==.
+       COPY REPLBOOK REPLACING ==:P:== BY ==ACCT==.
+       REPLACE ==GREETING== BY =="HI THERE"==.
+       PROCEDURE DIVISION.
+           MOVE 7 TO ACCT-ID.
+           DISPLAY CUST-NAME " " CUST-ID " " ACCT-ID.
+           DISPLAY GREETING.
+           STOP RUN.

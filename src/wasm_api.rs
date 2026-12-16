@@ -11,8 +11,6 @@ use std::cell::RefCell;
 
 use crate::ast::Program;
 use crate::bytecode::{compile_units, Compiled};
-use crate::lexer::Lexer;
-use crate::parser::Parser;
 use crate::vm::VM;
 
 thread_local! {
@@ -92,9 +90,7 @@ pub unsafe extern "C" fn fb_compile(
 
 /// Parse + compile in memory (host-testable core of `fb_compile`).
 pub fn prepare(text: &str) -> Result<Compiled, String> {
-    let (toks, lines) = Lexer::new(text).run()?;
-    let mut parser = Parser::new(toks, lines);
-    let progs: Vec<Program> = parser.parse_all()?;
+    let progs: Vec<Program> = crate::lower::parse_text(text)?;
     if progs.is_empty() {
         return Err("no program unit in source".into());
     }
