@@ -11,7 +11,7 @@ const STMT_KEYWORDS: &[&str] = &[
     "STRING", "UNSTRING", "INTO", "DELIMITED", "TALLYING", "INSPECT",
     "REPLACING", "CONTINUE", "EXIT", "GIVING", "NEXT", "SENTENCE",
     "OPEN", "WRITE", "READ", "CLOSE", "AT", "END", "INPUT", "OUTPUT",
-    "SET", "CALL", "USING", "RETURNING", "PROGRAM",
+    "SET", "CALL", "USING", "RETURNING", "PROGRAM", "PARAGRAPH", "CYCLE",
 ];
 
 /// Intrinsic functions usable inside COMPUTE expressions.
@@ -963,7 +963,29 @@ impl Parser {
                 self.eat_word("SENTENCE")?;
                 Ok(Stmt::Continue)
             }
-            "EXIT" => { self.eat(); Ok(Stmt::Exit) }
+            "EXIT" => {
+                self.eat();
+                if self.at_word("PARAGRAPH") {
+                    self.eat();
+                    Ok(Stmt::ExitParagraph)
+                } else if self.at_word("PERFORM") {
+                    self.eat();
+                    let cycle = self.at_word("CYCLE");
+                    if cycle {
+                        self.eat();
+                    }
+                    Ok(Stmt::ExitPerform { cycle })
+                } else if self.at_word("PROGRAM") {
+                    self.eat();
+                    Ok(Stmt::ExitProgram)
+                } else if self.at_word("SECTION") {
+                    // Fail loudly: PROCEDURE DIVISION sections are not parsed,
+                    // so there is no section for EXIT SECTION to leave.
+                    Err(self.perr("EXIT SECTION is not supported (PROCEDURE DIVISION sections are not implemented)".to_string()))
+                } else {
+                    Ok(Stmt::Exit)
+                }
+            }
             "PERFORM" => self.stmt_perform(),
             "GO" => {
                 self.eat();

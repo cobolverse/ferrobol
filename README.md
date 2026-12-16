@@ -94,6 +94,12 @@ rejected at compile time.
 - `PERFORM para`, `PERFORM n TIMES`, `PERFORM ... UNTIL cond`
 - `GO TO para`, `GOBACK`, `STOP RUN`, `CONTINUE` / `NEXT SENTENCE`,
   paragraphs with fall-through
+- `EXIT PARAGRAPH` (jump to the end of the current paragraph: a
+  PERFORMed paragraph returns, a fallen-into one continues with the next),
+  `EXIT PERFORM` / `EXIT PERFORM CYCLE` inside inline `PERFORM n TIMES` /
+  `PERFORM UNTIL` loops, and `EXIT PROGRAM` (GOBACK in a called unit,
+  ignored in the entry unit). `EXIT SECTION` is a compile error, since
+  PROCEDURE DIVISION sections are not implemented.
 - `EVALUATE v WHEN ... ALSO ... WHEN OTHER END-EVALUATE`
 - `STRING a DELIMITED BY SIZE b DELIMITED BY SPACE "c" INTO dst`
 - `UNSTRING src DELIMITED BY "," INTO w1 w2 w3 ... TALLYING IN cnt`
