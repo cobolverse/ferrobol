@@ -1285,7 +1285,18 @@ impl Nat {
         // (defaults + VALUE clauses + REDEFINES propagation), serialized
         // to the native layout: 8-byte LE numerics, space-padded alnum.
         let mut vars_bytes: Vec<u8> = Vec::new();
-        for (v, slot) in init_values(comp).iter().zip(self.vars.iter()) {
+        for (i, (v, slot)) in init_values(comp).iter().zip(self.vars.iter()).enumerate() {
+            // a hex VALUE (VALUE X'..', HIGH-VALUES) is raw bytes: as a
+            // String, 0xFF would be the two UTF-8 bytes of U+00FF
+            if let Some(crate::ast::Item::Hex(raw)) = comp.vars.get(i).and_then(|d| d.init.as_ref()) {
+                if slot.alnum && slot.bg.is_none() {
+                    let mut b = vec![b' '; slot.len];
+                    let m = raw.len().min(slot.len);
+                    b[..m].copy_from_slice(&raw[..m]);
+                    vars_bytes.extend_from_slice(&b);
+                    continue;
+                }
+            }
             if slot.alnum {
                 if let Some(g) = slot.bg {
                     // byte-group buffer: raw storage bytes (may contain
