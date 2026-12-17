@@ -1,0 +1,3 @@
+compiled COPYREPL (4 data items, 1 paragraphs, 11 instructions)
+HELLO 042 007
+HI THERE

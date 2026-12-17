@@ -1,0 +1,9 @@
+compiled FIGCONST (7 data items, 1 paragraphs, 70 instructions)
+A low
+A high
+B high
+C high
+B spaces
+[--------------------]
+[0000]
+007 000 009

@@ -1,4 +1,4 @@
-compiled CONDLOG (4 data items, 1 paragraphs, 118 instructions)
+compiled CONDLOG (4 data items, 1 paragraphs, 116 instructions)
 and-true
 or-true
 precedence: AND binds tighter than OR

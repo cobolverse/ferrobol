@@ -36,6 +36,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "cobfront"
+version = "0.1.0"
+source = "git+https://github.com/iladin/cobfront?rev=78521b1650cb53905c3c252bf020ea120935dc14#78521b1650cb53905c3c252bf020ea120935dc14"
+
+[[package]]
 name = "cranelift-assembler-x64"
 version = "0.138.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -208,6 +213,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 name = "ferrobol"
 version = "0.1.0"
 dependencies = [
+ "cobfront",
  "cranelift-codegen",
  "cranelift-frontend",
  "cranelift-module",
