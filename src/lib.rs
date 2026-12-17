@@ -1,6 +1,6 @@
 //! Ferrobol — a compiler for a practical subset of COBOL, as a library.
 //!
-//! Front end: cobfront (vendor/cobfront: source formats, COPY, parser) ->
+//! Front end: cobfront (git dependency: source formats, COPY, parser) ->
 //! `lower` (ferrobol's AST) -> `bytecode` (codegen).
 //! Back ends: `vm` (always) and `native` (Cranelift -> standalone exe,
 //! host targets only). The `wasm32-unknown-unknown` build exposes the

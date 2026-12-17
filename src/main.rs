@@ -3,7 +3,7 @@
 //   ferrobol prog.cbl          compile and run (VM backend)
 //   ferrobol prog.cbl --asm    compile and disassemble the bytecode
 //
-// Modules: cobfront (vendored parser) -> lower (AST) -> bytecode (CG) -> vm | native (Cranelift).
+// Modules: cobfront (parser crate) -> lower (AST) -> bytecode (CG) -> vm | native (Cranelift).
 
 use std::env;
 use std::path::Path;

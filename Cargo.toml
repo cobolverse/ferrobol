@@ -18,8 +18,9 @@ default = ["cli"]
 cli = []
 
 [dependencies]
-# the parser: vendored from github.com/iladin/cobfront (scripts/sync-cobfront.sh)
-cobfront = { path = "vendor/cobfront" }
+# the parser: github.com/iladin/cobfront, pinned to a commit on its main.
+# Only the library: its CLI and serde JSON support stay out (and out of wasm).
+cobfront = { git = "https://github.com/iladin/cobfront", rev = "78521b1650cb53905c3c252bf020ea120935dc14", default-features = false }
 
 # The Cranelift native backend is host-only; the wasm32 browser build
 # links none of it.

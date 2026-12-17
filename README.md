@@ -21,9 +21,9 @@ COBOL parser shared with cobol2rust and crustsmith, built with its
 and `FD ... STATUS IS`, functions without `FUNCTION`, `WHEN 1, 2`, ...).
 `src/lower.rs` turns cobfront's AST into ferrobol's and rejects, with a
 line number, anything the code generator doesn't support. cobfront is a
-SHA-256 git repository, which cargo can't fetch, so its library sources
-are vendored in `vendor/cobfront` (`scripts/sync-cobfront.sh ../cobfront`
-refreshes them; `vendor/cobfront/COMMIT` says from where).
+cargo git dependency pinned to one commit (`rev` in `Cargo.toml`), with
+its default features off so only the library is built. To move to a
+newer cobfront, change `rev` and run `cargo update -p cobfront`.
 
 ## Usage
 
@@ -214,7 +214,6 @@ kernel32 import library from the Rust GNU toolchain.
 
 ## Files
 
-- `vendor/cobfront` — the parser (vendored cobfront library)
 - `src/lower.rs`, `src/ast.rs` — cobfront's AST to ferrobol's
 - `src/bytecode.rs` — stack-bytecode codegen + disassembler
 - `src/vm.rs` — bytecode VM runtime
