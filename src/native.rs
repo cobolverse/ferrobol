@@ -93,6 +93,21 @@ struct SBlocks {
     jlit2: ir::Block, jcopy: ir::Block, jpad: ir::Block, jnext: ir::Block,
 }
 
+/// Fit a scaled-by-100 value to a numeric field's PICTURE on store,
+/// matching `vm::fit_num`: truncate the decimal places the field lacks
+/// (toward zero) and drop high-order integer digits past the PIC.
+fn fit_num(cx: &Cx, v: ir::Value, int: i32, dec: i32) -> ir::Value {
+    let mut v = v;
+    if (0..2).contains(&dec) {
+        let step = cx.c(10i64.pow((2 - dec) as u32));
+        v = cx.imul(cx.sdiv(v, step), step);
+    }
+    if (0..=16).contains(&int) {
+        v = cx.srem(v, cx.c(10i64.pow((int + 2) as u32)));
+    }
+    v
+}
+
 /// A StrSplit destination, precomputed at emit time.
 struct SDest { off: i32, len: i64, dk: i64, lit: Option<usize> }
 
@@ -852,6 +867,14 @@ impl Nat {
                 let a = cx.sel(neg, cx.isub(cx.c(0), v), v);
                 let ip = cx.sdiv(a, cx.c(100));
                 let fp = cx.srem(a, cx.c(100));
+                // the two scaled fraction digits, widened or cut to the
+                // field's `dec` places: fp / 10^(2-dec) or fp * 10^(dec-2)
+                let le2 = cx.icmp(IntCC::SignedLessThanOrEqual, dec, cx.c(2));
+                let i_dn = cx.sel(le2, cx.isub(cx.c(2), dec), cx.c(0));
+                let i_up = cx.sel(le2, cx.c(0), cx.isub(dec, cx.c(2)));
+                let p_dn = cx.ld(cx.iadd(cx.sym("pow10"), cx.imul(i_dn, cx.c(8))), 0);
+                let p_up = cx.ld(cx.iadd(cx.sym("pow10"), cx.imul(i_up, cx.c(8))), 0);
+                let fp = cx.imul(cx.sdiv(fp, p_dn), p_up);
                 cx.dvar(av, ip);
                 let putneg = cx.blk(); let putip = cx.blk();
                 cx.brif(neg, putneg, putip);
@@ -2114,7 +2137,8 @@ impl Nat {
                             } else {
                                 match sty {
                                     StTy::Num => {
-                                        cx.st(cx.sym("vars"), sl.off as i32, val);
+                                        let x = fit_num(&cx, val, sl.int, sl.dec);
+                                        cx.st(cx.sym("vars"), sl.off as i32, x);
                                     }
                                     StTy::Str(slen) => {
                                         // MOVE string -> numeric field is
@@ -2123,6 +2147,7 @@ impl Nat {
                                         // member of a byte group.
                                         let x = cx.call("rt_parse_num",
                                             &[val, cx.c(slen as i64)]).unwrap();
+                                        let x = fit_num(&cx, x, sl.int, sl.dec);
                                         cx.st(cx.sym("vars"), sl.off as i32, x);
                                     }
                                 }
@@ -2224,11 +2249,13 @@ impl Nat {
                             } else {
                                 match sty {
                                     StTy::Num => {
-                                        cx.st(dst, 0, val);
+                                        let x = fit_num(&cx, val, sl.int, sl.dec);
+                                        cx.st(dst, 0, x);
                                     }
                                     StTy::Str(slen) => {
                                         let x = cx.call("rt_parse_num",
                                             &[val, cx.c(slen as i64)]).unwrap();
+                                        let x = fit_num(&cx, x, sl.int, sl.dec);
                                         cx.st(dst, 0, x);
                                     }
                                 }

@@ -1,4 +1,4 @@
 compiled FOLD-T (2 data items, 1 paragraphs, 18 instructions)
 X: 21.00
-Y: 1000.00
+Y: 00.00
 X2: 21.00
