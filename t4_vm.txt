@@ -8,7 +8,7 @@ EVAL: pos and big
 EVAL GRADE: A
 IF cond-name: big
 IF NOT cond-name: not zero
-X=05 ok
-UNSTRING: [a][b][] cnt=03
+X=05 ok             
+UNSTRING: [a    ][b    ][     ] cnt=03
 INSPECT SS count = 04
-INSPECT repl = HELL0   W0RLD
+INSPECT repl = HELL0   W0RLD       

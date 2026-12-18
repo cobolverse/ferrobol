@@ -1,5 +1,5 @@
 compiled TWM (5 data items, 5 paragraphs, 57 instructions)
-DST: ALPHA
-DST: BETA
-DST: GAMMA
+DST: ALPHA     
+DST: BETA      
+DST: GAMMA     
 COPIED: 003

@@ -2,7 +2,7 @@ compiled KS (13 data items, 1 paragraphs, 68 instructions)
 C = 00020.50
 not huge
 CNT = 03
-x|y|z
+x     |y     |z     
 O count = 02
-replaced = C0B0L
+replaced = C0B0L     
 cnt is three

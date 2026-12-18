@@ -1,5 +1,5 @@
 compiled FILEDEMO (3 data items, 3 paragraphs, 38 instructions)
-001 ALICE
-002 BOB
-003 CAROL
+001 ALICE               
+002 BOB                 
+003 CAROL               
 RECORDS: 003

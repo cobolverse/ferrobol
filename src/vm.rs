@@ -57,6 +57,19 @@ pub fn format_num(scaled: i64, dec_digits: i32, int_digits: i32) -> String {
     s
 }
 
+/// What DISPLAY prints for a field: an alphanumeric item in full (its
+/// trailing spaces included), a numeric one zero-padded to its PIC with a
+/// leading `+` when the PIC is signed and the value is not negative.
+pub fn display_text(v: &Value, d: &VarDecl) -> String {
+    match v {
+        Value::Str(s) => s.clone(),
+        Value::Num(n) => {
+            let s = format_num(*n, d.dec_digits, d.int_digits);
+            if d.signed && *n >= 0 { format!("+{}", s) } else { s }
+        }
+    }
+}
+
 pub fn parse_number_str(s: &str) -> i64 {
     // parse a decimal string into scaled-by-100 fixed point
     let s = s.trim();
@@ -680,10 +693,7 @@ impl<'a> VM<'a> {
                 }
                 Ins::DisplayVar(i) => {
                     let d = &self.comp.vars[i];
-                    match &self.vars[i] {
-                        Value::Str(s) => emit_out(trim_end(s)),
-                        Value::Num(n) => emit_out(&format_num(*n, d.dec_digits, d.int_digits)),
-                    }
+                    emit_out(&display_text(&self.vars[i], d));
                 }
                 Ins::DisplayVarS(base, count, dep) => {
                     let iv = self.stack.pop().ok_or("stack underflow")?;
@@ -704,10 +714,7 @@ impl<'a> VM<'a> {
                     }
                     let idx = base + (sub - 1) as usize;
                     let d = &self.comp.vars[idx];
-                    match &self.vars[idx] {
-                        Value::Str(st) => emit_out(trim_end(st)),
-                        Value::Num(n) => emit_out(&format_num(*n, d.dec_digits, d.int_digits)),
-                    }
+                    emit_out(&display_text(&self.vars[idx], d));
                 }
                 Ins::DisplayStr(i) => match self.comp.hexstrs.get(&i) {
                     Some(raw) => emit_bytes(raw),
