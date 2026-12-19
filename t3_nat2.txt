@@ -1,5 +1,5 @@
 compiled T3 (3 data items, 3 paragraphs, 40 instructions)
-HELLO WORLD
+HELLO WORLD     
 X/8 = 012.50
 X after subtract = 059.50
 names match

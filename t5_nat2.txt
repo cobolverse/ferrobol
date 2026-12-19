@@ -4,8 +4,8 @@ compiled T5 (16 data items, 1 paragraphs, 69 instructions)
 88 ANY: true
 88 string: OK
 SIZE-split: [AAA][BBB][CCC]
-SIZE delim: [AAA][]
+SIZE delim: [AAA][   ]
 leading spaces = 03
 trailing spaces = 08
-repl leading = 00spaced out
+repl leading = 00spaced out        
 eval status 10

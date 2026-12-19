@@ -35,6 +35,8 @@ fn merr<E: std::fmt::Display>(e: E) -> String { e.to_string() }
 #[derive(Clone)]
 struct VarSlot {
     off: u32, len: usize, alnum: bool, dec: i32, int: i32,
+    /// PIC carried a leading S: DISPLAY shows `+` for values >= 0
+    signed: bool,
     /// byte-group index when this slot is a member of a mixed
     /// numeric/alnum REDEFINES overlay (shared true storage bytes)
     bg: Option<usize>,
@@ -1200,13 +1202,13 @@ impl Nat {
                 }
                 vars_bytes.extend_from_slice(&b);
                 vars.push(VarSlot { off: off as u32, len, alnum: true,
-                                    dec: d.dec_digits, int: d.int_digits, bg: g,
+                                    dec: d.dec_digits, int: d.int_digits, signed: d.signed, bg: g,
                                     link: d.link });
             } else {
                 let v = match &d.init { Some(Item::Num(n)) => *n, _ => 0 };
                 vars_bytes.extend_from_slice(&v.to_le_bytes());
                 vars.push(VarSlot { off: off as u32, len: 8, alnum: false,
-                                    dec: d.dec_digits, int: d.int_digits,
+                                    dec: d.dec_digits, int: d.int_digits, signed: d.signed,
                                     bg: num_bg.get(&di).copied(),
                                     link: d.link });
             }
@@ -2537,15 +2539,12 @@ impl Nat {
                             let sl = &vars[*v];
                             let a = cx.iadd(cx.sym("vars"), cx.c(sl.off as i64));
                             if sl.alnum {
-                                cx.call("rt_print_trim",
+                                // the whole field, trailing spaces included
+                                cx.call("rt_print_bytes",
                                         &[a, cx.c(sl.len as i64)]);
                             } else {
                                 let x = cx.ld(a, 0);
-                                let sc = cx.sym("scratch");
-                                let len = cx.call("rt_format_num",
-                                        &[sc, x, cx.c(sl.dec as i64),
-                                         cx.c(sl.int as i64), cx.c(65536)]).unwrap();
-                                cx.call("rt_print_bytes", &[sc, len]);
+                                display_num(&cx, x, sl);
                             }
                             cx.br(next);
                         }
@@ -2578,15 +2577,12 @@ impl Nat {
                             let a = cx.iadd(cx.iadd(cx.sym("vars"), cx.c(sl.off as i64)),
                                             cx.imul(cx.isub(sub, cx.c(1)), cx.c(stride)));
                             if sl.alnum {
-                                cx.call("rt_print_trim",
+                                // the whole field, trailing spaces included
+                                cx.call("rt_print_bytes",
                                         &[a, cx.c(sl.len as i64)]);
                             } else {
                                 let x = cx.ld(a, 0);
-                                let sc = cx.sym("scratch");
-                                let len = cx.call("rt_format_num",
-                                        &[sc, x, cx.c(sl.dec as i64),
-                                         cx.c(sl.int as i64), cx.c(65536)]).unwrap();
-                                cx.call("rt_print_bytes", &[sc, len]);
+                                display_num(&cx, x, sl);
                             }
                             cx.br(next);
                         }
@@ -2876,4 +2872,25 @@ impl Nat {
             })?;
         Ok(())
     }
+}
+
+/// DISPLAY a numeric field's value `x`: zero-padded to the PIC, with a
+/// leading `+` for a signed field holding a value >= 0 (the `-` for a
+/// negative one comes from rt_format_num).
+fn display_num(cx: &Cx, x: ir::Value, sl: &VarSlot) {
+    let sc = cx.sym("scratch");
+    if !sl.signed {
+        let len = cx.call("rt_format_num",
+                &[sc, x, cx.c(sl.dec as i64), cx.c(sl.int as i64), cx.c(65536)]).unwrap();
+        cx.call("rt_print_bytes", &[sc, len]);
+        return;
+    }
+    cx.stb(sc, cx.c(43)); // '+'
+    let len = cx.call("rt_format_num",
+            &[cx.iadd(sc, cx.c(1)), x, cx.c(sl.dec as i64), cx.c(sl.int as i64),
+              cx.c(65535)]).unwrap();
+    let pos = cx.icmp(IntCC::SignedGreaterThanOrEqual, x, cx.c(0));
+    let start = cx.sel(pos, sc, cx.iadd(sc, cx.c(1)));
+    let n = cx.sel(pos, cx.iadd(len, cx.c(1)), len);
+    cx.call("rt_print_bytes", &[start, n]);
 }

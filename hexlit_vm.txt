@@ -3,6 +3,6 @@ HELLO WORLD
 John!
 John
 EQ
-Jon.
+Jon. 
 WORLD
 HELLO WORLD, ALSO

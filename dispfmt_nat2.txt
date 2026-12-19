@@ -1,0 +1,8 @@
+compiled DISPFMT (9 data items, 1 paragraphs, 29 instructions)
++012
+-012
++000.00
+012
+AB   |
+[AB   ]
+[x   ]+07

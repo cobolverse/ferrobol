@@ -1,10 +1,10 @@
 compiled REDEFTEST (4 data items, 1 paragraphs, 31 instructions)
 012.50
-01250
+01250 
 ABC123
 000.00
 000.00
-00750
+00750 
 045673
 099003
 099.00

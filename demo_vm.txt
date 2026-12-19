@@ -1,7 +1,7 @@
 compiled PAYROLL (10 data items, 1 paragraphs, 78 instructions)
 === PAYROLL DEMO ===
 Employee: ADA LOVELACE
-GROSS PAY = 00937.50
+GROSS PAY  = 00937.50
 After bonus: 01187.50
 Status: BELOW THRESHOLD
 Net pay: 00687.50

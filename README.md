@@ -66,7 +66,8 @@ PROCEDURE DIVISION.
 `99V99` (fixed-point decimals), `VALUE` clauses (literals or other
 variables), and `88`-level condition names (`VALUE n`, `VALUE n THRU m`,
 `VALUE "literal"`). Alphanumerics are space-padded to fixed length and
-right-trimmed on display; numerics are zero-padded per the PIC and
+displayed in full, trailing spaces included; numerics are zero-padded
+per the PIC on display (a signed PIC shows `+` or `-` in front) and
 stored as exact i64 fixed-point scaled by 100. `USAGE INDEX` items
 (numeric, subscript-friendly) and `REDEFINES` overlays are supported.
 A store fits the value to the receiving `PIC` the way COBOL does

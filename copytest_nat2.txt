@@ -1,2 +1,2 @@
 compiled COPYTEST (3 data items, 1 paragraphs, 9 instructions)
-HELLO017
+HELLO     017

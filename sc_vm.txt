@@ -1,2 +1,2 @@
 compiled SC (2 data items, 1 paragraphs, 4 instructions)
-X=05 ok
+X=05 ok             
