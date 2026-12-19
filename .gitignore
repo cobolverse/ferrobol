@@ -9,6 +9,7 @@
 /SRCF
 /F1
 /MISS-FILE
+/RN-FILE
 
 # scratch / debug output
 /dbg*.txt

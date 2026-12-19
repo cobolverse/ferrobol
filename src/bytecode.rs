@@ -194,6 +194,9 @@ pub struct Compiled {
     pub cond88: Vec<Cond88Def>,
     /// Byte-level REDEFINES groups (mixed numeric/alnum overlays).
     pub byte_groups: Vec<ByteGroup>,
+    /// Var slot of the entry unit's RETURN-CODE: its value at the end of
+    /// the run is the process exit status.
+    pub return_code: Option<usize>,
     /// strs-pool indices holding true raw bytes (hex literals X'..'): the VM
     /// travels them as chars-as-bytes; native stores them raw in the pool.
     pub hexstrs: HashMap<usize, Vec<u8>>,
@@ -792,16 +795,38 @@ impl CG {
                 self.emit(Ins::WriteRec { fidx, rec, len, st });
             }
 
-            Stmt::Read { file, into, at_end } => {
+            Stmt::Read { file, into, at_end, not_at_end } => {
                 let fidx = *self.file_index.get(file.as_str()).ok_or_else(|| {
                     format!("READ of '{}' which has no FD in FILE SECTION", file)
                 })?;
-                let rec = self.var_id(into)?;
+                let rec = match into {
+                    Some(i) => self.var_id(i)?,
+                    // no INTO: the FD's own (single) record
+                    None => {
+                        let rname = self.rec_file.iter()
+                            .find(|(_, f)| **f == fidx)
+                            .map(|(r, _)| r.clone())
+                            .ok_or_else(|| format!("file '{}' has no record", file))?;
+                        self.var_id(&rname)?
+                    }
+                };
                 let len = self.var_decls[rec].len as usize;
                 let st = *self.file_status.get(&fidx).unwrap_or(&NO_STATUS);
                 self.emit(Ins::ReadRec { fidx, rec, len, st });
                 self.emit_alias(rec);
-                if at_end.is_empty() {
+                if !not_at_end.is_empty() {
+                    // ReadRec pushed 1 (ok) / 0 (EOF): ok runs NOT AT END,
+                    // EOF runs AT END
+                    let lok = self.next_label;
+                    let lend = self.next_label + 1;
+                    self.next_label += 2;
+                    self.jmp_op(Ins::JmpT, Target::Label(lok));
+                    self.gen_stmts(at_end, &[])?;
+                    self.jmp(Target::Label(lend));
+                    self.label_defs.insert(lok, (self.cur_par, self.here()));
+                    self.gen_stmts(not_at_end, &[])?;
+                    self.label_defs.insert(lend, (self.cur_par, self.here()));
+                } else if at_end.is_empty() {
                     // discard the success flag
                     let lnext = self.new_label();
                     self.jmp_op(Ins::JmpT, Target::Label(lnext));
@@ -1092,16 +1117,29 @@ impl CG {
                 self.label_defs.insert(lend, (self.cur_par, self.here()));
             }
 
-            Stmt::PerformUntil { cond, body } => {
+            Stmt::PerformUntil { cond, body, step } => {
                 let lstart = self.new_label();
                 self.label_defs.insert(lstart, (self.cur_par, self.here()));
                 self.gen_cond(cond)?;
                 let lend = self.new_label();
                 self.jmp_op(Ins::JmpT, Target::Label(lend));
-                self.loop_stack.push((lstart, lend));
+                // EXIT PERFORM CYCLE goes to the step (a VARYING increment)
+                // when there is one, straight back to the test otherwise
+                let lnext = if step.is_empty() {
+                    lstart
+                } else {
+                    let l = self.next_label;
+                    self.next_label += 1;
+                    l
+                };
+                self.loop_stack.push((lnext, lend));
                 let r = self.gen_stmts(body, &[]);
                 self.loop_stack.pop();
                 r?;
+                if !step.is_empty() {
+                    self.label_defs.insert(lnext, (self.cur_par, self.here()));
+                    self.gen_stmts(step, &[])?;
+                }
                 self.jmp(Target::Label(lstart));
                 self.label_defs.insert(lend, (self.cur_par, self.here()));
             }
@@ -1389,6 +1427,27 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
         var_decls[aln].bgroup = Some(g);
     }
 
+    // ---- RETURN-CODE special register: one shared slot, PIC S9(9), for
+    // every unit that doesn't declare its own; the entry unit's value is
+    // the run's exit status ----
+    let rc_slot = var_decls.len();
+    var_decls.push(VarDecl {
+        name: "RETURN-CODE".to_string(),
+        alnum: false,
+        int_digits: 9,
+        len: 10,
+        dec_digits: 0,
+        init: None,
+        link: None,
+        signed: true,
+        comp3: false,
+        bgroup: None,
+    });
+    for vi in unit_var.iter_mut() {
+        vi.entry("RETURN-CODE".to_string()).or_insert(rc_slot);
+    }
+    let return_code = unit_var[entry].get("RETURN-CODE").copied();
+
     // ---- pass 2: file table (global slots, per-unit name maps) ----
     let mut unit_file_index: Vec<HashMap<String, usize>> = Vec::new();
     let mut unit_rec_file: Vec<HashMap<String, usize>> = Vec::new();
@@ -1586,7 +1645,7 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
     dce(&mut ins, &mut lines);
 
     Ok(Compiled { ins, lines, strs: cg.strs, vars: cg.var_decls, cond88: cg.cond88_defs,
-                  byte_groups, hexstrs: cg.hexstrs })
+                  byte_groups, hexstrs: cg.hexstrs, return_code })
 }
 
 // Dead-code elimination: keep instructions reachable from pc 0 or any

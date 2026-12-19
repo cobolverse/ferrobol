@@ -117,4 +117,8 @@ fn main() {
         eprintln!("runtime error: {}", e);
         std::process::exit(1);
     }
+    let rc = vm.exit_code();
+    if rc != 0 {
+        std::process::exit(rc);
+    }
 }
