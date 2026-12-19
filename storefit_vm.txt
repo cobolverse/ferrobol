@@ -1,0 +1,11 @@
+compiled STOREFIT (10 data items, 1 paragraphs, 72 instructions)
+Q 000000003 R 000000001
+R2 000000000
+D1 002.2
+D1R 002.3
+D2 34
+D2+ 33
+D2S 67
+S -234.5
+TE 7
+DIV 000000002

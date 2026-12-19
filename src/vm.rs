@@ -51,7 +51,13 @@ pub fn format_num(scaled: i64, dec_digits: i32, int_digits: i32) -> String {
     s.push_str(&ip_s);
     if dec_digits > 0 {
         s.push('.');
-        let fp_s = format!("{:0width$}", fp, width = dec_digits as usize);
+        // fp holds two fraction digits; show exactly the field's places
+        let f = if dec_digits <= 2 {
+            fp / 10i64.pow((2 - dec_digits) as u32)
+        } else {
+            fp * 10i64.pow((dec_digits - 2).min(16) as u32)
+        };
+        let fp_s = format!("{:0width$}", f, width = dec_digits as usize);
         s.push_str(&fp_s);
     }
     s
@@ -100,6 +106,32 @@ pub fn round_scaled(a: i64, m: i64) -> i64 {
         q
     };
     bumped * m
+}
+
+/// Fit a scaled-by-100 value to a numeric field's PICTURE, the way a
+/// COBOL store does without ROUNDED: drop the decimal places the field
+/// doesn't have (truncating toward zero) and the high-order integer
+/// digits it can't hold. The sign is kept. Fields too wide for i64 to
+/// hold their modulus (more than 16 integer digits) keep every digit.
+pub fn fit_num(n: i64, int_digits: i32, dec_digits: i32) -> i64 {
+    let mut n = n;
+    if (0..2).contains(&dec_digits) {
+        let step = 10i64.pow((2 - dec_digits) as u32);
+        n = n / step * step;
+    }
+    if (0..=16).contains(&int_digits) {
+        n %= 10i64.pow((int_digits + 2) as u32);
+    }
+    n
+}
+
+/// `fit_num` on a numeric value bound for field `d`; strings and
+/// alphanumeric fields pass through unchanged.
+fn fit_value(v: Value, d: &VarDecl) -> Value {
+    match v {
+        Value::Num(n) if !d.alnum => Value::Num(fit_num(n, d.int_digits, d.dec_digits)),
+        v => v,
+    }
 }
 
 /// Build the initial variable values for a program: field defaults, then
@@ -476,7 +508,8 @@ impl<'a> VM<'a> {
                 Ins::LoadVar(i) => self.stack.push(self.vars[i].clone()),
                 Ins::StoreVar(i) => {
                     let v = self.stack.pop().ok_or("stack underflow")?;
-                    self.vars[i] = VM::convert(v, &self.comp.vars[i]);
+                    let d = &self.comp.vars[i];
+                    self.vars[i] = fit_value(VM::convert(v, d), d);
                 }
                 Ins::LoadVarS(base, count, dep) => {
                     let v = self.stack.pop().ok_or("stack underflow")?;
@@ -517,7 +550,8 @@ impl<'a> VM<'a> {
                         return Err(format!("subscript {} out of range 1..{}", sub, bound));
                     }
                     let idx = base + (sub - 1) as usize;
-                    self.vars[idx] = VM::convert(v, &self.comp.vars[idx]);
+                    let d = &self.comp.vars[idx];
+                    self.vars[idx] = fit_value(VM::convert(v, d), d);
                     // per-element REDEFINES sync: the partner element
                     // mirrors the stored value in its own type. For a
                     // byte-group member the alnum side holds the true

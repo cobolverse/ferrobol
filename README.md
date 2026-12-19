@@ -69,6 +69,10 @@ variables), and `88`-level condition names (`VALUE n`, `VALUE n THRU m`,
 right-trimmed on display; numerics are zero-padded per the PIC and
 stored as exact i64 fixed-point scaled by 100. `USAGE INDEX` items
 (numeric, subscript-friendly) and `REDEFINES` overlays are supported.
+A store fits the value to the receiving `PIC` the way COBOL does
+without `ROUNDED`: decimal places the field lacks are truncated and
+high-order integer digits it can't hold are dropped (`COMPUTE Q = 7 / 2`
+into `PIC 9(9)` holds 3, `MOVE 1234` into `PIC 99` holds 34).
 A REDEFINES pair that overlays an alphanumeric field with a numeric one
 shares **true storage bytes**: the numeric value lives in the alnum
 member's buffer as zoned decimal (`PIC 9`/`S9` with EBCDIC-style
