@@ -1490,24 +1490,30 @@ fn lower_stmt(st: &cf::Statement) -> R<Vec<Stmt>> {
                 return err(pos, "READ ... PREVIOUS / KEY is not supported");
             }
             let into = match into {
-                Some(i) => plain_name(i)?.to_string(),
-                None => return err(pos, format!("READ {} needs INTO", file)),
+                Some(i) => Some(plain_name(i)?.to_string()),
+                None => None,
             };
             let mut at_end = Vec::new();
+            let mut not_at_end = Vec::new();
             for h in handlers {
-                if h.kind != cf::HandlerKind::AtEnd || h.not {
+                if h.kind != cf::HandlerKind::AtEnd {
                     let not = if h.not { "NOT " } else { "" };
                     return err(
                         pos,
                         format!("READ ... {}{:?} is not supported", not, h.kind),
                     );
                 }
-                at_end = lower_body(&h.body)?;
+                if h.not {
+                    not_at_end = lower_body(&h.body)?;
+                } else {
+                    at_end = lower_body(&h.body)?;
+                }
             }
             one(Stmt::Read {
                 file: file.clone(),
                 into,
                 at_end,
+                not_at_end,
             })
         }
         cf::Stmt::Unparsed { verb, .. } => err(pos, format!("unknown statement '{}'", verb)),
@@ -1766,21 +1772,21 @@ fn lower_perform(
     kind: &cf::PerformKind,
     body: &Option<Vec<cf::Statement>>,
 ) -> R<Vec<Stmt>> {
-    if let Some(t) = target {
+    // An out-of-line PERFORM runs the paragraph as its loop body, so
+    // `PERFORM p UNTIL c` lowers like `PERFORM UNTIL c PERFORM p END-PERFORM`.
+    let body = if let Some(t) = target {
         if t.thru.is_some() {
             return err(pos, "PERFORM ... THRU is not supported");
         }
-        return match kind {
-            cf::PerformKind::Once => Ok(vec![Stmt::PerformPara(t.from.clone())]),
-            _ => err(
-                pos,
-                "PERFORM of a paragraph supports no TIMES, UNTIL or VARYING",
-            ),
-        };
-    }
-    let body = match body {
-        Some(b) => lower_body(b)?,
-        None => Vec::new(),
+        if matches!(kind, cf::PerformKind::Once) {
+            return Ok(vec![Stmt::PerformPara(t.from.clone())]);
+        }
+        vec![Stmt::PerformPara(t.from.clone())]
+    } else {
+        match body {
+            Some(b) => lower_body(b)?,
+            None => Vec::new(),
+        }
     };
     match kind {
         cf::PerformKind::Times { count } => {
@@ -1796,13 +1802,52 @@ fn lower_perform(
         } => Ok(vec![Stmt::PerformUntil {
             cond: lower_cond(cond, pos)?,
             body,
+            step: Vec::new(),
         }]),
         cf::PerformKind::Until {
             test_after: true, ..
         } => err(pos, "PERFORM WITH TEST AFTER is not supported"),
-        cf::PerformKind::Varying { .. } => err(pos, "PERFORM VARYING is not supported"),
+        cf::PerformKind::Varying {
+            test_after: false,
+            clauses,
+        } => varying(clauses, body, pos),
+        cf::PerformKind::Varying {
+            test_after: true, ..
+        } => err(pos, "PERFORM WITH TEST AFTER is not supported"),
         // an inline PERFORM with no loop phrase runs its body once
         cf::PerformKind::Once => Ok(vec![Stmt::PerformTimes { count: 1, body }]),
         cf::PerformKind::Forever => err(pos, "PERFORM FOREVER is not supported"),
     }
+}
+
+/// `PERFORM VARYING v FROM a BY b UNTIL c [AFTER ...]` as nested loops:
+/// set v to a, then until c run the body (the AFTER loops, innermost
+/// last) and add b to v. Each AFTER variable restarts from its FROM value
+/// on every pass of the loop around it.
+fn varying(clauses: &[cf::VaryingClause], body: Vec<Stmt>, pos: Pos) -> R<Vec<Stmt>> {
+    let Some((c, rest)) = clauses.split_first() else {
+        return Ok(body);
+    };
+    let inner = varying(rest, body, pos)?;
+    let (var, sub) = ident_ref(&c.var)?;
+    let cur = match &sub {
+        None => Expr::Var(var.clone()),
+        Some(idx) => Expr::Subscript { name: var.clone(), indexes: idx.clone() },
+    };
+    let init = Stmt::Compute {
+        var: var.clone(),
+        sub: sub.clone(),
+        expr: lower_expr(&c.from)?,
+        rounded: false,
+    };
+    let step = Stmt::Compute {
+        var,
+        sub,
+        expr: Expr::Bin { op: '+', lhs: Box::new(cur), rhs: Box::new(lower_expr(&c.by)?) },
+        rounded: false,
+    };
+    Ok(vec![
+        init,
+        Stmt::PerformUntil { cond: lower_cond(&c.until, pos)?, body: inner, step: vec![step] },
+    ])
 }

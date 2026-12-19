@@ -106,13 +106,18 @@ rejected at compile time.
   `NOT`, 88-level condition names, and compound conditions with
   `AND` / `OR` / parentheses (`IF (A > B) AND (C < D) OR NOT (...)`;
   AND binds tighter than OR, as in COBOL)
-- `PERFORM para`, `PERFORM n TIMES`, `PERFORM ... UNTIL cond`
+- `PERFORM para`, `PERFORM n TIMES`, `PERFORM ... UNTIL cond`,
+  `PERFORM ... VARYING v FROM a BY b UNTIL cond [AFTER ...]` (`BY` may
+  be negative), inline or naming a paragraph (`PERFORM para UNTIL cond`)
 - `GO TO para`, `GOBACK`, `STOP RUN`, `CONTINUE` / `NEXT SENTENCE`,
   paragraphs with fall-through
+- `RETURN-CODE` (`PIC S9(9)`, no declaration needed): its value when the
+  run ends is the process exit status
 - `EXIT PARAGRAPH` (jump to the end of the current paragraph: a
   PERFORMed paragraph returns, a fallen-into one continues with the next),
   `EXIT PERFORM` / `EXIT PERFORM CYCLE` inside inline `PERFORM n TIMES` /
-  `PERFORM UNTIL` loops, and `EXIT PROGRAM` (GOBACK in a called unit,
+  `PERFORM UNTIL` / `PERFORM VARYING` loops (CYCLE still steps the
+  VARYING variable), and `EXIT PROGRAM` (GOBACK in a called unit,
   ignored in the entry unit). `EXIT SECTION` is a compile error, since
   PROCEDURE DIVISION sections are not implemented.
 - `EVALUATE v WHEN ... ALSO ... WHEN OTHER END-EVALUATE`
@@ -148,7 +153,9 @@ rejected at compile time.
   its caller; `STOP RUN` always ends the run. Arity and
   numeric/alphanumeric mismatches are compile errors.
 - File I/O: `OPEN INPUT f`, `OPEN OUTPUT f`, `WRITE rec`,
-  `READ f INTO rec AT END ...`, `CLOSE f`, with `FD f STATUS IS area`
+  `READ f [INTO rec] [AT END ...] [NOT AT END ...] [END-READ]` (without
+  `INTO` the record is read into the FD's own record; each `AT END`
+  phrase holds one statement in ferrobol's dialect), `CLOSE f`, with `FD f STATUS IS area`
   two-character FILE STATUS (`00` ok, `10` end-of-file, `35` file not
   found / already open, `30` open failed)
 
@@ -184,7 +191,7 @@ folded so its runtime check is preserved.
   `IF`/`PERFORM`/`EVALUATE` body report the enclosing statement's
   line). Parse errors carry the position too:
   `parse error: prog.cbl:10:12: error: cobfront: ...` from the parser,
-  `parse error: line 10: PERFORM VARYING is not supported` for syntax
+  `parse error: line 10: PERFORM ... THRU is not supported` for syntax
   that parses but that ferrobol doesn't compile.
 - The VM and the native backend produce **byte-identical output** for
   every program in the test suite.

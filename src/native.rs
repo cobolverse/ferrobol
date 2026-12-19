@@ -2868,7 +2868,12 @@ impl Nat {
                 // final block: flush and return 0
                 cx.at(bh[exit]);
                 cx.call("rt_flush", &[]);
-                cx.retn(cx.c(0));
+                // exit status: RETURN-CODE (the entry point's return value)
+                let rc = match comp.return_code {
+                    Some(r) => cx.sdiv(cx.ld(cx.sym("vars"), vars[r].off as i32), cx.c(100)),
+                    None => cx.c(0),
+                };
+                cx.retn(rc);
             })?;
         Ok(())
     }

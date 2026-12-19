@@ -1,0 +1,5 @@
+compiled READNOIN (3 data items, 2 paragraphs, 42 instructions)
+[one   ]
+[two   ]
+FIRST one   
+READ 2

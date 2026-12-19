@@ -494,6 +494,14 @@ impl<'a> VM<'a> {
         Ok(())
     }
 
+    /// The process exit status the run asks for: RETURN-CODE's value.
+    pub fn exit_code(&self) -> i32 {
+        match self.comp.return_code.map(|i| &self.vars[i]) {
+            Some(Value::Num(n)) => (n / 100) as i32,
+            _ => 0,
+        }
+    }
+
     pub fn run(&mut self) -> Result<(), String> {
         match self.run_inner() {
             Err(e) => {

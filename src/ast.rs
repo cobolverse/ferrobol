@@ -49,7 +49,10 @@ pub enum Stmt {
     If { cond: Cond, then_body: Vec<Stmt>, else_body: Vec<Stmt> },
     PerformPara(String),
     PerformTimes { count: i64, body: Vec<Stmt> },
-    PerformUntil { cond: Cond, body: Vec<Stmt> },
+    /// `step` runs after each pass of `body`, before the test: the
+    /// increment of a desugared PERFORM VARYING. EXIT PERFORM CYCLE lands
+    /// on it, so a cycled pass still advances the loop variable.
+    PerformUntil { cond: Cond, body: Vec<Stmt>, step: Vec<Stmt> },
     Evaluate { subject: Option<Item>, whens: Vec<(EvalWhen, Vec<Stmt>)>, other: Vec<Stmt> },
     StringConcat { parts: Vec<StringPart>, into: String },
     Unstring {
@@ -81,7 +84,8 @@ pub enum Stmt {
     // ---- file I/O ----
     Open { file: String, mode: FileMode },
     Write { record: String },
-    Read { file: String, into: String, at_end: Vec<Stmt> },
+    /// `into` = None reads into the file's own record.
+    Read { file: String, into: Option<String>, at_end: Vec<Stmt>, not_at_end: Vec<Stmt> },
     Close { file: String },
 }
 
