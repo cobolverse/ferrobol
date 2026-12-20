@@ -9,8 +9,8 @@
 <meta property="og:title" content="Ferrobol — a COBOL compiler written in Rust">
 <meta property="og:description" content="Two backends, one frontend: stack bytecode VM + Cranelift native x64. 45 regression programs on both backends, plus a WebAssembly playground.">
 <meta property="og:type" content="website">
-<meta property="og:url" content="https://iladin.github.io/ferrobol/">
-<meta property="og:image" content="https://iladin.github.io/ferrobol/og.png">
+<meta property="og:url" content="https://cobolverse.github.io/ferrobol/">
+<meta property="og:image" content="https://cobolverse.github.io/ferrobol/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta name="twitter:card" content="summary_large_image">
@@ -197,7 +197,7 @@ footer .mono{font-family:var(--mono)}
       <a href="#language">Language</a>
       <a href="#limits">Limits</a>
       <a href="#quickstart">Quick start</a>
-      <a class="gh-btn" href="https://github.com/iladin/ferrobol">GitHub ↗</a>
+      <a class="gh-btn" href="https://github.com/cobolverse/ferrobol">GitHub ↗</a>
     </div>
   </div>
 </nav>
@@ -218,7 +218,7 @@ footer .mono{font-family:var(--mono)}
       <div class="cta">
         <a class="btn btn-primary" href="#quickstart">Get started</a>
         <a class="btn btn-ghost" href="playground.html">&#9654; Run in browser</a>
-        <a class="btn btn-ghost" href="https://github.com/iladin/ferrobol">View source</a>
+        <a class="btn btn-ghost" href="https://github.com/cobolverse/ferrobol">View source</a>
       </div>
     </div>
     <div class="term">
@@ -254,7 +254,7 @@ iteration 005
   <div class="wrap">
     <div class="kicker">// how it works</div>
     <h2>Source to machine code, one pass each</h2>
-    <p class="lead">The front end is shared: <a href="https://github.com/iladin/cobfront">cobfront</a> (source formats, COPY/REPLACE and a recursive-descent parser, shared with cobol2rust and crustsmith), a lowering to ferrobol's AST, a semantic pass, and constant-folding + dead-code-elimination. Codegen then targets either the built-in stack VM or Cranelift IR.</p>
+    <p class="lead">The front end is shared: <a href="https://github.com/cobolverse/cobfront">cobfront</a> (source formats, COPY/REPLACE and a recursive-descent parser, shared with cobol2rust and crustsmith), a lowering to ferrobol's AST, a semantic pass, and constant-folding + dead-code-elimination. Codegen then targets either the built-in stack VM or Cranelift IR.</p>
     <div class="pipe">
       <div class="pnode src">payroll.cbl<small>source</small></div>
       <div class="parr">→</div>
@@ -435,7 +435,7 @@ iteration 005</pre>
   <div class="wrap">
     <div class="kicker">// language</div>
     <h2>The supported subset</h2>
-    <p class="lead">Keywords and identifiers are case-insensitive. Parse errors carry source line numbers; runtime errors abort with a message and exit code 1. Full details in the <a href="https://github.com/iladin/ferrobol#supported-cobol-subset">README</a>.</p>
+    <p class="lead">Keywords and identifiers are case-insensitive. Parse errors carry source line numbers; runtime errors abort with a message and exit code 1. Full details in the <a href="https://github.com/cobolverse/ferrobol#supported-cobol-subset">README</a>.</p>
     <div class="lang-grid">
       <div class="lang">
         <h3>Data division</h3>
@@ -480,7 +480,7 @@ iteration 005</pre>
   <div class="wrap">
     <div class="kicker">// limits</div>
     <h2>What it doesn't do (yet)</h2>
-    <p class="lead">Most COBOL that Ferrobol can't handle is rejected at compile time. A few things compile but behave differently from GnuCOBOL, and those come first. Each item was checked against the current build; the <a href="https://github.com/iladin/ferrobol/blob/main/TODO.md">roadmap</a> tracks what's next.</p>
+    <p class="lead">Most COBOL that Ferrobol can't handle is rejected at compile time. A few things compile but behave differently from GnuCOBOL, and those come first. Each item was checked against the current build; the <a href="https://github.com/cobolverse/ferrobol/blob/main/TODO.md">roadmap</a> tracks what's next.</p>
     <div class="lang-grid">
       <div class="lang warn">
         <h3>Compiles, but differs</h3>
@@ -514,7 +514,7 @@ iteration 005</pre>
     <p class="lead">Needs only a Rust toolchain (edition 2024), plus Windows for the native backend. The VM backend runs anywhere Rust does: on Linux, build with <code>RUSTUP_TOOLCHAIN=stable</code>, because <code>rust-toolchain.toml</code> pins the windows-gnu toolchain.</p>
     <div class="term">
       <div class="term-bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span><span class="term-title">quickstart</span></div>
-<pre><span class="p">$</span> <span class="cmd">git clone https://github.com/iladin/ferrobol &amp;&amp; cd ferrobol</span>
+<pre><span class="p">$</span> <span class="cmd">git clone https://github.com/cobolverse/ferrobol &amp;&amp; cd ferrobol</span>
 <span class="p">$</span> <span class="cmd">cargo build --release</span>
 
 <span class="cm"># run on the built-in bytecode VM</span>
@@ -539,10 +539,10 @@ pass=90 fail=0 neg_ok=12 neg_fail=0 new_references=0</span></pre>
     <div class="kicker">// family</div>
     <h2>Part of a COBOL toolbox</h2>
     <div class="fam-grid">
-      <a class="fam" href="https://github.com/iladin/cobol2rust"><b>cobol2rust</b><span>COBOL to Rust transpiler</span></a>
-      <a class="fam" href="https://github.com/iladin/cobolc"><b>cobolc</b><span>a C compiler written in COBOL (it runs DOOM)</span></a>
-      <a class="fam" href="https://github.com/iladin/crustsmith"><b>crustsmith</b><span>random COBOL programs for differential fuzzing</span></a>
-      <a class="fam" href="https://github.com/iladin/couple-relay"><b>couple-relay</b><span>a COBOL MCP server on gcobol</span></a>
+      <a class="fam" href="https://github.com/cobolverse/cobol2rust"><b>cobol2rust</b><span>COBOL to Rust transpiler</span></a>
+      <a class="fam" href="https://github.com/cobolverse/cobolc"><b>cobolc</b><span>a C compiler written in COBOL (it runs DOOM)</span></a>
+      <a class="fam" href="https://github.com/cobolverse/crustsmith"><b>crustsmith</b><span>random COBOL programs for differential fuzzing</span></a>
+      <a class="fam" href="https://github.com/cobolverse/couple-relay"><b>couple-relay</b><span>a COBOL MCP server on gcobol</span></a>
       <a class="fam" href="https://iladin.github.io/Awesome-COBOL/"><b>Awesome COBOL</b><span>a curated list of COBOL compilers, tools and learning</span></a>
     </div>
   </div>
@@ -551,7 +551,7 @@ pass=90 fail=0 neg_ok=12 neg_fail=0 new_references=0</span></pre>
 <footer>
   <div class="wrap">
     <div class="mono">&gt; ferrobol <span style="color:var(--muted)">— Rust + Cranelift, ~8.4k lines, one crate</span></div>
-    <div><a href="https://github.com/iladin/ferrobol">Source on GitHub</a> · <a href="https://github.com/iladin/ferrobol/blob/main/docs/index.html">this site lives in docs/</a> · <a href="https://github.com/iladin/ferrobol/blob/main/TODO.md">roadmap</a></div>
+    <div><a href="https://github.com/cobolverse/ferrobol">Source on GitHub</a> · <a href="https://github.com/cobolverse/ferrobol/blob/main/docs/index.html">this site lives in docs/</a> · <a href="https://github.com/cobolverse/ferrobol/blob/main/TODO.md">roadmap</a></div>
   </div>
 </footer>
 

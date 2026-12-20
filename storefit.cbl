@@ -1,6 +1,6 @@
        IDENTIFICATION DIVISION.
        PROGRAM-ID. STOREFIT.
-      * A store fits the value to the receiving PICTURE (iladin/ferrobol#2):
+      * A store fits the value to the receiving PICTURE (cobolverse/ferrobol#2):
       * decimal places the field lacks are truncated, as are high-order
       * integer digits it cannot hold. ROUNDED still rounds first.
        DATA DIVISION.

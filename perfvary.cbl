@@ -1,6 +1,6 @@
        IDENTIFICATION DIVISION.
        PROGRAM-ID. PERFVARY.
-      * PERFORM forms from iladin/ferrobol#6: inline PERFORM VARYING
+      * PERFORM forms from cobolverse/ferrobol#6: inline PERFORM VARYING
       * (negative BY, AFTER, EXIT PERFORM CYCLE, a table subscript) and
       * an out-of-line PERFORM with UNTIL, TIMES or VARYING.
        DATA DIVISION.
