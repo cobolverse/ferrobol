@@ -183,6 +183,7 @@ impl<'a> Cx<'a> {
     }
     fn band(&self, a: ir::Value, b: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().band(a, b) }
     fn bor(&self, a: ir::Value, b: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().bor(a, b) }
+    fn ushr(&self, a: ir::Value, b: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().ushr(a, b) }
     fn ireduce(&self, ty: ir::Type, v: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().ireduce(ty, v) }
     fn var(&mut self) -> Variable { self.fb.borrow_mut().declare_var(I64) }
     fn dvar(&self, v: Variable, val: ir::Value) { self.fb.borrow_mut().def_var(v, val); }
@@ -1110,7 +1111,7 @@ impl Nat {
         let sig = self.sig_of("rt_bind_copy");
         self.build_fn("rt_bind_copy", Linkage::Local, &sig,
             &["vars"],
-            &[("rt_copy", self.fids["rt_copy"])],
+            &[("rt_copy", self.fids["rt_copy"]), ("rt_pad", self.fids["rt_pad"])],
             &|cx: &mut Cx| {
                 let block = cx.param(0);
                 let mode = cx.param(1);
@@ -1125,13 +1126,17 @@ impl Nat {
                 cx.at(cont);
                 let e = cx.iadd(cx.iadd(block, cx.c(8)),
                                 cx.imul(cx.uvar(i), cx.c(32)));
-                let src = cx.ld(e, 0);
-                let dst = cx.ld(e, 8);
+                // the table holds offsets into __vars
+                let src = cx.iadd(cx.sym("vars"), cx.ld(e, 0));
+                let dst = cx.iadd(cx.sym("vars"), cx.ld(e, 8));
                 let len = cx.ld(e, 16);
                 let flags = cx.ld(e, 24);
                 let mode1 = cx.icmp(IntCC::Equal, mode, cx.c(1));
                 let from = cx.sel(mode1, dst, src);
                 let to = cx.sel(mode1, src, dst);
+                let pad_in = cx.band(cx.ushr(flags, cx.c(8)), cx.c(0xFF_FFFF));
+                let pad_back = cx.band(cx.ushr(flags, cx.c(32)), cx.c(0xFF_FFFF));
+                let pad = cx.sel(mode1, pad_back, pad_in);
                 let wb = cx.icmp(IntCC::NotEqual,
                                  cx.band(flags, cx.c(2)), cx.c(0));
                 let act = cx.bor(cx.icmp(IntCC::Equal, mode, cx.c(0)), wb);
@@ -1144,6 +1149,8 @@ impl Nat {
                 cx.brif(isb, bytesb, numb);
                 cx.at(bytesb);
                 cx.call("rt_copy", &[to, from, len]);
+                // a longer receiving field is space-filled past the copy
+                cx.call("rt_pad", &[cx.iadd(to, len), pad]);
                 cx.br(next);
                 cx.at(numb);
                 let v = cx.ld(from, 0);
@@ -1384,8 +1391,11 @@ impl Nat {
         //   [count i64] then count x 32-byte entries
         //   (src_off i64, dst_off i64, len i64, flags i64)
         // flags: bit0 = byte-string copy (else 8-byte numeric), bit1 =
-        // writeback (BY REFERENCE). Byte offsets are resolved here against
-        // the final __vars layout.
+        // writeback (BY REFERENCE); bits 8..31 = spaces to pad the callee
+        // field with after a copy-in (its length past `len`), bits 32..55 =
+        // the same for the caller field on copy-back (as VM::convert pads).
+        // Byte offsets are resolved here against the final __vars layout;
+        // rt_bind_copy adds the __vars base.
         let mut cb_bytes: Vec<u8> = Vec::new();
         for ins in &comp.ins {
             if let Ins::CallUnit { binds, .. } = ins {
@@ -1401,6 +1411,12 @@ impl Nat {
                     }
                     if b.writeback {
                         flags |= 2;
+                    }
+                    if b.bytes {
+                        let pad_in = (ds.len as i64 - b.len).clamp(0, 0xFF_FFFF);
+                        let pad_back = (ss.len as i64 - b.len).clamp(0, 0xFF_FFFF);
+                        flags |= pad_in << 8;
+                        flags |= pad_back << 32;
                     }
                     cb_bytes.extend_from_slice(&flags.to_le_bytes());
                 }
