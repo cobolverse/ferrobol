@@ -1,0 +1,6 @@
+compiled ANYLEN (6 data items, 3 paragraphs, 3 programs, 31 instructions)
+[ab  ]
+[wxyz]
+[hello world ]
+LENGTH=012
+[changed by c]

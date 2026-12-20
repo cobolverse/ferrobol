@@ -246,6 +246,7 @@ fn plain_item(
         cond88: None,
         occurs: Vec::new(),
         odo: None,
+        any_length: false,
         redefines: None,
         comp3: false,
         signed: false,
@@ -298,8 +299,17 @@ fn lower_data(
     if let Some(c) = unsupported_clauses(it) {
         return err(it.pos, format!("{} clause on {} is not supported", c, name));
     }
-    if let Some(o) = it.other.first() {
+    let any_length = it.other.iter().any(|o| o == "ANY LENGTH");
+    if let Some(o) = it.other.iter().find(|o| *o != "ANY LENGTH") {
         return err(it.pos, format!("{} clause on {} is not supported", o, name));
+    }
+    if any_length
+        && !matches!(&it.picture, Some(p) if p.category == cf::PicCategory::Alphanumeric)
+    {
+        return err(
+            it.pos,
+            format!("ANY LENGTH on {} is supported on PIC X items only", name),
+        );
     }
 
     let mut alnum = false;
@@ -420,6 +430,7 @@ fn lower_data(
     let mut d = plain_item(&name, it.level, alnum, int_digits, dec_digits, value);
     d.occurs = occurs;
     d.odo = odo;
+    d.any_length = any_length;
     d.redefines = it.redefines.clone();
     d.comp3 = comp3;
     d.signed = signed;

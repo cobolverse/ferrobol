@@ -193,6 +193,10 @@ folded so its runtime check is preserved.
 
 - Decimals are exact: `VALUE 37.50` * `VALUE 25.00` = `937.50`, no
   floating-point rounding. Division by zero is a runtime error.
+- A LINKAGE item `PIC X ANY LENGTH` takes the length of its CALL
+  argument. Calls are linked statically, so that length is fixed at
+  compile time: every call must pass the same length (a compile error
+  otherwise), and a parameter no call reaches is one character.
 - `PERFORM para` pushes a return address; the paragraph's final `Ret`
   pops it (or halts/falls through when the call stack is empty), which
   mirrors COBOL's fall-through paragraph behavior.
