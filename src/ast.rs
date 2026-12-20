@@ -76,6 +76,9 @@ pub enum Stmt {
     ExitPerform { cycle: bool },
     /// `EXIT PROGRAM` — GOBACK in a called unit; ignored in the entry unit.
     ExitProgram,
+    /// Rewrite an alphanumeric item in place for an intrinsic function's
+    /// result: left-justify it (TRIM), or change its case.
+    StrFn { var: String, f: StrFnKind },
     /// `CALL 'name' USING [BY REFERENCE|BY CONTENT] arg, ... [RETURNING field]`
     /// — a static call to another program unit in the same source file.
     /// Each USING argument carries its passing mode; RETURNING is an extra
@@ -87,6 +90,25 @@ pub enum Stmt {
     /// `into` = None reads into the file's own record.
     Read { file: String, into: Option<String>, at_end: Vec<Stmt>, not_at_end: Vec<Stmt> },
     Close { file: String },
+}
+
+/// What `Stmt::StrFn` does to its item.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StrFnKind {
+    /// Drop the leading spaces, padding with spaces on the right.
+    LeftJustify,
+    Upper,
+    Lower,
+}
+
+impl StrFnKind {
+    pub fn code(self) -> u8 {
+        match self {
+            StrFnKind::LeftJustify => 0,
+            StrFnKind::Upper => 1,
+            StrFnKind::Lower => 2,
+        }
+    }
 }
 
 /// Argument passing mode for CALL ... USING.
@@ -199,6 +221,7 @@ pub struct DataItem {
     pub int_digits: i32,
     pub dec_digits: i32,
     pub len: i32, // total characters (for X fields)
+    pub rtrim: bool, // hidden result of FUNCTION TRIM: DISPLAY, STRING and LENGTH see it without trailing spaces
     pub value: Option<Item>,
     pub cond88: Option<Cond88Spec>, // set when level == 88
     pub occurs: Vec<i32>, // OCCURS dimensions (empty = plain item; several = nested table)

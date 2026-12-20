@@ -77,6 +77,15 @@ pub enum Ins {
     /// written: when it is the numeric member, re-encode its value into the
     /// buffer; when it is the alnum member, decode the buffer into it.
     ByteSync { g: usize, stored: usize },
+    /// Rewrite alphanumeric slot `v` in place for an intrinsic function's
+    /// result (`StrFnKind::code`): 0 = drop leading spaces and pad on the
+    /// right (TRIM), 1 = upper case, 2 = lower case (ASCII letters).
+    StrFn { v: usize, f: u8 },
+    /// DISPLAY slot `v` without its trailing spaces (a FUNCTION TRIM result).
+    DisplayTrim(usize),
+    /// Pop an alphanumeric value, push its length without trailing spaces
+    /// (FUNCTION STORED-CHAR-LENGTH, LENGTH of a TRIM result), scaled.
+    FnTrimLen,
     /// Static call to another program unit in the same file. `target` is
     /// the first instruction of the callee (resolved at link time); `binds`
     /// pair caller slots with the callee's LINKAGE slots, positionally.
@@ -120,6 +129,9 @@ pub enum StrDelim {
 pub struct StrPartDesc {
     pub src: StrSrc,
     pub delim: Option<StrDelim>,
+    /// Drop the source's trailing spaces before delimiting (a FUNCTION
+    /// TRIM result).
+    pub trim: bool,
 }
 
 /// Definition of an 88-level condition name.
@@ -149,6 +161,9 @@ pub struct VarDecl {
     /// Byte-group index (into `Compiled::byte_groups`) when this slot is a
     /// member of a mixed numeric/alphanumeric REDEFINES overlay.
     pub bgroup: Option<usize>,
+    /// A hidden FUNCTION TRIM result: DISPLAY, STRING and LENGTH see it
+    /// without its trailing spaces.
+    pub rtrim: bool,
 }
 
 /// A byte-level REDEFINES group: a numeric member and an alphanumeric
@@ -410,12 +425,66 @@ impl CG {
                         self.gen_expr(&args[0])?;
                         self.emit(Ins::Numval);
                     }
-                    "LENGTH" | "INTEGER" => {
+                    "LENGTH" | "INTEGER" | "STORED-CHAR-LENGTH" => {
                         if args.len() != 1 {
                             return Err(format!("{} takes exactly 1 argument", name));
                         }
                         self.gen_expr(&args[0])?;
-                        self.emit(if name == "LENGTH" { Ins::FnLen } else { Ins::FnInt });
+                        // LENGTH of a FUNCTION TRIM result is its length
+                        // without the padding of its hidden item
+                        let trimmed = matches!(&args[0], Expr::Var(v)
+                            if self.var_index.get(v).is_some_and(|&i| self.var_decls[i].rtrim));
+                        self.emit(match name.as_str() {
+                            "INTEGER" => Ins::FnInt,
+                            "LENGTH" if !trimmed => Ins::FnLen,
+                            _ => Ins::FnTrimLen,
+                        });
+                    }
+                    "REM" | "MOD" => {
+                        if args.len() != 2 {
+                            return Err(format!("{} takes exactly 2 arguments", name));
+                        }
+                        // REM(a, b) = a - b * INTEGER-PART(a / b): `/` keeps
+                        // two decimals and FnInt truncates toward zero, so
+                        // the quotient's whole part is exact.
+                        let rem = |a: Expr, b: Expr| Expr::Bin {
+                            op: '-',
+                            lhs: Box::new(a.clone()),
+                            rhs: Box::new(Expr::Bin {
+                                op: '*',
+                                lhs: Box::new(b.clone()),
+                                rhs: Box::new(Expr::Call {
+                                    name: "INTEGER".into(),
+                                    args: vec![Expr::Bin {
+                                        op: '/',
+                                        lhs: Box::new(a),
+                                        rhs: Box::new(b),
+                                    }],
+                                }),
+                            }),
+                        };
+                        let (a, b) = (args[0].clone(), args[1].clone());
+                        let e = if name == "REM" {
+                            rem(a, b)
+                        } else {
+                            // MOD takes the divisor's sign: REM(REM(a,b) + b, b)
+                            let r = rem(a, b.clone());
+                            rem(Expr::Bin { op: '+', lhs: Box::new(r), rhs: Box::new(b.clone()) }, b)
+                        };
+                        self.gen_expr(&e)?;
+                    }
+                    "ABS" => {
+                        if args.len() != 1 {
+                            return Err("ABS takes exactly 1 argument".into());
+                        }
+                        // ABS(x) = MAX(x, 0 - x)
+                        self.gen_expr(&args[0])?;
+                        self.gen_expr(&Expr::Bin {
+                            op: '-',
+                            lhs: Box::new(Expr::Num(0)),
+                            rhs: Box::new(args[0].clone()),
+                        })?;
+                        self.emit(Ins::FnMax);
                     }
                     "SUM" | "MEAN" | "MAX" | "MIN" => {
                         if args.len() < 2 {
@@ -654,7 +723,11 @@ impl CG {
                         }
                         Item::Var(v) => {
                             let id = self.var_id(v)?;
-                            self.emit(Ins::DisplayVar(id));
+                            if self.var_decls[id].rtrim {
+                                self.emit(Ins::DisplayTrim(id));
+                            } else {
+                                self.emit(Ins::DisplayVar(id));
+                            }
                         }
                         Item::Sub(name, indexes) => {
                             let (base, count, dep) = self.gen_subscript(name, indexes)?;
@@ -958,7 +1031,8 @@ impl CG {
                 for p in parts {
                     let ssrc = self.str_src(&p.src)?;
                     let delim = self.delim_desc(&p.delim)?;
-                    desc_parts.push(StrPartDesc { src: ssrc, delim: Some(delim) });
+                    let trim = matches!(ssrc, StrSrc::Var(v) if self.var_decls[v].rtrim);
+                    desc_parts.push(StrPartDesc { src: ssrc, delim: Some(delim), trim });
                 }
                 self.emit(Ins::StrCat { parts: desc_parts, dst });
                 self.emit_alias(dst);
@@ -1077,6 +1151,15 @@ impl CG {
                 self.fixups.push((idx, Target::Unit(tu)));
             }
 
+            Stmt::StrFn { var, f } => {
+                let v = self.var_id(var)?;
+                if !self.var_decls[v].alnum {
+                    return Err(format!("'{}' is not alphanumeric", var));
+                }
+                self.emit(Ins::StrFn { v, f: f.code() });
+                self.emit_alias(v);
+            }
+
             Stmt::GoTo(p) => self.jmp(Target::Para(p.clone())),
 
             Stmt::PerformPara(p) => self.jmp_op(Ins::Call, Target::Para(p.clone())),
@@ -1093,6 +1176,7 @@ impl CG {
                     signed: false,
                     comp3: false,
                     bgroup: None,
+                    rtrim: false,
                 });
                 self.emit(Ins::PushNum(0));
                 self.emit(Ins::StoreVar(ctr));
@@ -1319,6 +1403,7 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
                     signed: d.signed,
                     comp3: d.comp3,
                     bgroup: None,
+                    rtrim: d.rtrim,
                 });
             }
             // REDEFINES: link this item's slot with the original's, within
@@ -1442,6 +1527,7 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
         signed: true,
         comp3: false,
         bgroup: None,
+        rtrim: false,
     });
     for vi in unit_var.iter_mut() {
         vi.entry("RETURN-CODE".to_string()).or_insert(rc_slot);
@@ -1718,6 +1804,9 @@ pub fn disasm(comp: &Compiled) {
             Ins::LAnd => println!("LAND"),
             Ins::LOr => println!("LOR"),
             Ins::FnLen => println!("FNLEN"),
+            Ins::FnTrimLen => println!("FNTRIMLEN"),
+            Ins::StrFn { v, f } => println!("STRFN {} f={}", comp.vars[*v].name, f),
+            Ins::DisplayTrim(i) => println!("DISPTRIM {}", comp.vars[*i].name),
             Ins::Numval => println!("NUMVAL"),
             Ins::FnInt => println!("FNINT"),
             Ins::FnMax => println!("FNMAX"),
