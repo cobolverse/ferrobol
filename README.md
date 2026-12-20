@@ -152,12 +152,13 @@ rejected at compile time.
   eliminated as dead code. `GOBACK` inside a called unit returns to
   its caller; `STOP RUN` always ends the run. Arity and
   numeric/alphanumeric mismatches are compile errors.
-- File I/O: `OPEN INPUT f`, `OPEN OUTPUT f`, `WRITE rec [FROM x]`,
+- File I/O: `OPEN INPUT f`, `OPEN OUTPUT f`, `WRITE rec`,
   `READ f [INTO rec] [AT END ...] [NOT AT END ...] [END-READ]` (without
   `INTO` the record is read into the FD's own record; each `AT END`
   phrase holds one statement in ferrobol's dialect), `CLOSE f`, with `FD f STATUS IS area`
   two-character FILE STATUS (`00` ok, `10` end-of-file, `35` file not
-  found / already open, `30` open failed)
+  found / already open, `30` open failed); `WRITE rec FROM x` moves
+  `x` into the record first
 
 **Case:** keywords and identifiers are case-insensitive (upper-cased).
 
