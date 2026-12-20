@@ -1,6 +1,6 @@
 //! Front end: source text -> ferrobol's AST, by way of cobfront.
 //!
-//! cobfront (git dependency, github.com/iladin/cobfront) reads the
+//! cobfront (git dependency, github.com/cobolverse/cobfront) reads the
 //! source formats, expands COPY/REPLACE and parses into its own AST, with
 //! ferrobol's dialect switched on (`Extensions::ferrobol()`). This module
 //! lowers that AST to the subset `bytecode` compiles, and fails loudly on

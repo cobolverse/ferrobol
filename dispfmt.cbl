@@ -1,6 +1,6 @@
        IDENTIFICATION DIVISION.
        PROGRAM-ID. DISPFMT.
-      * DISPLAY formatting (iladin/ferrobol#3): a signed field shows its
+      * DISPLAY formatting (cobolverse/ferrobol#3): a signed field shows its
       * sign, + included; an alphanumeric field shows every character,
       * trailing spaces too.
        DATA DIVISION.

@@ -1,8 +1,8 @@
 # Ferrobol — a COBOL compiler in Rust
 
-[![tests](https://github.com/iladin/ferrobol/actions/workflows/test.yml/badge.svg)](https://github.com/iladin/ferrobol/actions/workflows/test.yml)
+[![tests](https://github.com/cobolverse/ferrobol/actions/workflows/test.yml/badge.svg)](https://github.com/cobolverse/ferrobol/actions/workflows/test.yml)
 
-**🌐 Live site:** [iladin.github.io/ferrobol](https://iladin.github.io/ferrobol/)
+**🌐 Live site:** [cobolverse.github.io/ferrobol](https://cobolverse.github.io/ferrobol/)
 — features, demo output & benchmarks
 
 A compiler for a practical subset of COBOL. It has **two backends**:
@@ -15,7 +15,7 @@ source (.cbl) -> cobfront (source formats, COPY/REPLACE, parser)
                   |-> Cranelift IR -> COFF -> .exe   (ferrobol prog.cbl --native)
 ```
 
-The front end is [cobfront](https://github.com/iladin/cobfront), the
+The front end is [cobfront](https://github.com/cobolverse/cobfront), the
 COBOL parser shared with cobol2rust and crustsmith, built with its
 `ferrobol` extensions (area-B `*` comments, no column 72, `FD` anywhere
 and `FD ... STATUS IS`, functions without `FUNCTION`, `WHEN 1, 2`, ...).
