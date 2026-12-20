@@ -66,6 +66,9 @@ pub enum Stmt {
     GoBack,
     StopRun,
     Continue,
+    /// `SET cond TO TRUE`: store the condition name's first value into
+    /// its parent item.
+    SetTrue(String),
     /// Plain `EXIT` — a no-op that only marks the end of a paragraph.
     Exit,
     /// `EXIT PARAGRAPH` — jump to the end of the current paragraph (its
@@ -121,6 +124,9 @@ pub struct FileDecl {
 #[derive(Debug, Clone)]
 pub enum Cond {
     Cmp { lhs: Item, op: CmpOp, rhs: Item },
+    /// A comparison with arithmetic on a side (`IF BLEN + MV <= 1000`):
+    /// both sides are numeric expressions.
+    CmpExpr { lhs: Expr, op: CmpOp, rhs: Expr },
     Test { item: Item, not: bool },
     And(Box<Cond>, Box<Cond>),
     Or(Box<Cond>, Box<Cond>),

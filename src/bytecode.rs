@@ -461,6 +461,11 @@ impl CG {
                 self.push_item(rhs)?;
                 self.emit(Ins::Cmp(*op));
             }
+            Cond::CmpExpr { lhs, op, rhs } => {
+                self.gen_expr(lhs)?;
+                self.gen_expr(rhs)?;
+                self.emit(Ins::Cmp(*op));
+            }
             Cond::Test { item, not } => self.gen_test(item, *not)?,
             // Negate the 0/1 result: (inner == 0)
             Cond::Not(c) => {
@@ -732,6 +737,23 @@ impl CG {
                     self.gen_stmts(else_body, &[])?;
                     self.label_defs.insert(lend, (self.cur_par, self.here()));
                 }
+            }
+
+            Stmt::SetTrue(name) => {
+                let idx = self
+                    .cond_index
+                    .get(name)
+                    .copied()
+                    .ok_or_else(|| format!("SET {} TO TRUE: '{}' is not a condition name", name, name))?;
+                let c = self.cond88_defs[idx].clone();
+                if c.any {
+                    return Err(format!("SET {} TO TRUE: the condition has no single value", name));
+                }
+                match c.sval {
+                    Some(si) => self.emit(Ins::PushStr(si)),
+                    None => self.emit(Ins::PushNum(c.lo)),
+                }
+                self.emit_store(c.parent, false)?;
             }
 
             Stmt::Continue | Stmt::Exit => {}

@@ -69,6 +69,12 @@
   to the alnum member. Same-kind pairs keep converting value-copy sync.
   Test bytere.cbl; redef.cbl references regenerated (true-byte output).
 
+- SET cond TO TRUE (Stmt::SetTrue: store the 88's first value into its
+  parent), INSPECT ... CONVERTING (desugared to one REPLACING ALL per
+  character, refused when a TO character is a later FROM character), and
+  arithmetic on either side of a comparison (Cond::CmpExpr). Test
+  condset.cbl, output matches cobol2rust.
+
 ## Next ideas (pick one)
 - REDEFINES on OCCURS tables (needs per-element alias propagation).
 - SET with multiple targets (`SET a, b TO n`) and POINTER usage.

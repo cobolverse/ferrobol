@@ -870,6 +870,14 @@ fn cmp_op(op: cf::RelOp) -> CmpOp {
 /// The two sides of a comparison; a figurative constant takes the length of
 /// the other side.
 fn relation(left: &cf::Expr, op: CmpOp, right: &cf::Expr, pos: Pos) -> R<Cond> {
+    let arith = |e: &cf::Expr| matches!(e, cf::Expr::Binary { .. });
+    if arith(left) || arith(right) {
+        return Ok(Cond::CmpExpr {
+            lhs: lower_expr(left)?,
+            op,
+            rhs: lower_expr(right)?,
+        });
+    }
     let len_of = |e: &cf::Expr| expr_operand(e).and_then(fig_len_for).unwrap_or(10);
     Ok(Cond::Cmp {
         lhs: cond_item_len(left, pos, len_of(right))?,
@@ -1364,13 +1372,16 @@ fn lower_stmt(st: &cf::Statement) -> R<Vec<Stmt>> {
             replacing,
             converting,
         } => {
-            if converting.is_some() {
-                return err(pos, "INSPECT ... CONVERTING is not supported");
-            }
             let v = match target {
                 cf::Operand::Ident { ident } => plain_name(ident)?.to_string(),
                 _ => return err(pos, "INSPECT needs a data name"),
             };
+            if let Some(c) = converting {
+                if !tallying.is_empty() || !replacing.is_empty() {
+                    return err(pos, "INSPECT ... CONVERTING can't be combined with TALLYING or REPLACING");
+                }
+                return lower_converting(pos, v, c);
+            }
             let tally = match tallying.as_slice() {
                 [] => None,
                 [t] => {
@@ -1607,6 +1618,54 @@ fn inspect_mode(m: cf::InspectMode, pos: Pos) -> R<InspectMode> {
 }
 
 /// SET desugars to MOVE / ADD / SUBTRACT on a numeric item.
+/// `INSPECT v CONVERTING "from" TO "to"`, both alphanumeric literals of
+/// equal length, becomes one `REPLACING ALL` per character. Replacing in
+/// order k = 0, 1, ... gives the simultaneous conversion COBOL defines as
+/// long as no character written at step k is a `from` character of a later
+/// step; anything else is refused. A repeated `from` character keeps its
+/// first `to`, as in COBOL.
+fn lower_converting(pos: Pos, v: String, c: &cf::Converting) -> R<Vec<Stmt>> {
+    if !c.bounds.is_empty() {
+        return err(pos, "INSPECT ... CONVERTING ... BEFORE/AFTER is not supported");
+    }
+    let lit = |o: &cf::Operand| -> R<Vec<char>> {
+        match o {
+            cf::Operand::Literal { lit } if lit.kind == cf::LitKind::Alphanumeric => {
+                Ok(lit.value.chars().collect())
+            }
+            _ => err(pos, "INSPECT CONVERTING takes alphanumeric literals"),
+        }
+    };
+    let from = lit(&c.from)?;
+    let to = lit(&c.to)?;
+    if from.len() != to.len() {
+        return err(pos, "INSPECT CONVERTING needs literals of the same length");
+    }
+    let mut pairs: Vec<(char, char)> = Vec::new();
+    for (f, t) in from.iter().zip(to.iter()) {
+        if *f != *t && !pairs.iter().any(|(pf, _)| pf == f) {
+            pairs.push((*f, *t));
+        }
+    }
+    for (k, (_, t)) in pairs.iter().enumerate() {
+        if pairs[k + 1..].iter().any(|(f, _)| f == t) {
+            return err(pos, "INSPECT CONVERTING whose TO characters are also later FROM characters is not supported");
+        }
+    }
+    Ok(pairs
+        .into_iter()
+        .map(|(f, t)| Stmt::Inspect {
+            v: v.clone(),
+            tally: None,
+            replace: Some(InspectReplace {
+                mode: InspectMode::All,
+                from: f.to_string(),
+                to: t.to_string(),
+            }),
+        })
+        .collect())
+}
+
 fn lower_set(pos: Pos, var: String, action: &cf::SetAction) -> R<Stmt> {
     match action {
         cf::SetAction::To { value } => match item(value, pos)? {
@@ -1665,7 +1724,8 @@ fn lower_set(pos: Pos, var: String, action: &cf::SetAction) -> R<Stmt> {
                 }
             })
         }
-        _ => err(pos, "only SET ... TO, UP BY and DOWN BY are supported"),
+        cf::SetAction::ToTrue => Ok(Stmt::SetTrue(var)),
+        _ => err(pos, "only SET ... TO, TO TRUE, UP BY and DOWN BY are supported"),
     }
 }
 
