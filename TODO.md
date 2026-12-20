@@ -96,6 +96,12 @@
 - Fixed: VM string compares trimmed every trailing whitespace character
   (Rust trim_end), so " " = X"0A" was true; now only spaces, as native's
   rt_trim_len does. Test trailws.cbl.
+- Linux native target: on a Linux host the object is ELF, linked by cc
+  (-no-pie) against the C library; GetStdHandle/WriteFile/CreateFileA/
+  ReadFile/CloseHandle/ExitProcess are local WindowsFastcall shims over
+  write/read/open+creat/close/exit, and `main` calls cobol_main. Output
+  names stay .obj/.exe (a bare name can collide, e.g. neg vs neg/).
+  run_tests.sh picks target/release/ferrobol on Linux; CI job `linux`.
 
 ## Next ideas (pick one)
 - Native backend on the byte array (lift NAME.vmonly).

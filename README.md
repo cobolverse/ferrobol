@@ -39,6 +39,14 @@ code and links it with the Rust toolchain's bundled `lld-link` against
 the self-contained `libkernel32` import library — the resulting `.exe`
 is a standalone PE64 binary that needs no runtime of any kind.
 
+On Linux, `--native` writes an ELF program instead (still named
+`<prog>.exe`, beside `<prog>.obj`): the same machine code, linked by the
+system C compiler (`cc`, or `$CC`) against the C library. The six kernel32
+functions the generated code calls (GetStdHandle, WriteFile, CreateFileA,
+ReadFile, CloseHandle, ExitProcess) become small local functions over
+`write`, `read`, `open`/`creat`, `close` and `exit`, and a `main` runs the
+program. `scripts/run_tests.sh` runs both backends on Linux as on Windows.
+
 ## Browser playground
 
 The library also compiles to `wasm32-unknown-unknown` and runs entirely
@@ -259,7 +267,7 @@ kernel32 import library from the Rust GNU toolchain.
 - `src/lower.rs`, `src/ast.rs` — cobfront's AST to ferrobol's
 - `src/bytecode.rs` — stack-bytecode codegen + disassembler
 - `src/vm.rs` — bytecode VM runtime
-- `src/native.rs` — Cranelift native backend (x64 Windows, COFF + lld-link)
+- `src/native.rs` — Cranelift native backend (x64 Windows, COFF + lld-link; x64 Linux, ELF + cc)
 - `src/main.rs` — CLI driver
 - `demo.cbl` — payroll demo (arithmetic, loops, conditionals)
 - `filedemo.cbl`, `tf1.cbl`, `twm.cbl`, `torg.cbl`, `fstat.cbl` — file
