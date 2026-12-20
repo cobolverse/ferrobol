@@ -6,7 +6,9 @@
 # on both backends; without one the status isn't checked.
 set -u
 cd "$(dirname "$0")/.."
+# ferrobol.exe on Windows; on Linux the native backend writes ELF programs
 BIN=target/release/ferrobol.exe
+[ -f "$BIN" ] || [ "$(uname -s)" != "Linux" ] || BIN=target/release/ferrobol
 if [ ! -f "$BIN" ]; then
   cargo build --release || exit 1
 fi

@@ -3,6 +3,8 @@
 // Lowers the stack bytecode to x86-64 machine code via Cranelift, emits a
 // COFF object, links with rust-lld (GNU flavor) against the self-contained
 // kernel32 import library -> standalone .exe, no deps beyond kernel32.dll.
+// On Linux it emits an ELF object instead and links it with cc against the
+// C library; the kernel32 calls become local shims (emit_linux_shims).
 //
 // All program state lives in static data objects (__vars, __strs, an output
 // buffer, a shadow call stack), so the machine stack sees only tiny frames.
@@ -80,8 +82,27 @@ struct Nat {
     f_closehandle: FuncId,
     f_getsh: FuncId,
     f_exit: FuncId,
+    /// Linux: the C library functions the Windows-shaped shims call.
+    libc: Option<Libc>,
     sites: Vec<(usize, FuncId)>,
 }
+
+/// The C library functions a Linux build imports. The generated code calls
+/// the same six "kernel32" entry points on every target; on Linux those are
+/// local shims (GetStdHandle, WriteFile, ...) over these.
+#[derive(Clone, Copy)]
+struct Libc {
+    write: FuncId,
+    read: FuncId,
+    open: FuncId,
+    creat: FuncId,
+    close: FuncId,
+    exit: FuncId,
+}
+
+/// True when the native backend targets Linux (ELF, the C library) rather
+/// than Windows (COFF, kernel32): it follows the host ferrobol runs on.
+pub const LINUX: bool = cfg!(target_os = "linux");
 
 /// Stack type tag for lowering the value stack.
 #[derive(Clone, Copy)]
@@ -184,6 +205,12 @@ impl<'a> Cx<'a> {
     fn band(&self, a: ir::Value, b: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().band(a, b) }
     fn bor(&self, a: ir::Value, b: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().bor(a, b) }
     fn ireduce(&self, ty: ir::Type, v: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().ireduce(ty, v) }
+    fn sext(&self, v: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().sextend(I64, v) }
+    fn uext(&self, v: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().uextend(I64, v) }
+    fn uext32(&self, v: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().uextend(I32, v) }
+    fn st32(&self, addr: ir::Value, v: ir::Value) {
+        self.fb.borrow_mut().ins().store(ir::MemFlagsData::new(), v, addr, Offset32::new(0));
+    }
     fn var(&mut self) -> Variable { self.fb.borrow_mut().declare_var(I64) }
     fn dvar(&self, v: Variable, val: ir::Value) { self.fb.borrow_mut().def_var(v, val); }
     fn uvar(&self, v: Variable) -> ir::Value { self.fb.borrow_mut().use_var(v) }
@@ -191,13 +218,8 @@ impl<'a> Cx<'a> {
     fn call(&self, name: &str, args: &[ir::Value]) -> Option<ir::Value> {
         let fref = *self.f.get(name).expect("funcref");
         let inst = self.fb.borrow_mut().ins().call(fref, args);
-        let ret = helper_ret(name);
-        if ret.is_some() {
-            let fb = self.fb.borrow();
-            Some(fb.inst_results(inst)[0])
-        } else {
-            None
-        }
+        let fb = self.fb.borrow();
+        fb.inst_results(inst).first().copied()
     }
     fn param(&self, i: usize) -> ir::Value { self.params[i] }
     fn push_num(&mut self, v: ir::Value) {
@@ -233,18 +255,6 @@ impl<'a> Cx<'a> {
     }
 }
 
-fn helper_ret(name: &str) -> Option<ir::Type> {
-    // Windows import return types (not in HELPERS).
-    match name {
-        "getsh" => return Some(I64),        // GetStdHandle -> HANDLE
-        "writefile" => return Some(I32),    // WriteFile -> BOOL
-        "createfile" => return Some(I64),   // CreateFileA -> HANDLE
-        "readfile" => return Some(I32),     // ReadFile -> BOOL
-        "closehandle" => return Some(I32),  // CloseHandle -> BOOL
-        _ => {}
-    }
-    HELPERS.iter().find(|h| h.0 == name).and_then(|h| h.2)
-}
 
 
 
@@ -1236,50 +1246,73 @@ impl Nat {
                 .map_err(|e| format!("object module: {}", e))?);
         let ptrty = module.target_config().pointer_type();
 
-        // ---- kernel32 imports ----
+        // ---- kernel32 imports (Windows) or local shims of them (Linux) ----
+        let k32link = if LINUX { Linkage::Local } else { Linkage::Import };
         let mut s = Signature::new(isa::CallConv::WindowsFastcall);
         s.call_conv = isa::CallConv::WindowsFastcall;
         s.params.push(AbiParam::new(I32));
         s.returns.push(AbiParam::new(I64));
         let f_getsh = module.declare_function("GetStdHandle",
-                        Linkage::Import, &s).map_err(merr)?;
+                        k32link, &s).map_err(merr)?;
         let mut s = Signature::new(isa::CallConv::WindowsFastcall);
         s.call_conv = isa::CallConv::WindowsFastcall;
         for t in [I64, I64, I32, I64, I64] { s.params.push(AbiParam::new(t)); }
         s.returns.push(AbiParam::new(I32));
         let f_writefile = module.declare_function("WriteFile",
-                        Linkage::Import, &s).map_err(merr)?;
+                        k32link, &s).map_err(merr)?;
         // CreateFileA(name, access, share, sec, disp, flags, template) -> HANDLE
         let mut s = Signature::new(isa::CallConv::WindowsFastcall);
         s.call_conv = isa::CallConv::WindowsFastcall;
         for t in [I64, I32, I32, I64, I32, I32, I64] { s.params.push(AbiParam::new(t)); }
         s.returns.push(AbiParam::new(I64));
         let f_createfile = module.declare_function("CreateFileA",
-                        Linkage::Import, &s).map_err(merr)?;
+                        k32link, &s).map_err(merr)?;
         // ReadFile(h, buf, n, &read, overlapped) -> BOOL
         let mut s = Signature::new(isa::CallConv::WindowsFastcall);
         s.call_conv = isa::CallConv::WindowsFastcall;
         for t in [I64, I64, I32, I64, I64] { s.params.push(AbiParam::new(t)); }
         s.returns.push(AbiParam::new(I32));
         let f_readfile = module.declare_function("ReadFile",
-                        Linkage::Import, &s).map_err(merr)?;
+                        k32link, &s).map_err(merr)?;
         // CloseHandle(h) -> BOOL
         let mut s = Signature::new(isa::CallConv::WindowsFastcall);
         s.call_conv = isa::CallConv::WindowsFastcall;
         s.params.push(AbiParam::new(I64));
         s.returns.push(AbiParam::new(I32));
         let f_closehandle = module.declare_function("CloseHandle",
-                        Linkage::Import, &s).map_err(merr)?;
+                        k32link, &s).map_err(merr)?;
         let mut s = Signature::new(isa::CallConv::WindowsFastcall);
         s.call_conv = isa::CallConv::WindowsFastcall;
         s.params.push(AbiParam::new(I32));
         let f_exit = module.declare_function("ExitProcess",
-                        Linkage::Import, &s).map_err(merr)?;
+                        k32link, &s).map_err(merr)?;
+
+        let libc = if LINUX {
+            let sysv = |params: &[ir::Type], ret: Option<ir::Type>| {
+                let mut s = Signature::new(isa::CallConv::SystemV);
+                for p in params { s.params.push(AbiParam::new(*p)); }
+                if let Some(r) = ret { s.returns.push(AbiParam::new(r)); }
+                s
+            };
+            let mut imp = |name: &str, s: Signature| {
+                module.declare_function(name, Linkage::Import, &s).map_err(merr)
+            };
+            Some(Libc {
+                write: imp("write", sysv(&[I32, I64, I64], Some(I64)))?,
+                read: imp("read", sysv(&[I32, I64, I64], Some(I64)))?,
+                open: imp("open", sysv(&[I64, I32], Some(I32)))?,
+                creat: imp("creat", sysv(&[I64, I32], Some(I32)))?,
+                close: imp("close", sysv(&[I32], Some(I32)))?,
+                exit: imp("exit", sysv(&[I32], None))?,
+            })
+        } else {
+            None
+        };
 
         Ok(Nat { module, ptrty, vars, strs,
                  d: HashMap::new(), fids: HashMap::new(),
                  f_writefile, f_createfile, f_readfile, f_closehandle,
-                 f_getsh, f_exit,
+                 f_getsh, f_exit, libc,
                  sites: Vec::new() })
     }
 
@@ -1442,6 +1475,108 @@ impl Nat {
     }
 }
 
+
+// ------------------------------------------------------- Linux OS shims
+impl Nat {
+    /// On Linux, define the six kernel32 entry points the generated code
+    /// calls as local functions over the C library, and a `main` that
+    /// runs cobol_main. On Windows they are real kernel32 imports.
+    fn emit_linux_shims(&mut self) -> Res<()> {
+        let Some(c) = self.libc else { return Ok(()) };
+        let fast = |params: &[ir::Type], ret: Option<ir::Type>| {
+            let mut s = Signature::new(isa::CallConv::WindowsFastcall);
+            for p in params { s.params.push(AbiParam::new(*p)); }
+            if let Some(r) = ret { s.returns.push(AbiParam::new(r)); }
+            s
+        };
+        for (n, id) in [("GetStdHandle", self.f_getsh), ("WriteFile", self.f_writefile),
+                        ("CreateFileA", self.f_createfile), ("ReadFile", self.f_readfile),
+                        ("CloseHandle", self.f_closehandle), ("ExitProcess", self.f_exit)] {
+            self.fids.insert(n.to_string(), id);
+        }
+        // GetStdHandle(-10/-11/-12) -> fd 0/1/2
+        self.build_fn("GetStdHandle", Linkage::Local, &fast(&[I32], Some(I64)), &[], &[],
+            &|cx: &mut Cx| {
+                let n = cx.sext(cx.param(0));
+                cx.retn(cx.isub(cx.c(-10), n));
+            })?;
+        // WriteFile(h, buf, n, &written, overlapped) -> BOOL
+        self.build_fn("WriteFile", Linkage::Local, &fast(&[I64, I64, I32, I64, I64], Some(I32)),
+            &[], &[("write", c.write)],
+            &|cx: &mut Cx| {
+                let fd = cx.ireduce(I32, cx.param(0));
+                let r = cx.call("write", &[fd, cx.param(1), cx.uext(cx.param(2))]).unwrap();
+                let done = cx.blk(); let put = cx.blk();
+                cx.brif(cx.icmp(IntCC::Equal, cx.param(3), cx.c(0)), done, put);
+                cx.at(put);
+                cx.st32(cx.param(3), cx.ireduce(I32, r));
+                cx.br(done);
+                cx.at(done);
+                let ok = cx.icmp(IntCC::SignedGreaterThanOrEqual, r, cx.c(0));
+                cx.retn(cx.uext32(ok));
+            })?;
+        // CreateFileA(name, access, share, sec, disposition, flags, template)
+        // -> fd, or -1 (INVALID_HANDLE_VALUE). GENERIC_WRITE creates or
+        // truncates the file; anything else opens it to read.
+        self.build_fn("CreateFileA", Linkage::Local,
+            &fast(&[I64, I32, I32, I64, I32, I32, I64], Some(I64)),
+            &[], &[("open", c.open), ("creat", c.creat)],
+            &|cx: &mut Cx| {
+                let wr = cx.blk(); let rd = cx.blk();
+                let access = cx.uext(cx.param(1));
+                cx.brif(cx.icmp(IntCC::NotEqual, cx.band(access, cx.c(0x4000_0000)), cx.c(0)), wr, rd);
+                cx.at(wr);
+                let fd = cx.call("creat", &[cx.param(0), cx.c32(0o644)]).unwrap();
+                cx.retn(cx.sext(fd));
+                cx.at(rd);
+                let fd = cx.call("open", &[cx.param(0), cx.c32(0)]).unwrap();
+                cx.retn(cx.sext(fd));
+            })?;
+        // ReadFile(h, buf, n, &read, overlapped) -> BOOL
+        self.build_fn("ReadFile", Linkage::Local, &fast(&[I64, I64, I32, I64, I64], Some(I32)),
+            &[], &[("read", c.read)],
+            &|cx: &mut Cx| {
+                let fd = cx.ireduce(I32, cx.param(0));
+                let r = cx.call("read", &[fd, cx.param(1), cx.uext(cx.param(2))]).unwrap();
+                let ok = cx.icmp(IntCC::SignedGreaterThanOrEqual, r, cx.c(0));
+                let n = cx.sel(ok, r, cx.c(0));
+                let done = cx.blk(); let put = cx.blk();
+                cx.brif(cx.icmp(IntCC::Equal, cx.param(3), cx.c(0)), done, put);
+                cx.at(put);
+                cx.st32(cx.param(3), cx.ireduce(I32, n));
+                cx.br(done);
+                cx.at(done);
+                cx.retn(cx.uext32(ok));
+            })?;
+        // CloseHandle(h) -> BOOL
+        self.build_fn("CloseHandle", Linkage::Local, &fast(&[I64], Some(I32)),
+            &[], &[("close", c.close)],
+            &|cx: &mut Cx| {
+                let r = cx.call("close", &[cx.ireduce(I32, cx.param(0))]).unwrap();
+                cx.retn(cx.uext32(cx.icmp(IntCC::Equal, cx.sext(r), cx.c(0))));
+            })?;
+        // ExitProcess(code)
+        self.build_fn("ExitProcess", Linkage::Local, &fast(&[I32], None),
+            &[], &[("exit", c.exit)],
+            &|cx: &mut Cx| {
+                cx.call("exit", &[cx.param(0)]);
+                cx.ret();
+            })?;
+        // int main(void) { return cobol_main(); }
+        let mut ms = Signature::new(isa::CallConv::SystemV);
+        ms.returns.push(AbiParam::new(I32));
+        let mid = self.module.declare_function("main", Linkage::Export, &ms).map_err(merr)?;
+        self.fids.insert("main".to_string(), mid);
+        let cm = self.fids["cobol_main"];
+        self.build_fn("main", Linkage::Export, &ms, &[], &[("cobol_main", cm)],
+            &|cx: &mut Cx| {
+                let r = cx.call("cobol_main", &[]).unwrap();
+                cx.retn(cx.ireduce(I32, r));
+            })?;
+        Ok(())
+    }
+}
+
 // ============================================================ build + link
 /// Compile `comp` to a standalone .exe. Returns the object bytes too so the
 /// caller can keep them for debugging.
@@ -1453,6 +1588,7 @@ pub fn build_native_exe(comp: &Compiled, obj_path: &Path, exe_path: &Path) -> Re
     nat.emit_helpers_c()?;
     nat.emit_sites(comp)?;
     nat.emit_main(comp)?;
+    nat.emit_linux_shims()?;
     let product = nat.module.finish();
     let bytes = product.emit().map_err(|e| format!("object emit: {}", e))?;
     std::fs::write(obj_path, &bytes)
@@ -1464,20 +1600,33 @@ pub fn build_native_exe(comp: &Compiled, obj_path: &Path, exe_path: &Path) -> Re
 /// (shipped with the Rust GNU toolchain) and the self-contained kernel32
 /// import library. No MSVC or MinGW installation required.
 fn link_exe(obj_path: &Path, exe_path: &Path) -> Res<()> {
-    let (lld, k32) = find_toolchain()?;
-    let status = Command::new(&lld)
-        .arg("/NOLOGO")
-        .arg("/SUBSYSTEM:CONSOLE")
-        .arg("/ENTRY:cobol_main")
-        .arg(obj_path)
-        .arg(&k32)
-        .arg(format!("/OUT:{}", exe_path.display()))
-        .output()
-        .map_err(|e| format!("spawn {}: {}", lld.display(), e))?;
-    if !status.status.success() {
-        let mut msg = String::from_utf8_lossy(&status.stderr).to_string();
+    let output = if LINUX {
+        // the system C compiler links against the C library; the object's
+        // data references are absolute, so no PIE
+        let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+        Command::new(&cc)
+            .arg("-no-pie")
+            .arg(obj_path)
+            .arg("-o")
+            .arg(exe_path)
+            .output()
+            .map_err(|e| format!("spawn {}: {}", cc, e))?
+    } else {
+        let (lld, k32) = find_toolchain()?;
+        Command::new(&lld)
+            .arg("/NOLOGO")
+            .arg("/SUBSYSTEM:CONSOLE")
+            .arg("/ENTRY:cobol_main")
+            .arg(obj_path)
+            .arg(&k32)
+            .arg(format!("/OUT:{}", exe_path.display()))
+            .output()
+            .map_err(|e| format!("spawn {}: {}", lld.display(), e))?
+    };
+    if !output.status.success() {
+        let mut msg = String::from_utf8_lossy(&output.stderr).to_string();
         if msg.trim().is_empty() {
-            msg = String::from_utf8_lossy(&status.stdout).to_string();
+            msg = String::from_utf8_lossy(&output.stdout).to_string();
         }
         return Err(format!("link failed: {}", msg.trim()));
     }
