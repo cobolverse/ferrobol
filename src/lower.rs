@@ -229,6 +229,7 @@ fn plain_item(
         redefines: None,
         comp3: false,
         signed: false,
+        any_length: false,
     }
 }
 
@@ -272,8 +273,17 @@ fn lower_data(it: &cf::DataItem, out: &mut Vec<DataItem>, index_names: &mut Vec<
     if let Some(c) = unsupported_clauses(it) {
         return err(it.pos, format!("{} clause on {} is not supported", c, name));
     }
-    if let Some(o) = it.other.first() {
+    let any_length = it.other.iter().any(|o| o == "ANY LENGTH");
+    if let Some(o) = it.other.iter().find(|o| *o != "ANY LENGTH") {
         return err(it.pos, format!("{} clause on {} is not supported", o, name));
+    }
+    if any_length
+        && !matches!(&it.picture, Some(p) if p.category == cf::PicCategory::Alphanumeric)
+    {
+        return err(
+            it.pos,
+            format!("ANY LENGTH on {} is supported on PIC X items only", name),
+        );
     }
 
     let mut alnum = false;
@@ -392,6 +402,7 @@ fn lower_data(it: &cf::DataItem, out: &mut Vec<DataItem>, index_names: &mut Vec<
     d.redefines = it.redefines.clone();
     d.comp3 = comp3;
     d.signed = signed;
+    d.any_length = any_length;
     out.push(d);
     for c in &it.children {
         lower_data(c, out, index_names)?;

@@ -151,7 +151,10 @@ rejected at compile time.
   matches the file name (else the first unit); uncalled units are
   eliminated as dead code. `GOBACK` inside a called unit returns to
   its caller; `STOP RUN` always ends the run. Arity and
-  numeric/alphanumeric mismatches are compile errors.
+  numeric/alphanumeric mismatches are compile errors. A LINKAGE item
+  `PIC X ANY LENGTH` takes the length of its argument; since calls are
+  linked statically, every call must pass the same length (a compile
+  error otherwise), and a parameter no call reaches is one character.
 - File I/O: `OPEN INPUT f`, `OPEN OUTPUT f`, `WRITE rec`,
   `READ f [INTO rec] [AT END ...] [NOT AT END ...] [END-READ]` (without
   `INTO` the record is read into the FD's own record; each `AT END`

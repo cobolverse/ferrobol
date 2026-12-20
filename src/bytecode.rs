@@ -1267,6 +1267,40 @@ pub fn compile(prog: &Program) -> Result<Compiled, String> {
 /// OCCURS tables, 88-level condition names and FDs resolve only inside
 /// their own unit, so two units may reuse names freely. `CALL 'name'`
 /// binds positionally to the callee's LINKAGE SECTION parameters.
+/// The argument names (USING, then RETURNING) of every CALL to `callee`
+/// in `body`, nested statements included.
+fn calls_to(body: &[Stmt], callee: &str, out: &mut Vec<Vec<String>>) {
+    for s in body {
+        match s {
+            Stmt::Call { name, args, returning } if name.eq_ignore_ascii_case(callee) => {
+                let mut v: Vec<String> = args.iter().map(|(a, _)| a.clone()).collect();
+                v.extend(returning.iter().cloned());
+                out.push(v);
+            }
+            Stmt::If { then_body, else_body, .. } => {
+                calls_to(then_body, callee, out);
+                calls_to(else_body, callee, out);
+            }
+            Stmt::PerformTimes { body, .. } => calls_to(body, callee, out),
+            Stmt::PerformUntil { body, step, .. } => {
+                calls_to(body, callee, out);
+                calls_to(step, callee, out);
+            }
+            Stmt::Evaluate { whens, other, .. } => {
+                for (_, b) in whens {
+                    calls_to(b, callee, out);
+                }
+                calls_to(other, callee, out);
+            }
+            Stmt::Read { at_end, not_at_end, .. } => {
+                calls_to(at_end, callee, out);
+                calls_to(not_at_end, callee, out);
+            }
+            _ => {}
+        }
+    }
+}
+
 pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String> {
     if progs.is_empty() {
         return Err("no program unit in source".into());
@@ -1384,6 +1418,58 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
         unit_var.push(var_index);
         unit_groups.push(groups);
         unit_linkage.push(link_slots);
+    }
+
+    // ---- ANY LENGTH parameters take the length of their arguments ----
+    // Calls are static, so the length is known at compile time: every call
+    // site must pass an argument of the same length (else a compile error).
+    // A parameter no call site reaches keeps its PICTURE's length.
+    let mut any_len: HashMap<usize, (usize, String)> = HashMap::new();
+    for (u, prog) in progs.iter().enumerate() {
+        let any: Vec<&str> = prog
+            .data
+            .iter()
+            .filter(|d| d.any_length)
+            .map(|d| d.name.as_str())
+            .collect();
+        if any.is_empty() {
+            continue;
+        }
+        for (k, pname) in prog.linkage.iter().enumerate() {
+            if !any.contains(&pname.as_str()) {
+                continue;
+            }
+            let pslot = unit_linkage[u][k];
+            for (c, caller) in progs.iter().enumerate() {
+                let mut sites: Vec<Vec<String>> = Vec::new();
+                for (_, body, _) in &caller.paragraphs {
+                    calls_to(body, &prog.program_id, &mut sites);
+                }
+                for site in sites {
+                    let Some(arg) = site.get(k) else { continue };
+                    let Some(&aslot) = unit_var[c].get(arg.as_str()) else { continue };
+                    let alen = var_decls[aslot].len.max(0) as usize;
+                    match any_len.get(&pslot) {
+                        Some((l, first)) if *l != alen => {
+                            return Err(format!(
+                                "ANY LENGTH parameter '{}' of '{}' gets arguments of \
+                                 different lengths ('{}' has {}, '{}' has {}); \
+                                 ferrobol sizes it at compile time",
+                                pname, prog.program_id, first, l, arg, alen
+                            ));
+                        }
+                        Some(_) => {}
+                        None => {
+                            any_len.insert(pslot, (alen, arg.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (slot, (l, _)) in any_len {
+        var_decls[slot].len = l as i32;
+        var_decls[slot].int_digits = l as i32;
     }
 
     // ---- byte-level REDEFINES groups ----
