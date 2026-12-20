@@ -1446,6 +1446,13 @@ impl Nat {
 /// Compile `comp` to a standalone .exe. Returns the object bytes too so the
 /// caller can keep them for debugging.
 pub fn build_native_exe(comp: &Compiled, obj_path: &Path, exe_path: &Path) -> Res<()> {
+    if let Some(why) = &comp.native_blocker {
+        return Err(format!(
+            "{} shares storage bytes with other items, which the native backend \
+             doesn't model yet; run the program on the VM",
+            why
+        ));
+    }
     let mut nat = Nat::new(comp)?;
     nat.declare_all(comp)?;
     nat.emit_helpers_a()?;
@@ -2600,6 +2607,11 @@ impl Nat {
                             cx.call("rt_putc", &[cx.c(10)]);
                             cx.call("rt_flush", &[]);
                             cx.br(next);
+                        }
+                        // build_native_exe refuses programs that use these
+                        // (Compiled::native_blocker), so they never get here
+                        Ins::LoadRef { .. } | Ins::StoreRef { .. } | Ins::DisplayPop => {
+                            unreachable!("native_blocker refuses reference modification")
                         }
                         Ins::Halt => {
                             cx.br(tgt[n]);

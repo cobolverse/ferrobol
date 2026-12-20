@@ -16,6 +16,19 @@ pub enum Item {
     Var(String),
     /// `NAME(i)` / `NAME(i,j)` — subscripted reference into an OCCURS table
     Sub(String, Vec<Expr>),
+    /// `NAME(start:len)` or `NAME(i)(start:len)`: bytes of an item, by
+    /// reference modification (no length: to the item's end)
+    RefMod(RefMod),
+}
+
+/// A reference-modified item: `name`, its subscripts if any, and the
+/// 1-based start and optional length of the bytes.
+#[derive(Debug, Clone)]
+pub struct RefMod {
+    pub name: String,
+    pub subs: Option<Vec<Expr>>,
+    pub start: Expr,
+    pub len: Option<Expr>,
 }
 
 #[derive(Debug, Clone)]
@@ -37,7 +50,9 @@ pub enum Operand { Num(i64), Var(String) }
                     // parsed for completeness but not yet consumed
 pub enum Stmt {
     Display(Vec<Item>),
-    Move { src: Item, dst: String, sub: Option<Vec<Expr>> },
+    /// `refmod` = (start, length) of the receiving bytes, when the
+    /// receiving item is reference-modified.
+    Move { src: Item, dst: String, sub: Option<Vec<Expr>>, refmod: Option<(Expr, Option<Expr>)> },
     /// `base` is the TO/FROM operand (None for a bare GIVING form, which
     /// seeds from zero); `into` is the destination (the GIVING target when
     /// present, else `base`).
@@ -206,6 +221,26 @@ pub struct DataItem {
     pub redefines: Option<String>, // REDEFINES <name>: this item overlays that one
     pub comp3: bool, // USAGE COMP-3 / PACKED-DECIMAL: packed-decimal storage bytes (true nibble packing when overlaid by a REDEFINES X-field)
     pub signed: bool, // PIC carried a leading S: negative values get true storage sign (overpunch / D nibble)
+    /// How a numeric item's value is laid out in storage.
+    pub usage: Usage,
+    /// Storage bytes when the USAGE fixes them (BINARY-CHAR 1, BINARY-SHORT
+    /// 2, BINARY-LONG 4, BINARY-DOUBLE 8); 0 = derived from the PICTURE.
+    pub bin_bytes: i32,
+    /// A group item: no PICTURE, its storage is its subordinate items'.
+    pub group: bool,
+}
+
+/// Storage layout of a numeric item, as GnuCOBOL lays it out.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Usage {
+    /// ASCII digits, the sign overpunched on the last one.
+    Display,
+    /// COMP-3 / PACKED-DECIMAL: two digits a byte, sign in the last nibble.
+    Packed,
+    /// BINARY / COMP / COMP-4: big-endian two's complement.
+    BinBig,
+    /// COMP-5 and BINARY-CHAR/SHORT/LONG/DOUBLE: the machine's byte order.
+    BinNative,
 }
 
 #[derive(Debug)]
@@ -221,3 +256,104 @@ pub struct Program {
     pub linkage: Vec<String>,
 }
 
+
+impl DataItem {
+    /// Storage bytes of one occurrence, as GnuCOBOL lays it out (binary
+    /// items sized 1-2-4-8 by their digits). A group's comes from
+    /// `layout_parents` / `assign_group_sizes`.
+    pub fn elem_size(&self) -> usize {
+        if self.level == 88 {
+            return 0;
+        }
+        if self.group || self.alnum {
+            return self.len.max(0) as usize;
+        }
+        let nd = (self.int_digits + self.dec_digits).max(1);
+        match self.usage {
+            Usage::Display => nd as usize,
+            Usage::Packed => ((nd + 2) / 2) as usize,
+            Usage::BinBig | Usage::BinNative => {
+                if self.bin_bytes > 0 {
+                    self.bin_bytes as usize
+                } else if nd <= 2 {
+                    1
+                } else if nd <= 4 {
+                    2
+                } else if nd <= 9 {
+                    4
+                } else {
+                    8
+                }
+            }
+        }
+    }
+
+    /// Occurrences of this item under its own OCCURS clauses.
+    pub fn own_count(&self) -> usize {
+        self.occurs.iter().map(|n| (*n).max(1) as usize).product()
+    }
+}
+
+/// The parent of each data item (index into `items`), by level numbers;
+/// None for a level-01/77 item and for 88-level condition names.
+pub fn layout_parents(items: &[DataItem]) -> Vec<Option<usize>> {
+    let mut parents = vec![None; items.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    for (k, it) in items.iter().enumerate() {
+        if it.level == 88 {
+            continue;
+        }
+        if it.level == 1 || it.level == 77 {
+            stack.clear();
+        }
+        while let Some(&top) = stack.last() {
+            if items[top].level >= it.level {
+                stack.pop();
+            } else {
+                break;
+            }
+        }
+        parents[k] = stack.last().copied();
+        stack.push(k);
+    }
+    parents
+}
+
+/// Give every group item its length: its subordinate items' storage, each
+/// times its OCCURS, a REDEFINES over an earlier item taking no storage of
+/// its own unless it runs past that item's end.
+pub fn assign_group_sizes(items: &mut [DataItem]) {
+    let parents = layout_parents(items);
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); items.len()];
+    for (k, p) in parents.iter().enumerate() {
+        if let Some(p) = p {
+            children[*p].push(k);
+        }
+    }
+    fn size_of(k: usize, items: &mut [DataItem], children: &[Vec<usize>]) -> usize {
+        if items[k].group {
+            let mut cur = 0usize;
+            let mut start: std::collections::HashMap<String, usize> = Default::default();
+            for &c in &children[k] {
+                let total = size_of(c, items, children) * items[c].own_count();
+                let at = match items[c].redefines.as_ref().and_then(|r| start.get(r)) {
+                    Some(&s) => s,
+                    None => {
+                        let s = cur;
+                        start.insert(items[c].name.clone(), s);
+                        s
+                    }
+                };
+                cur = cur.max(at + total);
+            }
+            items[k].len = cur as i32;
+            items[k].int_digits = cur as i32;
+        }
+        items[k].elem_size()
+    }
+    for k in 0..items.len() {
+        if parents[k].is_none() && items[k].level != 88 {
+            size_of(k, items, &children);
+        }
+    }
+}

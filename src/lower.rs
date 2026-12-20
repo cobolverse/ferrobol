@@ -153,6 +153,7 @@ fn lower_program(p: &cf::Program) -> R<Program> {
     };
     segments.sort_by_key(|(p, _)| key(p));
     let mut data: Vec<DataItem> = segments.into_iter().flat_map(|(_, v)| v).collect();
+    assign_group_sizes(&mut data);
     // INDEXED BY names are plain numeric items (SET lowers to MOVE/ADD/SUBTRACT)
     for name in index_names {
         data.push(plain_item(&name, 1, false, 9, 0, None));
@@ -229,6 +230,9 @@ fn plain_item(
         redefines: None,
         comp3: false,
         signed: false,
+        usage: Usage::Display,
+        bin_bytes: 0,
+        group: false,
     }
 }
 
@@ -310,6 +314,20 @@ fn lower_data(it: &cf::DataItem, out: &mut Vec<DataItem>, index_names: &mut Vec<
             }
         }
     }
+    let usage = match &it.usage {
+        None | Some(cf::Usage::Display) | Some(cf::Usage::Index) => Usage::Display,
+        Some(cf::Usage::Binary) => Usage::BinBig,
+        Some(cf::Usage::NativeBinary { .. }) | Some(cf::Usage::FixedBinary { .. }) => {
+            Usage::BinNative
+        }
+        Some(cf::Usage::Packed) | Some(cf::Usage::PackedUnsigned) => Usage::Packed,
+        Some(u) => {
+            return err(
+                it.pos,
+                format!("USAGE {:?} of {} is not supported", u, name),
+            );
+        }
+    };
     let comp3 = match &it.usage {
         None | Some(cf::Usage::Display) | Some(cf::Usage::Index) => false,
         Some(cf::Usage::Binary)
@@ -326,11 +344,14 @@ fn lower_data(it: &cf::DataItem, out: &mut Vec<DataItem>, index_names: &mut Vec<
 
     // BINARY-CHAR/SHORT/LONG carry their size in the USAGE, not a PICTURE
     let mut sized_by_usage = false;
+    let mut bin_bytes = 0;
     if let (None, Some(cf::Usage::FixedBinary { word, signed: sg })) = (&it.picture, &it.usage) {
-        int_digits = match word.as_str() {
-            "BINARY-CHAR" => 3,
-            "BINARY-SHORT" => 5,
-            "BINARY-LONG" => 10,
+        (int_digits, bin_bytes) = match word.as_str() {
+            "BINARY-CHAR" => (3, 1),
+            "BINARY-SHORT" => (5, 2),
+            "BINARY-LONG" => (10, 4),
+            // 19 digits would overflow the scaled-by-100 i64 values
+            "BINARY-DOUBLE" | "BINARY-LONG-LONG" => (16, 8),
             w => return err(it.pos, format!("USAGE {} of {} is not supported", w, name)),
         };
         signed = *sg;
@@ -341,8 +362,16 @@ fn lower_data(it: &cf::DataItem, out: &mut Vec<DataItem>, index_names: &mut Vec<
         None => None,
         Some(v) => data_value(v, alnum, len_hint, it.pos)?,
     };
-    if it.picture.is_none() && !sized_by_usage {
-        // no PICTURE (a group, or an item described by its VALUE)
+    // a group: no PICTURE, no USAGE that sizes it, subordinate items; its
+    // storage is theirs (sized when the data is laid out)
+    let group = it.picture.is_none()
+        && !sized_by_usage
+        && it.children.iter().any(|c| c.level != 88);
+    if group {
+        alnum = true;
+        int_digits = 0;
+    } else if it.picture.is_none() && !sized_by_usage {
+        // no PICTURE (an item described by its VALUE)
         match &value {
             Some(Item::Str(s)) => {
                 alnum = true;
@@ -392,6 +421,9 @@ fn lower_data(it: &cf::DataItem, out: &mut Vec<DataItem>, index_names: &mut Vec<
     d.redefines = it.redefines.clone();
     d.comp3 = comp3;
     d.signed = signed;
+    d.usage = usage;
+    d.bin_bytes = bin_bytes;
+    d.group = group;
     out.push(d);
     for c in &it.children {
         lower_data(c, out, index_names)?;
@@ -660,6 +692,15 @@ fn ident_ref(id: &cf::Ident) -> R<(String, Option<Vec<Expr>>)> {
     if !id.qualifiers.is_empty() || id.refmod.is_some() {
         plain_name(id)?;
     }
+    ident_subs(id)
+}
+
+/// The name and subscripts of a reference, its reference modification
+/// left to the caller.
+fn ident_subs(id: &cf::Ident) -> R<(String, Option<Vec<Expr>>)> {
+    if !id.qualifiers.is_empty() {
+        plain_name(id)?;
+    }
     if id.subscripts.is_empty() {
         return Ok((id.name.clone(), None));
     }
@@ -673,7 +714,22 @@ fn ident_ref(id: &cf::Ident) -> R<(String, Option<Vec<Expr>>)> {
     Ok((id.name.clone(), Some(v)))
 }
 
+/// (start, length) of a reference modification, lowered.
+fn refmod_parts(r: &cf::RefMod) -> R<(Expr, Option<Expr>)> {
+    let start = lower_expr(&r.start)?;
+    let len = match &r.length {
+        Some(l) => Some(lower_expr(l)?),
+        None => None,
+    };
+    Ok((start, len))
+}
+
 fn ident_item(id: &cf::Ident) -> R<Item> {
+    if let Some(r) = &id.refmod {
+        let (name, subs) = ident_subs(id)?;
+        let (start, len) = refmod_parts(r)?;
+        return Ok(Item::RefMod(RefMod { name, subs, start, len }));
+    }
     Ok(match ident_ref(id)? {
         (n, None) => Item::Var(n),
         (n, Some(s)) => Item::Sub(n, s),
@@ -1059,8 +1115,12 @@ fn lower_stmt(st: &cf::Statement) -> R<Vec<Stmt>> {
                     }
                     _ => item_len(from, pos, n.unwrap_or(10))?,
                 };
-                let (dst, sub) = ident_ref(t)?;
-                out.push(Stmt::Move { src, dst, sub });
+                let (dst, sub) = ident_subs(t)?;
+                let refmod = match &t.refmod {
+                    Some(r) => Some(refmod_parts(r)?),
+                    None => None,
+                };
+                out.push(Stmt::Move { src, dst, sub, refmod });
             }
             Ok(out)
         }
@@ -1611,6 +1671,7 @@ fn lower_set(pos: Pos, var: String, action: &cf::SetAction) -> R<Stmt> {
     match action {
         cf::SetAction::To { value } => match item(value, pos)? {
             src @ (Item::Num(_) | Item::Var(_)) => Ok(Stmt::Move {
+                refmod: None,
                 src,
                 dst: var,
                 sub: None,
@@ -1621,6 +1682,10 @@ fn lower_set(pos: Pos, var: String, action: &cf::SetAction) -> R<Stmt> {
                     "SET target '{}' is numeric; a hex literal is not valid here",
                     var
                 ),
+            ),
+            Item::RefMod(_) => err(
+                pos,
+                format!("SET {} TO a reference-modified item is not supported", var),
             ),
             Item::Str(s) => err(
                 pos,

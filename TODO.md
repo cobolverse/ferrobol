@@ -69,7 +69,20 @@
   to the alnum member. Same-kind pairs keep converting value-copy sync.
   Test bytere.cbl; redef.cbl references regenerated (true-byte output).
 
+- Byte storage on the VM: vars are now offsets into one `mem: Vec<u8>`
+  laid out like GnuCOBOL (groups = their children's bytes, OCCURS groups
+  = tables of records, REDEFINES shares and may extend storage, BINARY
+  big-endian, COMP-5/BINARY-xxx native little-endian). Reference
+  modification (`X(s:l)`, `X(s:)`, `T(I)(s:l)`) on reads, conditions,
+  DISPLAY and MOVE targets (Ins::LoadRef/StoreRef/DisplayPop). AliasCopy
+  and ByteSync are no-ops on the VM since the bytes are shared. Native
+  refuses these programs (Compiled.native_blocker); run_tests.sh checks
+  that a NAME.vmonly program is refused. Tests records.cbl, refmod.cbl
+  (output matches cobol2rust).
+
 ## Next ideas (pick one)
+- Native backend on the byte array (lift NAME.vmonly).
+- OCCURS DEPENDING ON inside a table of records.
 - REDEFINES on OCCURS tables (needs per-element alias propagation).
 - SET with multiple targets (`SET a, b TO n`) and POINTER usage.
 - Chained byte-level REDEFINES (A REDEFINES B REDEFINES C) — pairs are

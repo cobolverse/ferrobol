@@ -86,6 +86,20 @@ number of hex digits only) give raw byte values — for `VALUE` clauses
 and MOVEs. REDEFINES on OCCURS tables and chained redefinitions are
 rejected at compile time.
 
+**Storage on the VM:** the VM lays data out in one byte array the way
+GnuCOBOL does. A group item is its subordinate items' bytes (`MOVE`,
+`DISPLAY` and compares see the whole record), an `OCCURS` group is a
+table of records (`P-NAME(I)` addresses one field of entry I), a
+`REDEFINES` shares its target's bytes and may be longer than it, and
+`BINARY`/`COMP`/`COMP-4` items are big-endian two's complement while
+`COMP-5` and `BINARY-CHAR`/`-SHORT`/`-LONG`/`-DOUBLE` are machine
+(little-endian) words. Reference modification works for reading and
+writing: `LINE-TEXT(P:N)`, `LINE-TEXT(P + 5:)`, `ENTRY-TXT(I)(2:1)`,
+`MOVE "abc" TO BUF(4:3)`, with each slice bounds-checked. The native
+backend doesn't model shared bytes yet, so it refuses programs that use
+groups as records, tables of records or reference modification with a
+build error; run those on the VM.
+
 **Statements:**
 - `DISPLAY` (strings, variables, numbers; multiple items per line)
 - `MOVE x TO y` (with type coercion both ways)

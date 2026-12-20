@@ -1,0 +1,9 @@
+compiled RECORDS (21 data items, 1 paragraphs, 76 instructions)
+[Ada  036London]
+[Ada  036London]
+Grace|085|Boston
+name01name02name03
+zzzz|99|name01zzzz99name03
+HTTP/1.1 /H1
+machine order, big-endian COMP
++0000000003 00001 0004
