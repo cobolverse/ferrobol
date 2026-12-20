@@ -764,7 +764,15 @@ fn figurative(fig: cf::Figurative, n: usize, pos: Pos) -> R<Item> {
 /// The length a figurative constant takes next to this operand.
 fn fig_len_for(op: &cf::Operand) -> Option<usize> {
     match op {
-        cf::Operand::Ident { ident } => alnum_len(&ident.name),
+        // a slice is as long as its literal length, not its whole item
+        cf::Operand::Ident { ident } => match &ident.refmod {
+            Some(r) => match r.length.as_deref() {
+                Some(cf::Expr::Operand { operand: cf::Operand::Literal { lit } })
+                    if lit.kind == cf::LitKind::Numeric => lit.value.parse().ok(),
+                _ => None,
+            },
+            None => alnum_len(&ident.name),
+        },
         _ => None,
     }
 }
@@ -934,11 +942,17 @@ fn relation(left: &cf::Expr, op: CmpOp, right: &cf::Expr, pos: Pos) -> R<Cond> {
             rhs: lower_expr(right)?,
         });
     }
-    let len_of = |e: &cf::Expr| expr_operand(e).and_then(fig_len_for).unwrap_or(10);
+    // SPACE compares as one space: the other side is padded with spaces
+    // anyway, and a field-long run of spaces would cost a compare per byte
+    let is_space = |e: &cf::Expr| matches!(expr_operand(e),
+        Some(cf::Operand::Figurative { fig: cf::Figurative::Space }));
+    let len_of = |e: &cf::Expr, fig: &cf::Expr| if is_space(fig) { 1 } else {
+        expr_operand(e).and_then(fig_len_for).unwrap_or(10)
+    };
     Ok(Cond::Cmp {
-        lhs: cond_item_len(left, pos, len_of(right))?,
+        lhs: cond_item_len(left, pos, len_of(right, left))?,
         op,
-        rhs: cond_item_len(right, pos, len_of(left))?,
+        rhs: cond_item_len(right, pos, len_of(left, right))?,
     })
 }
 

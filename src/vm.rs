@@ -838,7 +838,7 @@ impl<'a> VM<'a> {
                     let a = self.stack.pop().ok_or("stack underflow")?;
                     let r = match (&a, &b) {
                         (Value::Num(x), Value::Num(y)) => cmp_num(*x, *y, op),
-                        (Value::Str(x), Value::Str(y)) => cmp_str(trim_end(x), trim_end(y), op),
+                        (Value::Str(x), Value::Str(y)) => cmp_padded(x, y, op),
                         _ => return Err("type mismatch in comparison".into()),
                     };
                     self.stack.push(Value::Num(if r { 1 } else { 0 }));
@@ -1167,6 +1167,33 @@ pub fn cmp_num(a: i64, b: i64, op: CmpOp) -> bool {
         CmpOp::Le => a <= b,
         CmpOp::Gt => a > b,
         CmpOp::Ge => a >= b,
+    }
+}
+
+/// Compare two alphanumerics as COBOL does: the shorter is taken as
+/// padded with spaces, and characters compare by their byte values.
+pub fn cmp_padded(a: &str, b: &str, op: CmpOp) -> bool {
+    use std::cmp::Ordering;
+    let mut x = a.chars();
+    let mut y = b.chars();
+    let ord = loop {
+        match (x.next(), y.next()) {
+            (None, None) => break Ordering::Equal,
+            (p, q) => {
+                let (p, q) = (p.unwrap_or(' '), q.unwrap_or(' '));
+                if p != q {
+                    break p.cmp(&q);
+                }
+            }
+        }
+    };
+    match op {
+        CmpOp::Eq => ord == Ordering::Equal,
+        CmpOp::Ne => ord != Ordering::Equal,
+        CmpOp::Lt => ord == Ordering::Less,
+        CmpOp::Le => ord != Ordering::Greater,
+        CmpOp::Gt => ord == Ordering::Greater,
+        CmpOp::Ge => ord != Ordering::Less,
     }
 }
 

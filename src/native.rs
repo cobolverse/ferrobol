@@ -1011,40 +1011,40 @@ impl Nat {
                 cx.retn(cx.c(-1));
             })?;
 
-        // rt_str_cmp(a, alen, b, blen) -> i64 (-1/0/1), trailing-trimmed compare
+        // rt_str_cmp(a, alen, b, blen) -> i64 (-1/0/1): COBOL's compare,
+        // the shorter side taken as padded with spaces. It stops at the
+        // first difference, so a long field costs only what is compared.
         let sig = self.sig_of("rt_str_cmp");
         self.build_fn("rt_str_cmp", Linkage::Local, &sig,
-            &[], &[("rt_trim_len", self.fids["rt_trim_len"])],
+            &["space"], &[],
             &|cx: &mut Cx| {
                 let a = cx.param(0); let al = cx.param(1);
                 let b = cx.param(2); let bl = cx.param(3);
-                let la = cx.call("rt_trim_len", &[a, al]).unwrap();
-                let lb = cx.call("rt_trim_len", &[b, bl]).unwrap();
-                let m = cx.sel(cx.icmp(IntCC::UnsignedLessThan, la, lb), la, lb);
+                let n = cx.sel(cx.icmp(IntCC::UnsignedLessThan, al, bl), bl, al);
                 let i = cx.var(); cx.dvar(i, cx.c(0));
-                let cond = cx.blk(); let bd = cx.blk(); let nx = cx.blk();
-                let diff = cx.blk(); let tail = cx.blk();
+                let cond = cx.blk(); let body = cx.blk(); let nx = cx.blk();
+                let diff = cx.blk(); let same = cx.blk();
                 cx.br(cond);
                 cx.at(cond);
                 let iv = cx.uvar(i);
-                cx.brif(cx.icmp(IntCC::UnsignedLessThan, iv, m), bd, tail);
-                cx.at(bd);
-                let x = cx.ldb(cx.iadd(a, iv));
-                let y = cx.ldb(cx.iadd(b, iv));
+                cx.brif(cx.icmp(IntCC::UnsignedLessThan, iv, n), body, same);
+                cx.at(body);
+                // a byte past either side's end is a space
+                let ina = cx.icmp(IntCC::UnsignedLessThan, iv, al);
+                let inb = cx.icmp(IntCC::UnsignedLessThan, iv, bl);
+                let pa = cx.sel(ina, cx.iadd(a, iv), cx.sym("space"));
+                let pb = cx.sel(inb, cx.iadd(b, iv), cx.sym("space"));
+                let x = cx.ldb(pa);
+                let y = cx.ldb(pb);
                 cx.brif(cx.icmp(IntCC::NotEqual, x, y), diff, nx);
                 cx.at(nx);
                 cx.dvar(i, cx.iadd(iv, cx.c(1)));
                 cx.br(cond);
                 cx.at(diff);
-                let dv = cx.isub(x, y);
-                let r = cx.sel(cx.icmp(IntCC::SignedLessThan, dv, cx.c(0)),
-                               cx.c(-1),
-                               cx.sel(cx.icmp(IntCC::SignedGreaterThan, dv, cx.c(0)), cx.c(1), cx.c(0)));
+                let r = cx.sel(cx.icmp(IntCC::UnsignedLessThan, x, y), cx.c(-1), cx.c(1));
                 cx.retn(r);
-                cx.at(tail);
-                let r = cx.sel(cx.icmp(IntCC::SignedGreaterThan, la, lb), cx.c(1),
-                          cx.sel(cx.icmp(IntCC::SignedLessThan, la, lb), cx.c(-1), cx.c(0)));
-                cx.retn(r);
+                cx.at(same);
+                cx.retn(cx.c(0));
             })?;
 
         // rt_err(msgptr, msglen, line): prints "runtime error: <msg> (line N)"
