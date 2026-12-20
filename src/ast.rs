@@ -206,6 +206,7 @@ pub struct DataItem {
     pub redefines: Option<String>, // REDEFINES <name>: this item overlays that one
     pub comp3: bool, // USAGE COMP-3 / PACKED-DECIMAL: packed-decimal storage bytes (true nibble packing when overlaid by a REDEFINES X-field)
     pub signed: bool, // PIC carried a leading S: negative values get true storage sign (overpunch / D nibble)
+    pub external: bool, // EXTERNAL (or inside an EXTERNAL record): one storage shared by every unit declaring it
 }
 
 #[derive(Debug)]

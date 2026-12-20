@@ -1286,6 +1286,12 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
     let mut unit_var: Vec<HashMap<String, usize>> = Vec::new();
     let mut unit_groups: Vec<HashMap<String, (usize, usize, usize, Vec<usize>)>> = Vec::new();
     let mut unit_linkage: Vec<Vec<usize>> = Vec::new();
+    // EXTERNAL items: the first unit to declare one allocates its slots;
+    // every later declaration maps its name onto them. Keyed by name, with
+    // the declaration's shape (checked to match) and its table entry.
+    type Shape = (bool, i32, i32, i32, Vec<i32>, bool, bool);
+    let mut externals: HashMap<String, (usize, Shape, Option<(usize, usize, usize, Vec<usize>)>)> =
+        HashMap::new();
     for prog in progs {
         let mut var_index: HashMap<String, usize> = HashMap::new();
         let mut groups: HashMap<String, (usize, usize, usize, Vec<usize>)> = HashMap::new();
@@ -1301,6 +1307,22 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
             };
             let dims: Vec<usize> = d.occurs.iter().map(|n| *n as usize).collect();
             let n: usize = if dims.is_empty() { 1 } else { dims.iter().product() };
+            let shape: Shape = (d.alnum, d.int_digits, d.dec_digits, d.len,
+                                d.occurs.clone(), d.comp3, d.signed);
+            if d.external {
+                if let Some((slot, first, table)) = externals.get(&d.name) {
+                    if *first != shape {
+                        return Err(format!(
+                            "EXTERNAL '{}' is declared differently in two programs",
+                            d.name));
+                    }
+                    var_index.insert(d.name.clone(), *slot);
+                    if let Some(t) = table {
+                        groups.insert(d.name.clone(), t.clone());
+                    }
+                    continue; // shared storage: no slots of its own
+                }
+            }
             if n > 1 {
                 groups.insert(d.name.clone(), (var_decls.len(), n, dep, dims));
             }
@@ -1320,6 +1342,12 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
                     comp3: d.comp3,
                     bgroup: None,
                 });
+            }
+            if d.external {
+                externals.insert(
+                    d.name.clone(),
+                    (var_index[d.name.as_str()], shape, groups.get(&d.name).cloned()),
+                );
             }
             // REDEFINES: link this item's slot with the original's, within
             // the unit (cross-unit overlays are not a thing).

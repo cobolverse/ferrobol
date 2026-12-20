@@ -91,6 +91,9 @@ alnum/alnum) keep value-copy sync. Hex literals `X'4D4341'` (even
 number of hex digits only) give raw byte values — for `VALUE` clauses
 and MOVEs. REDEFINES on OCCURS tables and chained redefinitions are
 rejected at compile time.
+A data item declared `EXTERNAL` (or inside an `EXTERNAL` record) is one
+storage shared by every program unit in the file that declares it; the
+declarations must agree.
 
 **Statements:**
 - `DISPLAY` (strings, variables, numbers; multiple items per line)

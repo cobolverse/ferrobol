@@ -157,7 +157,7 @@ fn lower_program(p: &cf::Program) -> R<Program> {
         if let Some(first) = sect.first() {
             let mut items = Vec::new();
             for it in sect {
-                lower_data(it, &mut items, &mut index_names)?;
+                lower_data(it, &mut items, &mut index_names, false)?;
             }
             segments.push((first.pos, items));
         }
@@ -249,6 +249,7 @@ fn plain_item(
         redefines: None,
         comp3: false,
         signed: false,
+        external: false,
     }
 }
 
@@ -260,8 +261,6 @@ fn unsupported_clauses(it: &cf::DataItem) -> Option<&'static str> {
         Some("BLANK WHEN ZERO")
     } else if it.synchronized {
         Some("SYNCHRONIZED")
-    } else if it.external {
-        Some("EXTERNAL")
     } else if it.global {
         Some("GLOBAL")
     } else if it.based {
@@ -277,7 +276,14 @@ fn unsupported_clauses(it: &cf::DataItem) -> Option<&'static str> {
     }
 }
 
-fn lower_data(it: &cf::DataItem, out: &mut Vec<DataItem>, index_names: &mut Vec<String>) -> R<()> {
+/// `in_external`: the item is part of an EXTERNAL record, so it is shared
+/// storage too.
+fn lower_data(
+    it: &cf::DataItem,
+    out: &mut Vec<DataItem>,
+    index_names: &mut Vec<String>,
+    in_external: bool,
+) -> R<()> {
     let name = it.name.clone().unwrap_or_else(|| "FILLER".to_string());
     if it.level == 66 || it.renames.is_some() {
         return err(
@@ -417,9 +423,14 @@ fn lower_data(it: &cf::DataItem, out: &mut Vec<DataItem>, index_names: &mut Vec<
     d.redefines = it.redefines.clone();
     d.comp3 = comp3;
     d.signed = signed;
+    d.external = in_external || it.external;
+    if it.external && it.external_name.is_some() {
+        return err(it.pos, format!("EXTERNAL AS on {} is not supported", name));
+    }
+    let external = d.external;
     out.push(d);
     for c in &it.children {
-        lower_data(c, out, index_names)?;
+        lower_data(c, out, index_names, external)?;
     }
     Ok(())
 }
