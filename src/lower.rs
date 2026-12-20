@@ -33,6 +33,24 @@ struct Ctx {
     alnum_len: HashMap<String, usize>,
     /// The statement being lowered, for errors from places with no position.
     pos: Pos,
+    /// Hidden data items the statements need (a CALL literal argument's
+    /// storage), appended to the program's data after its procedure.
+    hidden: Vec<DataItem>,
+    /// Counter for unique hidden item names.
+    hidden_seq: usize,
+}
+
+/// Declare a hidden data item and return its name. Names start with `__`,
+/// which no COBOL word can.
+fn add_hidden(mut d: DataItem) -> String {
+    CTX.with(|c| {
+        let mut c = c.borrow_mut();
+        c.hidden_seq += 1;
+        d.name = format!("__{}{}", d.name, c.hidden_seq);
+        let name = d.name.clone();
+        c.hidden.push(d);
+        name
+    })
 }
 
 thread_local! {
@@ -166,6 +184,7 @@ fn lower_program(p: &cf::Program) -> R<Program> {
             .collect();
     });
 
+    CTX.with(|c| c.borrow_mut().hidden.clear());
     let (paragraphs, linkage) = match &p.procedure {
         Some(pd) => {
             let linkage = if pd.using.is_empty() {
@@ -192,6 +211,7 @@ fn lower_program(p: &cf::Program) -> R<Program> {
             Vec::new(),
         ),
     };
+    data.extend(CTX.with(|c| std::mem::take(&mut c.borrow_mut().hidden)));
     Ok(Program {
         program_id: p.name.clone(),
         data,
@@ -1244,7 +1264,15 @@ fn lower_stmt(st: &cf::Statement) -> R<Vec<Stmt>> {
                     Some(cf::Operand::Ident { ident }) => {
                         args.push((plain_name(ident)?.to_string(), pass))
                     }
-                    _ => return err(pos, "CALL ... USING takes data names only"),
+                    // a literal is passed from hidden storage holding its
+                    // value, always BY CONTENT: the callee can't change it
+                    Some(cf::Operand::Literal { lit }) => {
+                        args.push((literal_arg(lit, pos)?, Pass::Content))
+                    }
+                    None => return err(pos, "CALL ... USING OMITTED is not supported"),
+                    _ => {
+                        return err(pos, "CALL ... USING takes data names and literals only");
+                    }
                 }
             }
             let returning = match returning {
@@ -1527,6 +1555,31 @@ fn lower_stmt(st: &cf::Statement) -> R<Vec<Stmt>> {
             err(pos, format!("{} statement is not supported", verb))
         }
     }
+}
+
+/// Hidden storage for a CALL literal argument: an alphanumeric item as long
+/// as the literal, or a numeric one with the literal's digits.
+fn literal_arg(lit: &cf::Literal, pos: Pos) -> R<String> {
+    let d = match literal_item(lit, pos)? {
+        Item::Num(n) => {
+            let ip = (n / 100).unsigned_abs();
+            let int_digits = (ip.to_string().len() as i32).max(1);
+            let dec_digits = if n % 100 != 0 { 2 } else { 0 };
+            let mut d = plain_item("LIT", 1, false, int_digits, dec_digits, Some(Item::Num(n)));
+            d.signed = n < 0;
+            d
+        }
+        Item::Str(s) => {
+            let n = s.chars().count().max(1) as i32;
+            plain_item("LIT", 1, true, n, 0, Some(Item::Str(s)))
+        }
+        Item::Hex(b) => {
+            let n = b.len().max(1) as i32;
+            plain_item("LIT", 1, true, n, 0, Some(Item::Hex(b)))
+        }
+        _ => return err(pos, format!("literal {} cannot be a CALL argument", lit.text)),
+    };
+    Ok(add_hidden(d))
 }
 
 fn add_sub(

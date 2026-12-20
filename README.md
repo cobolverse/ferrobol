@@ -151,7 +151,9 @@ rejected at compile time.
   matches the file name (else the first unit); uncalled units are
   eliminated as dead code. `GOBACK` inside a called unit returns to
   its caller; `STOP RUN` always ends the run. Arity and
-  numeric/alphanumeric mismatches are compile errors.
+  numeric/alphanumeric mismatches are compile errors. An argument may
+  be a literal (`CALL 'P' USING "text" 42 X'0A'`): it is passed from
+  hidden storage holding its value, always by content.
 - File I/O: `OPEN INPUT f`, `OPEN OUTPUT f`, `WRITE rec`,
   `READ f [INTO rec] [AT END ...] [NOT AT END ...] [END-READ]` (without
   `INTO` the record is read into the FD's own record; each `AT END`
