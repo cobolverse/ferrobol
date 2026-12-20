@@ -80,6 +80,12 @@
   that a NAME.vmonly program is refused. Tests records.cbl, refmod.cbl
   (output matches cobol2rust).
 
+- SET cond TO TRUE (Stmt::SetTrue: store the 88's first value into its
+  parent), INSPECT ... CONVERTING (desugared to one REPLACING ALL per
+  character, refused when a TO character is a later FROM character), and
+  arithmetic on either side of a comparison (Cond::CmpExpr). Test
+  condset.cbl, output matches cobol2rust.
+
 ## Next ideas (pick one)
 - Native backend on the byte array (lift NAME.vmonly).
 - OCCURS DEPENDING ON inside a table of records.

@@ -119,7 +119,8 @@ build error; run those on the VM.
 - `IF / ELSE / END-IF`, including `IS EQUAL TO`, `IS GREATER THAN`,
   `NOT`, 88-level condition names, and compound conditions with
   `AND` / `OR` / parentheses (`IF (A > B) AND (C < D) OR NOT (...)`;
-  AND binds tighter than OR, as in COBOL)
+  AND binds tighter than OR, as in COBOL); either side of a comparison
+  may be arithmetic (`IF BLEN + MV <= 1000`)
 - `PERFORM para`, `PERFORM n TIMES`, `PERFORM ... UNTIL cond`,
   `PERFORM ... VARYING v FROM a BY b UNTIL cond [AFTER ...]` (`BY` may
   be negative), inline or naming a paragraph (`PERFORM para UNTIL cond`)
@@ -137,8 +138,12 @@ build error; run those on the VM.
 - `EVALUATE v WHEN ... ALSO ... WHEN OTHER END-EVALUATE`
 - `STRING a DELIMITED BY SIZE b DELIMITED BY SPACE "c" INTO dst`
 - `UNSTRING src DELIMITED BY "," INTO w1 w2 w3 ... TALLYING IN cnt`
-- `INSPECT v TALLYING n FOR ALL "x"` and
-  `INSPECT v REPLACING ALL "x" BY "y"`
+- `INSPECT v TALLYING n FOR ALL "x"`,
+  `INSPECT v REPLACING ALL "x" BY "y"` and
+  `INSPECT v CONVERTING "abc" TO "ABC"` (literals of equal length; a
+  conversion whose TO characters are later FROM characters is refused)
+- `SET cond TO TRUE` stores an 88-level name's (first) value into its
+  parent item
 - `SET idx TO n`, `SET idx UP BY n`, `SET idx DOWN BY n` — index-style
   assignment; index items are plain numeric variables, so `T(IDX)`
   subscripts work directly. String operands are rejected.
