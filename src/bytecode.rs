@@ -1741,6 +1741,7 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
         "division by zero".to_string(),
         "type mismatch in comparison".to_string(),
         "type mismatch in function".to_string(),
+        "reference modification out of range".to_string(),
     ];
     let mut cond88_defs: Vec<Cond88Def> = Vec::new();
     let mut unit_cond: Vec<HashMap<String, usize>> = Vec::new();
@@ -1908,92 +1909,16 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
     // optimization: dead code elimination (unreachable after Jmp/Halt)
     dce(&mut ins, &mut lines);
 
-    let native_blocker = native_blocker(&ins, &cg.var_decls, &cg.cond88_defs, &byte_groups);
+    let native_blocker = native_blocker(&ins);
     Ok(Compiled { ins, lines, strs: cg.strs, vars: cg.var_decls, cond88: cg.cond88_defs,
                   byte_groups, hexstrs: cg.hexstrs, return_code, mem_size: cg.mem_size,
                   native_blocker })
 }
 
-/// The slots an instruction reads or writes.
-fn ins_slots(i: &Ins, cond88: &[Cond88Def], byte_groups: &[ByteGroup]) -> Vec<usize> {
-    let src = |s: &StrSrc| match s {
-        StrSrc::Var(v) => vec![*v],
-        StrSrc::Lit(_) => vec![],
-    };
-    match i {
-        Ins::LoadVar(v) | Ins::StoreVar(v) | Ins::DisplayVar(v) => vec![*v],
-        Ins::LoadRef { base, count, dep, .. }
-        | Ins::StoreRef { base, count, dep, .. }
-        | Ins::PushAddr { base, count, dep, .. } => {
-            let mut v: Vec<usize> = (*base..*base + *count).collect();
-            if *dep != usize::MAX {
-                v.push(*dep);
-            }
-            v
-        }
-        Ins::LoadVarS(b, n, d) | Ins::StoreVarS(b, n, d) | Ins::DisplayVarS(b, n, d) => {
-            let mut v: Vec<usize> = (*b..*b + *n).collect();
-            if *d != usize::MAX {
-                v.push(*d);
-            }
-            v
-        }
-        Ins::Cond88(c) => vec![cond88[*c].parent],
-        Ins::StrCat { parts, dst } => {
-            let mut v: Vec<usize> = parts.iter().flat_map(|p| src(&p.src)).collect();
-            v.push(*dst);
-            v
-        }
-        Ins::StrSplit { src: s, dests, tally, .. } => {
-            let mut v = src(s);
-            v.extend(dests.iter().map(|(d, _)| *d));
-            v.extend(tally.iter().copied());
-            v
-        }
-        Ins::InspectCount { v, tally, target, .. } => {
-            let mut out = vec![*v, *tally];
-            out.extend(src(target));
-            out
-        }
-        Ins::InspectReplace { v, from, to, .. } => {
-            let mut out = vec![*v];
-            out.extend(src(from));
-            out.extend(src(to));
-            out
-        }
-        Ins::WriteRec { rec, st, .. } | Ins::ReadRec { rec, st, .. } => vec![*rec, *st],
-        Ins::OpenFile { st, .. } => vec![*st],
-        Ins::AliasCopy { src, dst } => vec![*src, *dst],
-        Ins::ByteSync { g, .. } => vec![byte_groups[*g].num, byte_groups[*g].alnum],
-        Ins::CallUnit { binds, .. } => binds.iter().flat_map(|b| [b.src, b.dst]).collect(),
-        _ => vec![],
-    }
-}
-
-/// Why the native backend can't run this program yet: it keeps one value
-/// per slot, so a group item or a table of records, whose slots share
-/// bytes, runs on the VM only.
-fn native_blocker(
-    ins: &[Ins],
-    vars: &[VarDecl],
-    cond88: &[Cond88Def],
-    byte_groups: &[ByteGroup],
-) -> Option<String> {
+fn native_blocker(ins: &[Ins]) -> Option<String> {
     for i in ins {
-        if matches!(i, Ins::LoadRef { .. } | Ins::StoreRef { .. }) {
-            return Some("reference modification shares storage bytes with other items, which the native backend doesn't model yet".to_string());
-        }
-        if matches!(i, Ins::CCall { .. } | Ins::PushAddr { .. }) {
-            return Some("the native backend has no CALL of a C function yet".to_string());
-        }
-        for v in ins_slots(i, cond88, byte_groups) {
-            let Some(d) = vars.get(v) else { continue };
-            if d.group {
-                return Some(format!("the group item {} shares storage bytes with other items, which the native backend doesn't model yet", d.name));
-            }
-            if d.in_record_table {
-                return Some(format!("{}, in a table of records, shares storage bytes with other items, which the native backend doesn't model yet", d.name));
-            }
+        if !cfg!(target_os = "linux") && matches!(i, Ins::CCall { .. } | Ins::PushAddr { .. }) {
+            return Some("CALL of a C function works on Linux only".to_string());
         }
     }
     None

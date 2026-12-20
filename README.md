@@ -94,7 +94,7 @@ number of hex digits only) give raw byte values — for `VALUE` clauses
 and MOVEs. REDEFINES on OCCURS tables and chained redefinitions are
 rejected at compile time.
 
-**Storage on the VM:** the VM lays data out in one byte array the way
+**Storage:** both backends lay data out in one byte array the way
 GnuCOBOL does. A group item is its subordinate items' bytes (`MOVE`,
 `DISPLAY` and compares see the whole record), an `OCCURS` group is a
 table of records (`P-NAME(I)` addresses one field of entry I), a
@@ -104,9 +104,10 @@ table of records (`P-NAME(I)` addresses one field of entry I), a
 (little-endian) words. Reference modification works for reading and
 writing: `LINE-TEXT(P:N)`, `LINE-TEXT(P + 5:)`, `ENTRY-TXT(I)(2:1)`,
 `MOVE "abc" TO BUF(4:3)`, with each slice bounds-checked. The native
-backend doesn't model shared bytes yet, so it refuses programs that use
-groups as records, tables of records or reference modification with a
-build error; run those on the VM.
+backend reads and writes the same bytes: its storage starts as the VM's
+initial bytes, and a numeric item loads and stores through its USAGE
+(machine words inline, zoned and packed decimal through rt_unpack and
+rt_pack).
 
 **Statements:**
 - `DISPLAY` (strings, variables, numbers; multiple items per line)
@@ -188,8 +189,9 @@ build error; run those on the VM.
   `RETURNING` the result goes to `RETURN-CODE`. That is enough for a
   socket server: the HTTP Arena coffee pot (socket, bind, epoll, accept4,
   recv, send, fork) runs on the VM. `scripts/run_linux_tests.sh` runs the
-  VM suite plus `linux/`, and CI runs it on ubuntu-latest. On Windows,
-  and on the native backend, such a CALL is refused.
+  VM suite plus `linux/`, and CI runs it on ubuntu-latest. The native
+  backend on Linux imports the C functions by name and calls them
+  directly. On Windows such a CALL is refused.
 - File I/O: `OPEN INPUT f`, `OPEN OUTPUT f`, `WRITE rec`,
   `READ f [INTO rec] [AT END ...] [NOT AT END ...] [END-READ]` (without
   `INTO` the record is read into the FD's own record; each `AT END`

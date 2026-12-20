@@ -103,12 +103,20 @@
   names stay .obj/.exe (a bare name can collide, e.g. neg vs neg/).
   run_tests.sh picks target/release/ferrobol on Linux; CI job `linux`.
 
+- Native backend on the byte array: VarSlot takes VarDecl::off/size/
+  usage, __vars starts as vm::init_mem, numerics load/store through
+  ld_num/st_num (binary inline with bswap for big-endian; zoned/packed
+  via rt_unpack/rt_pack), tables use the record stride. Reference
+  modification pushes StTy::Dyn (run-time length). AliasCopy/ByteSync are
+  no-ops, CALL binds convert inline (copy_slot) per call site, and C
+  calls are SysV imports with i64 arguments. Fixed rt_unpack's overpunch
+  ('A' is 1, not 0). The coffee pot runs native: 437/437, answers match.
+  NAME.vmonly is no longer used by any test.
+
 ## Next ideas (pick one)
-- Native backend on the byte array (lift NAME.vmonly).
 - OCCURS DEPENDING ON inside a table of records.
 - BINARY-DOUBLE displays 16 digits (the scaled-i64 model's limit);
   GnuCOBOL shows 20.
-- A Linux native backend (ELF), with C calls.
 - REDEFINES on OCCURS tables (needs per-element alias propagation).
 - SET with multiple targets (`SET a, b TO n`) and POINTER usage.
 - Chained byte-level REDEFINES (A REDEFINES B REDEFINES C) — pairs are
