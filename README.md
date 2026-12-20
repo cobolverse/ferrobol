@@ -70,6 +70,12 @@ displayed in full, trailing spaces included; numerics are zero-padded
 per the PIC on display (a signed PIC shows `+` or `-` in front) and
 stored as exact i64 fixed-point scaled by 100. `USAGE INDEX` items
 (numeric, subscript-friendly) and `REDEFINES` overlays are supported.
+Fixed-size binary usages carry their size in place of a `PIC`:
+`BINARY-CHAR` (3 digits), `BINARY-SHORT` / `SIGNED-SHORT` /
+`UNSIGNED-SHORT` (5), `BINARY-LONG` / `SIGNED-INT` / `UNSIGNED-INT` (10),
+`BINARY-DOUBLE` / `BINARY-LONG-LONG` / `BINARY-C-LONG` / `SIGNED-LONG`
+(19 signed, 20 unsigned); values past about 9.2e16 overflow the scaled
+i64.
 A store fits the value to the receiving `PIC` the way COBOL does
 without `ROUNDED`: decimal places the field lacks are truncated and
 high-order integer digits it can't hold are dropped (`COMPUTE Q = 7 / 2`
