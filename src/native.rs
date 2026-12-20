@@ -65,6 +65,7 @@ const HELPERS: &[(&str, &[ir::Type], Option<ir::Type>)] = &[
     ("rt_cat_part",     &[I64, I64, I64, I64, I64, I64, I64, I64], Some(I64)),
     ("rt_err",          &[I64, I64, I64], None),
     ("rt_bind_copy",    &[I64, I64], None),
+    ("rt_strfn",        &[I64, I64, I64], None),
 ];
 
 struct Nat {
@@ -448,6 +449,62 @@ impl Nat {
                 cx.br(test);
                 cx.at(done);
                 cx.retn(cx.uvar(i));
+            })?;
+
+        // rt_strfn(ptr, len, f) — rewrite a field in place for an
+        // intrinsic function (VM Ins::StrFn): f 0 = drop leading spaces and
+        // pad on the right (TRIM), 1 = upper case, 2 = lower case
+        let sig = self.sig_of("rt_strfn");
+        self.build_fn("rt_strfn", Linkage::Local, &sig,
+            &[], &[("rt_copy", self.fids["rt_copy"]), ("rt_pad", self.fids["rt_pad"])],
+            &|cx: &mut Cx| {
+                let p = cx.param(0); let n = cx.param(1); let f = cx.param(2);
+                let lj = cx.blk(); let cs = cx.blk();
+                cx.brif(cx.icmp(IntCC::Equal, f, cx.c(0)), lj, cs);
+                // ---- left-justify ----
+                cx.at(lj);
+                let k = cx.var(); cx.dvar(k, cx.c(0));
+                let lcond = cx.blk(); let lchk = cx.blk(); let linc = cx.blk();
+                let ldone = cx.blk();
+                cx.br(lcond);
+                cx.at(lcond);
+                let kv = cx.uvar(k);
+                cx.brif(cx.icmp(IntCC::UnsignedLessThan, kv, n), lchk, ldone);
+                cx.at(lchk);
+                let b = cx.ldb(cx.iadd(p, kv));
+                cx.brif(cx.icmp(IntCC::Equal, b, cx.c(32)), linc, ldone);
+                cx.at(linc);
+                cx.dvar(k, cx.iadd(kv, cx.c(1)));
+                cx.br(lcond);
+                cx.at(ldone);
+                let kv = cx.uvar(k);
+                let m = cx.isub(n, kv);
+                // forward byte copy: safe with the destination below the source
+                cx.call("rt_copy", &[p, cx.iadd(p, kv), m]);
+                cx.call("rt_pad", &[cx.iadd(p, m), kv]);
+                cx.ret();
+                // ---- case ----
+                cx.at(cs);
+                let up = cx.icmp(IntCC::Equal, f, cx.c(1));
+                let lo = cx.sel(up, cx.c(97), cx.c(65));
+                let hi = cx.sel(up, cx.c(122), cx.c(90));
+                let delta = cx.sel(up, cx.c(-32), cx.c(32));
+                let i = cx.var(); cx.dvar(i, cx.c(0));
+                let ccond = cx.blk(); let cbody = cx.blk(); let cdone = cx.blk();
+                cx.br(ccond);
+                cx.at(ccond);
+                let iv = cx.uvar(i);
+                cx.brif(cx.icmp(IntCC::UnsignedLessThan, iv, n), cbody, cdone);
+                cx.at(cbody);
+                let a = cx.iadd(p, iv);
+                let b = cx.ldb(a);
+                let inr = cx.band(cx.icmp(IntCC::UnsignedGreaterThanOrEqual, b, lo),
+                                  cx.icmp(IntCC::UnsignedLessThanOrEqual, b, hi));
+                cx.stb(a, cx.sel(inr, cx.iadd(b, delta), b));
+                cx.dvar(i, cx.iadd(iv, cx.c(1)));
+                cx.br(ccond);
+                cx.at(cdone);
+                cx.ret();
             })?;
         Ok(())
     }
@@ -1588,6 +1645,7 @@ impl Nat {
                     let dlen = dslot.len as i64;
                     let doff = dslot.off as i32;
                     frels.push(("rt_cat_part", self.fids["rt_cat_part"]));
+                    frels.push(("rt_trim_len", self.fids["rt_trim_len"]));
                     let n_parts = parts.len();
                     self.build_fn(&name, Linkage::Local, &Signature::new(isa::CallConv::WindowsFastcall),
                         &gnames, &frels,
@@ -1598,6 +1656,13 @@ impl Nat {
                             for p in &parts {
                                 let (saddr, slen) =
                                     site_src(cx, &p.src, &vars, &strs);
+                                // a FUNCTION TRIM result: without its
+                                // trailing spaces
+                                let slen = if p.trim {
+                                    cx.call("rt_trim_len", &[saddr, slen]).unwrap()
+                                } else {
+                                    slen
+                                };
                                 let (dk, dp, dl) = match &p.delim {
                                     None | Some(StrDelim::Size) =>
                                         (cx.c(0), cx.c(0), cx.c(0)),
@@ -2036,7 +2101,7 @@ impl Nat {
                     Ins::Jmp(_) | Ins::JmpT(_) | Ins::JmpF(_) | Ins::Call(_)
                     | Ins::CallUnit { .. }
                     | Ins::Ret | Ins::Halt | Ins::Raise(_) | Ins::Div
-                    | Ins::FnLen | Ins::FnInt | Ins::OpenFile { .. }
+                    | Ins::FnLen | Ins::FnTrimLen | Ins::FnInt | Ins::OpenFile { .. }
                     | Ins::LoadVarS(..) | Ins::StoreVarS(..)
                     | Ins::DisplayVarS(..) | Ins::ByteSync { .. } => true,
                     Ins::WriteRec { st, .. } | Ins::ReadRec { st, .. } => {
@@ -2458,6 +2523,41 @@ impl Nat {
                                     cx.retn(cx.c(1));
                                 }
                             }
+                        }
+                        Ins::FnTrimLen => {
+                            let (v, ty) = cx.pop();
+                            match ty {
+                                StTy::Str(n) => {
+                                    let l = cx.call("rt_trim_len",
+                                        &[v, cx.c(n as i64)]).unwrap();
+                                    cx.push_num(cx.imul(l, cx.c(100)));
+                                    cx.br(next);
+                                }
+                                StTy::Num => {
+                                    cx.call("rt_err",
+                                        &[cx.iadd(cx.sym("strs"), cx.c(strs[3].0 as i64)),
+                                          cx.c(strs[3].1 as i64),
+                                          cx.c(comp.lines.get(i).copied().unwrap_or(0) as i64)]);
+                                    cx.retn(cx.c(1));
+                                }
+                            }
+                        }
+                        Ins::StrFn { v, f } => {
+                            let sl = &vars[*v];
+                            let a = cx.iadd(cx.sym("vars"), cx.c(sl.off as i64));
+                            cx.call("rt_strfn", &[a, cx.c(sl.len as i64), cx.c(*f as i64)]);
+                            cx.br(next);
+                        }
+                        Ins::DisplayTrim(v) => {
+                            let sl = &vars[*v];
+                            let a = cx.iadd(cx.sym("vars"), cx.c(sl.off as i64));
+                            if sl.alnum {
+                                cx.call("rt_print_trim", &[a, cx.c(sl.len as i64)]);
+                            } else {
+                                let x = cx.ld(a, 0);
+                                display_num(&cx, x, sl);
+                            }
+                            cx.br(next);
                         }
                         Ins::Numval => {
                             let (v, ty) = cx.pop();

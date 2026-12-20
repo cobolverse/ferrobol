@@ -319,7 +319,12 @@ impl<'a> VM<'a> {
         let mut out: Vec<char> = vec![' '; dlen];
         let mut w = 0usize;
         for p in parts {
-            let s = self.src_chars(&p.src)?;
+            let mut s = self.src_chars(&p.src)?;
+            if p.trim {
+                while s.last() == Some(&' ') {
+                    s.pop();
+                }
+            }
             let chunk: Vec<char> = match p.delim {
                 None | Some(StrDelim::Size) => s,
                 Some(StrDelim::Space) => match s.iter().position(|c| *c == ' ') {
@@ -653,6 +658,40 @@ impl<'a> VM<'a> {
                     let bv = matches!(b, Value::Num(n) if n != 0);
                     let r = if is_and { av && bv } else { av || bv };
                     self.stack.push(Value::Num(if r { 1 } else { 0 }));
+                }
+                Ins::FnTrimLen => {
+                    let v = self.stack.pop().ok_or("stack underflow")?;
+                    match v {
+                        Value::Str(s) => {
+                            let n = s.trim_end_matches(' ').chars().count();
+                            self.stack.push(Value::Num(n as i64 * 100))
+                        }
+                        Value::Num(_) => {
+                            return Err("LENGTH requires an alphanumeric argument".into())
+                        }
+                    }
+                }
+                Ins::StrFn { v, f } => {
+                    let len = self.comp.vars[v].len.max(0) as usize;
+                    let cur = match &self.vars[v] {
+                        Value::Str(x) => x.clone(),
+                        Value::Num(_) => return Err("type mismatch in function".into()),
+                    };
+                    let out: String = match f {
+                        0 => {
+                            let t: String = cur.trim_start_matches(' ').to_string();
+                            let n = t.chars().count();
+                            t + &" ".repeat(len.saturating_sub(n))
+                        }
+                        1 => cur.chars().map(|c| c.to_ascii_uppercase()).collect(),
+                        _ => cur.chars().map(|c| c.to_ascii_lowercase()).collect(),
+                    };
+                    self.vars[v] = Value::Str(out);
+                }
+                Ins::DisplayTrim(i) => {
+                    let d = &self.comp.vars[i];
+                    let t = display_text(&self.vars[i], d);
+                    emit_out(t.trim_end_matches(' '));
                 }
                 Ins::FnLen => {
                     let v = self.stack.pop().ok_or("stack underflow")?;

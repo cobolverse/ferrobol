@@ -103,7 +103,14 @@ declarations must agree.
   `ADD a TO b GIVING c` (c = a + b, b unchanged),
   `SUBTRACT a FROM b GIVING c` (c = b − a)
 - `COMPUTE x = a + b * (c - d) / e` (parens, unary minus, exact decimals)
-- Intrinsic functions in COMPUTE expressions: `LENGTH(x)`, `INTEGER(x)`, `MAX(a,b,...)`, `MIN(a,b,...)`, `SUM(a,b,...)`, `MEAN(a,b,...)`, `NUMVAL(s)` (results truncated, consistent with `/`)
+- Intrinsic functions in COMPUTE expressions: `LENGTH(x)`, `INTEGER(x)`, `MAX(a,b,...)`, `MIN(a,b,...)`, `SUM(a,b,...)`, `MEAN(a,b,...)`, `NUMVAL(s)`, `MOD(a,b)`, `REM(a,b)`, `ABS(x)`, `STORED-CHAR-LENGTH(x)` (results truncated, consistent with `/`)
+- Intrinsic functions anywhere an operand goes (`MOVE`, `DISPLAY`,
+  `STRING`, conditions, `PERFORM ... UNTIL`, `CALL` arguments), the
+  above plus `TRIM(x [LEADING|TRAILING])`, `UPPER-CASE(x)` and
+  `LOWER-CASE(x)`: the result is computed into a hidden item just
+  before the statement (before every test, in a loop condition). A
+  `TRIM` result shows without its trailing spaces in `DISPLAY` and
+  `STRING`, and `LENGTH(FUNCTION TRIM(x))` counts only what is left.
 - `OCCURS n TIMES` tables with runtime subscripts: `ELEM(I)` reads
   (`DISPLAY T(I)`, `MOVE T(I) TO X`), and `COMPUTE ELEM(I) = ...` /
   `MOVE ... TO ELEM(I)` write, bounds-checked (1..=n) on both backends

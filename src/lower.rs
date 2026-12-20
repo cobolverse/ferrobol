@@ -19,7 +19,14 @@ use cobfront::ast as cf;
 use cobfront::{CopyLoader, Pos};
 
 /// Intrinsic functions `bytecode` evaluates inside expressions.
-const FUNCS: &[&str] = &["LENGTH", "INTEGER", "MAX", "MIN", "SUM", "MEAN", "NUMVAL"];
+const FUNCS: &[&str] = &[
+    "LENGTH", "INTEGER", "MAX", "MIN", "SUM", "MEAN", "NUMVAL", "MOD", "REM", "ABS",
+    "STORED-CHAR-LENGTH",
+];
+
+/// Intrinsic functions with an alphanumeric result, lowered to a hidden
+/// item that statements before the one using it compute.
+const STR_FUNCS: &[&str] = &["TRIM", "UPPER-CASE", "LOWER-CASE"];
 
 type R<T> = Result<T, String>;
 
@@ -29,6 +36,9 @@ type Paragraphs = Vec<(String, Vec<Stmt>, Vec<u32>)>;
 /// What lowering a statement needs to know about its program.
 #[derive(Default)]
 struct Ctx {
+    /// Statements that must run before the statement being lowered: they
+    /// compute the hidden items holding its intrinsic functions' results.
+    pre: Vec<Stmt>,
     /// Length of each alphanumeric item, to size figurative constants.
     alnum_len: HashMap<String, usize>,
     /// The statement being lowered, for errors from places with no position.
@@ -242,6 +252,7 @@ fn plain_item(
         } else {
             int_digits + dec_digits
         },
+        rtrim: false,
         value,
         cond88: None,
         occurs: Vec::new(),
@@ -784,13 +795,7 @@ fn item(op: &cf::Operand, pos: Pos) -> R<Item> {
         cf::Operand::AllLiteral { lit } => {
             err(pos, format!("ALL {} is not supported here", lit.text))
         }
-        cf::Operand::Function { call } => err(
-            pos,
-            format!(
-                "FUNCTION {} is only supported inside COMPUTE expressions",
-                call.name
-            ),
-        ),
+        cf::Operand::Function { call } => fn_item(call, pos),
         cf::Operand::LengthOf { ident } => err(ident.pos, "LENGTH OF is not supported"),
         cf::Operand::AddressOf { ident } => err(ident.pos, "ADDRESS OF is not supported"),
     }
@@ -819,20 +824,15 @@ fn lower_expr(e: &cf::Expr) -> R<Expr> {
             let pos = operand_pos(operand);
             match operand {
                 cf::Operand::Function { call } => {
-                    if !FUNCS.contains(&call.name.as_str()) {
-                        return err(pos, format!("FUNCTION {} is not supported", call.name));
+                    if STR_FUNCS.contains(&call.name.as_str()) {
+                        // an alphanumeric result, as the argument of LENGTH,
+                        // NUMVAL, ...: its hidden item
+                        return match fn_item(call, pos)? {
+                            Item::Var(v) => Ok(Expr::Var(v)),
+                            _ => err(pos, format!("FUNCTION {} is not supported here", call.name)),
+                        };
                     }
-                    if call.refmod.is_some() || call.modifier.is_some() {
-                        return err(
-                            pos,
-                            format!("FUNCTION {} with a modifier is not supported", call.name),
-                        );
-                    }
-                    let args = call.args.iter().map(lower_expr).collect::<R<Vec<_>>>()?;
-                    Ok(Expr::Call {
-                        name: call.name.clone(),
-                        args,
-                    })
+                    num_fn_expr(call, pos)
                 }
                 cf::Operand::Ident { ident } => Ok(match ident_ref(ident)? {
                     (n, None) => Expr::Var(n),
@@ -876,6 +876,115 @@ fn lower_expr(e: &cf::Expr) -> R<Expr> {
             })
         }
     }
+}
+
+// ---------------------------------------------------------------- functions
+
+/// A numeric intrinsic function as an expression.
+fn num_fn_expr(call: &cf::FunctionCall, pos: Pos) -> R<Expr> {
+    if !FUNCS.contains(&call.name.as_str()) {
+        return err(pos, format!("FUNCTION {} is not supported", call.name));
+    }
+    if call.refmod.is_some() || call.modifier.is_some() {
+        return err(
+            pos,
+            format!("FUNCTION {} with a modifier is not supported", call.name),
+        );
+    }
+    let args = call.args.iter().map(lower_expr).collect::<R<Vec<_>>>()?;
+    Ok(Expr::Call {
+        name: call.name.clone(),
+        args,
+    })
+}
+
+/// An intrinsic function used as an operand outside COMPUTE (MOVE source,
+/// DISPLAY, STRING, a condition, a CALL argument...): a hidden item that
+/// statements queued in `Ctx::pre` compute just before the statement.
+fn fn_item(call: &cf::FunctionCall, pos: Pos) -> R<Item> {
+    let name = call.name.as_str();
+    if !STR_FUNCS.contains(&name) {
+        // numeric result: COMPUTE it into a hidden numeric item
+        let expr = num_fn_expr(call, pos)?;
+        let integer = matches!(
+            name,
+            "LENGTH" | "INTEGER" | "MOD" | "REM" | "STORED-CHAR-LENGTH"
+        );
+        let mut d = plain_item("FN", 1, false, 18, if integer { 0 } else { 2 }, None);
+        d.signed = !matches!(name, "LENGTH" | "STORED-CHAR-LENGTH");
+        let var = add_hidden(d);
+        push_pre(Stmt::Compute {
+            var: var.clone(),
+            sub: None,
+            expr,
+            rounded: false,
+        });
+        return Ok(Item::Var(var));
+    }
+    if call.refmod.is_some() {
+        return err(
+            pos,
+            format!("reference modification of FUNCTION {} is not supported", name),
+        );
+    }
+    if call.args.len() != 1 {
+        return err(pos, format!("FUNCTION {} takes exactly 1 argument", name));
+    }
+    let (kind, rtrim) = match (name, call.modifier.as_deref()) {
+        ("TRIM", None) => (Some(StrFnKind::LeftJustify), true),
+        ("TRIM", Some("LEADING")) => (Some(StrFnKind::LeftJustify), false),
+        ("TRIM", Some("TRAILING")) => (None, true),
+        ("UPPER-CASE", None) => (Some(StrFnKind::Upper), false),
+        ("LOWER-CASE", None) => (Some(StrFnKind::Lower), false),
+        (_, Some(m)) => {
+            return err(pos, format!("FUNCTION {} ... {} is not supported", name, m));
+        }
+        _ => unreachable!(),
+    };
+    let arg = cond_item_len(&call.args[0], pos, 1)?;
+    // the argument's length, and whether it is itself a trimmed result
+    let (len, arg_rtrim) = match &arg {
+        Item::Str(t) => (t.chars().count(), false),
+        Item::Hex(b) => (b.len(), false),
+        // a number shows as at most 20 characters (sign and point included)
+        Item::Num(_) => (20, false),
+        Item::Var(v) | Item::Sub(v, _) => match alnum_len(v) {
+            Some(n) => (n, hidden_rtrim(v)),
+            None => (20, false),
+        },
+    };
+    let len = len.max(1);
+    let mut d = plain_item("FN", 1, true, len as i32, 0, None);
+    d.rtrim = rtrim || arg_rtrim;
+    let var = add_hidden(d);
+    CTX.with(|c| c.borrow_mut().alnum_len.insert(var.clone(), len));
+    push_pre(Stmt::Move {
+        src: arg,
+        dst: var.clone(),
+        sub: None,
+    });
+    if let Some(f) = kind {
+        push_pre(Stmt::StrFn { var: var.clone(), f });
+    }
+    Ok(Item::Var(var))
+}
+
+fn push_pre(s: Stmt) {
+    CTX.with(|c| c.borrow_mut().pre.push(s));
+}
+
+/// Is `name` a hidden FUNCTION TRIM result (shown without trailing spaces)?
+fn hidden_rtrim(name: &str) -> bool {
+    CTX.with(|c| c.borrow().hidden.iter().any(|d| d.name == name && d.rtrim))
+}
+
+/// Lower a loop condition, and take back the statements its functions
+/// queued: the loop must recompute them before every test.
+fn loop_cond(c: &cf::Cond, pos: Pos) -> R<(Cond, Vec<Stmt>)> {
+    let mark = CTX.with(|x| x.borrow().pre.len());
+    let cond = lower_cond(c, pos)?;
+    let pre = CTX.with(|x| x.borrow_mut().pre.split_off(mark));
+    Ok((cond, pre))
 }
 
 // ---------------------------------------------------------------- conditions
@@ -1060,7 +1169,21 @@ fn lower_procedure(pd: &cf::ProcedureDivision) -> R<Paragraphs> {
     Ok(paragraphs)
 }
 
+/// Lower one statement, preceded by the statements computing its
+/// intrinsic functions' hidden results.
 fn lower_stmt(st: &cf::Statement) -> R<Vec<Stmt>> {
+    let outer = CTX.with(|c| std::mem::take(&mut c.borrow_mut().pre));
+    let r = lower_stmt_one(st);
+    let mut pre = CTX.with(|c| std::mem::replace(&mut c.borrow_mut().pre, outer));
+    let body = r?;
+    if pre.is_empty() {
+        return Ok(body);
+    }
+    pre.extend(body);
+    Ok(pre)
+}
+
+fn lower_stmt_one(st: &cf::Statement) -> R<Vec<Stmt>> {
     let pos = st.pos;
     CTX.with(|c| c.borrow_mut().pos = pos);
     let one = |s: Stmt| Ok(vec![s]);
@@ -1879,11 +2002,16 @@ fn lower_perform(
         cf::PerformKind::Until {
             test_after: false,
             cond,
-        } => Ok(vec![Stmt::PerformUntil {
-            cond: lower_cond(cond, pos)?,
-            body,
-            step: Vec::new(),
-        }]),
+        } => {
+            let (cond, pre) = loop_cond(cond, pos)?;
+            let mut out = pre.clone();
+            out.push(Stmt::PerformUntil {
+                cond,
+                body,
+                step: pre,
+            });
+            Ok(out)
+        }
         cf::PerformKind::Until {
             test_after: true, ..
         } => err(pos, "PERFORM WITH TEST AFTER is not supported"),
@@ -1926,8 +2054,11 @@ fn varying(clauses: &[cf::VaryingClause], body: Vec<Stmt>, pos: Pos) -> R<Vec<St
         expr: Expr::Bin { op: '+', lhs: Box::new(cur), rhs: Box::new(lower_expr(&c.by)?) },
         rounded: false,
     };
-    Ok(vec![
-        init,
-        Stmt::PerformUntil { cond: lower_cond(&c.until, pos)?, body: inner, step: vec![step] },
-    ])
+    let (cond, pre) = loop_cond(&c.until, pos)?;
+    let mut out = vec![init];
+    out.extend(pre.iter().cloned());
+    let mut steps = vec![step];
+    steps.extend(pre);
+    out.push(Stmt::PerformUntil { cond, body: inner, step: steps });
+    Ok(out)
 }
