@@ -1646,15 +1646,28 @@ fn lower_stmt_one(st: &cf::Statement) -> R<Vec<Stmt>> {
             handlers,
         } => {
             no_handlers(handlers, pos, "WRITE")?;
-            if from.is_some() {
-                return err(pos, "WRITE ... FROM is not supported");
-            }
             if advancing.is_some() {
                 return err(pos, "WRITE ... ADVANCING is not supported");
             }
-            one(Stmt::Write {
-                record: plain_name(record)?.to_string(),
-            })
+            let record = plain_name(record)?.to_string();
+            let mut out = Vec::new();
+            // WRITE rec FROM x is MOVE x TO rec, then WRITE rec
+            if let Some(f) = from {
+                let n = alnum_len(&record).unwrap_or(10);
+                let src = match f {
+                    cf::Operand::AllLiteral { lit } if !lit.value.is_empty() => {
+                        Item::Str(lit.value.chars().cycle().take(n).collect())
+                    }
+                    _ => item_len(f, pos, n)?,
+                };
+                out.push(Stmt::Move {
+                    src,
+                    dst: record.clone(),
+                    sub: None,
+                });
+            }
+            out.push(Stmt::Write { record });
+            Ok(out)
         }
         cf::Stmt::Read {
             file,

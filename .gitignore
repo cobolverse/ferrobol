@@ -10,6 +10,7 @@
 /F1
 /MISS-FILE
 /RN-FILE
+/WF-FILE
 
 # scratch / debug output
 /dbg*.txt

@@ -1,0 +1,4 @@
+compiled WRITEFROM (3 data items, 3 paragraphs, 29 instructions)
+[from an item]
+[a literal   ]
+[************]
