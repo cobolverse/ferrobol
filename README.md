@@ -171,6 +171,17 @@ build error; run those on the VM.
   eliminated as dead code. `GOBACK` inside a called unit returns to
   its caller; `STOP RUN` always ends the run. Arity and
   numeric/alphanumeric mismatches are compile errors.
+- `CALL` of a C function (VM on Linux): a `CALL "name"` that no unit in
+  the file answers calls the C function of that name in the running
+  process, as `cobc -fstatic-call` does, with up to 8 arguments. `BY
+  VALUE` passes the item's integer value, `BY REFERENCE` the address of
+  its bytes (of the slice for `WB(WPOS:AVAIL)`), and `RETURNING` takes
+  the C `int` result (all 64 bits into an 8-byte item); without
+  `RETURNING` the result goes to `RETURN-CODE`. That is enough for a
+  socket server: the HTTP Arena coffee pot (socket, bind, epoll, accept4,
+  recv, send, fork) runs on the VM. `scripts/run_linux_tests.sh` runs the
+  VM suite plus `linux/`, and CI runs it on ubuntu-latest. On Windows,
+  and on the native backend, such a CALL is refused.
 - File I/O: `OPEN INPUT f`, `OPEN OUTPUT f`, `WRITE rec`,
   `READ f [INTO rec] [AT END ...] [NOT AT END ...] [END-READ]` (without
   `INTO` the record is read into the FD's own record; each `AT END`

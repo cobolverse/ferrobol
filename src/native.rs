@@ -1447,11 +1447,7 @@ impl Nat {
 /// caller can keep them for debugging.
 pub fn build_native_exe(comp: &Compiled, obj_path: &Path, exe_path: &Path) -> Res<()> {
     if let Some(why) = &comp.native_blocker {
-        return Err(format!(
-            "{} shares storage bytes with other items, which the native backend \
-             doesn't model yet; run the program on the VM",
-            why
-        ));
+        return Err(format!("{}; run the program on the VM", why));
     }
     let mut nat = Nat::new(comp)?;
     nat.declare_all(comp)?;
@@ -2610,8 +2606,12 @@ impl Nat {
                         }
                         // build_native_exe refuses programs that use these
                         // (Compiled::native_blocker), so they never get here
-                        Ins::LoadRef { .. } | Ins::StoreRef { .. } | Ins::DisplayPop => {
-                            unreachable!("native_blocker refuses reference modification")
+                        Ins::LoadRef { .. }
+                        | Ins::StoreRef { .. }
+                        | Ins::DisplayPop
+                        | Ins::PushAddr { .. }
+                        | Ins::CCall { .. } => {
+                            unreachable!("native_blocker refuses reference modification and C calls")
                         }
                         Ins::Halt => {
                             cx.br(tgt[n]);

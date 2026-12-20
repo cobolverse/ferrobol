@@ -35,6 +35,8 @@ pub struct VM<'a> {
     /// and REDEFINES see each other's changes.
     mem: Vec<u8>,
     files: HashMap<usize, File>, // file-table slot -> open handle
+    /// C functions already looked up, by strs index of their name.
+    cfuns: HashMap<usize, usize>,
     pc: usize,
 }
 
@@ -105,8 +107,11 @@ pub fn parse_number_str(s: &str) -> i64 {
     if neg { -v } else { v }
 }
 
+/// `s` without its trailing spaces, as COBOL compares alphanumerics (the
+/// shorter one is padded with spaces). Only spaces: a trailing tab or line
+/// feed is data, as in the native backend's rt_trim_len.
 pub fn trim_end(s: &str) -> &str {
-    s.trim_end()
+    s.trim_end_matches(' ')
 }
 
 /// Round `a` (scaled by 100) to a multiple of `m` (10 or 100), half away
@@ -372,29 +377,27 @@ impl<'a> VM<'a> {
     pub fn new(comp: &'a Compiled) -> Self {
         let mem = init_mem(comp);
         VM { comp, stack: Vec::new(), callstack: Vec::new(), mem,
-             files: HashMap::new(), pc: 0 }
+             files: HashMap::new(), cfuns: HashMap::new(), pc: 0 }
     }
 
     /// A VM with no storage, for writing initial values.
     fn scratch(comp: &'a Compiled) -> Self {
         VM { comp, stack: Vec::new(), callstack: Vec::new(), mem: Vec::new(),
-             files: HashMap::new(), pc: 0 }
+             files: HashMap::new(), cfuns: HashMap::new(), pc: 0 }
     }
 
-    /// Where the bytes of a reference modification are: (offset, length),
-    /// from the operands LoadRef/StoreRef pop.
-    fn ref_bytes(&mut self, base: usize, count: usize, dep: usize, sub: bool, has_len: bool)
-        -> Result<(usize, usize), String> {
+    /// The slot a possibly subscripted item names: with `sub` the table
+    /// subscript is popped and bounds-checked.
+    fn sub_slot(&mut self, base: usize, count: usize, dep: usize, sub: bool)
+        -> Result<usize, String> {
         let num = |v: Option<Value>| -> Result<i64, String> {
             match v {
                 Some(Value::Num(n)) => Ok(n / 100),
-                Some(Value::Str(_)) => Err("reference modification must be numeric".into()),
+                Some(Value::Str(_)) => Err("a subscript must be numeric".into()),
                 None => Err("stack underflow".into()),
             }
         };
-        let len = if has_len { Some(num(self.stack.pop())?) } else { None };
-        let start = num(self.stack.pop())?;
-        let slot = if sub {
+        Ok(if sub {
             let s = num(self.stack.pop())?;
             let bound = if dep == usize::MAX {
                 count as i64
@@ -410,7 +413,23 @@ impl<'a> VM<'a> {
             base + (s - 1) as usize
         } else {
             base
+        })
+    }
+
+    /// Where the bytes of a reference modification are: (offset, length),
+    /// from the operands LoadRef/StoreRef pop.
+    fn ref_bytes(&mut self, base: usize, count: usize, dep: usize, sub: bool, has_len: bool)
+        -> Result<(usize, usize), String> {
+        let num = |v: Option<Value>| -> Result<i64, String> {
+            match v {
+                Some(Value::Num(n)) => Ok(n / 100),
+                Some(Value::Str(_)) => Err("reference modification must be numeric".into()),
+                None => Err("stack underflow".into()),
+            }
         };
+        let len = if has_len { Some(num(self.stack.pop())?) } else { None };
+        let start = num(self.stack.pop())?;
+        let slot = self.sub_slot(base, count, dep, sub)?;
         let d = &self.comp.vars[slot];
         let size = d.size as i64;
         let len = len.unwrap_or(size - start + 1);
@@ -517,13 +536,13 @@ impl<'a> VM<'a> {
         if let Some(si) = d.sval {
             let target = &self.comp.strs[si];
             let got = match pv {
-                Value::Str(s) => s.trim_end().to_string(),
+                Value::Str(s) => trim_end(s).to_string(),
                 Value::Num(n) => {
                     let vd = &self.comp.vars[d.parent];
                     format_num(*n, vd.dec_digits, vd.int_digits)
                 }
             };
-            Ok(got.trim_end() == target.trim_end())
+            Ok(trim_end(&got) == trim_end(target))
         } else {
             match pv {
                 Value::Num(n) => Ok(*n >= d.lo && *n <= d.hi),
@@ -1076,6 +1095,49 @@ impl<'a> VM<'a> {
                         *b = b' ';
                     }
                 }
+                Ins::PushAddr { base, count, dep, sub, refmod, len } => {
+                    let off = if refmod {
+                        self.ref_bytes(base, count, dep, sub, len)?.0
+                    } else {
+                        let slot = self.sub_slot(base, count, dep, sub)?;
+                        self.comp.vars[slot].off
+                    };
+                    let addr = self.mem.as_mut_ptr() as usize + off;
+                    self.stack.push(Value::Num(addr as i64));
+                }
+                Ins::CCall { name, nargs, refs, wide } => {
+                    let mut a = [0i64; 8];
+                    for k in (0..nargs).rev() {
+                        a[k] = match self.stack.pop() {
+                            Some(Value::Num(n)) => {
+                                if refs & (1 << k) != 0 { n } else { n / 100 }
+                            }
+                            Some(Value::Str(_)) => {
+                                return Err(format!(
+                                    "CALL '{}': argument {} must be numeric",
+                                    self.comp.strs[name], k + 1));
+                            }
+                            None => return Err("stack underflow".into()),
+                        };
+                    }
+                    let f = match self.cfuns.get(&name) {
+                        Some(&f) => f,
+                        None => {
+                            let f = cfun::lookup(&self.comp.strs[name])?;
+                            self.cfuns.insert(name, f);
+                            f
+                        }
+                    };
+                    // a fork() must not copy half-written output
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        use std::io::Write;
+                        let _ = std::io::stdout().flush();
+                    }
+                    let r = unsafe { cfun::call(f, nargs, &a) };
+                    let r = if wide { r } else { r as i32 as i64 };
+                    self.stack.push(Value::Num(r.saturating_mul(100)));
+                }
                 Ins::DisplayPop => {
                     let v = self.stack.pop().ok_or("stack underflow")?;
                     match v {
@@ -1131,4 +1193,62 @@ fn find_sub(hay: &[char], needle: &[char]) -> Option<usize> {
         }
     }
     None
+}
+
+
+/// Calls of C functions: look a symbol up in the running process, and call
+/// it with 64-bit integer arguments, as the SysV x86-64 ABI passes them.
+mod cfun {
+    #[cfg(unix)]
+    pub fn lookup(name: &str) -> Result<usize, String> {
+        use std::ffi::CString;
+        unsafe extern "C" {
+            fn dlsym(handle: *mut u8, symbol: *const std::os::raw::c_char) -> *mut u8;
+        }
+        let c = CString::new(name).map_err(|_| format!("CALL '{}': bad name", name))?;
+        // RTLD_DEFAULT: search the program and the libraries it loaded
+        let p = unsafe { dlsym(std::ptr::null_mut(), c.as_ptr()) };
+        if p.is_null() {
+            Err(format!("CALL '{}': no such program in this file, and no C function of that name", name))
+        } else {
+            Ok(p as usize)
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub fn lookup(name: &str) -> Result<usize, String> {
+        Err(format!(
+            "CALL '{}': no such program in this file (calls of C functions work on Linux only)",
+            name
+        ))
+    }
+
+    /// # Safety
+    /// `f` must be a C function taking `nargs` integer or pointer
+    /// arguments, and every pointer among `a` must be valid for it.
+    pub unsafe fn call(f: usize, nargs: usize, a: &[i64; 8]) -> i64 {
+        type F0 = extern "C" fn() -> i64;
+        type F1 = extern "C" fn(i64) -> i64;
+        type F2 = extern "C" fn(i64, i64) -> i64;
+        type F3 = extern "C" fn(i64, i64, i64) -> i64;
+        type F4 = extern "C" fn(i64, i64, i64, i64) -> i64;
+        type F5 = extern "C" fn(i64, i64, i64, i64, i64) -> i64;
+        type F6 = extern "C" fn(i64, i64, i64, i64, i64, i64) -> i64;
+        type F7 = extern "C" fn(i64, i64, i64, i64, i64, i64, i64) -> i64;
+        type F8 = extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64) -> i64;
+        let p = f as *const ();
+        unsafe {
+            match nargs {
+                0 => std::mem::transmute::<*const (), F0>(p)(),
+                1 => std::mem::transmute::<*const (), F1>(p)(a[0]),
+                2 => std::mem::transmute::<*const (), F2>(p)(a[0], a[1]),
+                3 => std::mem::transmute::<*const (), F3>(p)(a[0], a[1], a[2]),
+                4 => std::mem::transmute::<*const (), F4>(p)(a[0], a[1], a[2], a[3]),
+                5 => std::mem::transmute::<*const (), F5>(p)(a[0], a[1], a[2], a[3], a[4]),
+                6 => std::mem::transmute::<*const (), F6>(p)(a[0], a[1], a[2], a[3], a[4], a[5]),
+                7 => std::mem::transmute::<*const (), F7>(p)(a[0], a[1], a[2], a[3], a[4], a[5], a[6]),
+                _ => std::mem::transmute::<*const (), F8>(p)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]),
+            }
+        }
+    }
 }

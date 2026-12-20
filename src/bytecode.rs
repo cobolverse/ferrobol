@@ -86,6 +86,16 @@ pub enum Ins {
     StoreRef { base: usize, count: usize, dep: usize, sub: bool, len: bool },
     /// Pop a value and DISPLAY it (no newline).
     DisplayPop,
+    /// Push the address of a slot's bytes, as a raw (unscaled) Num. With
+    /// `refmod` the stack holds what LoadRef takes and the address is that
+    /// of the slice; else with `sub` it holds the table subscript.
+    PushAddr { base: usize, count: usize, dep: usize, sub: bool, refmod: bool, len: bool },
+    /// Call the C function named by strs index `name` with `nargs` 64-bit
+    /// arguments popped off the stack (pushed first to last). Bit k of
+    /// `refs` set: argument k is a raw address from PushAddr; else it is a
+    /// scaled Num whose integer part is passed. Pushes the result as a Num;
+    /// unless `wide` the result is the low 32 bits, sign-extended (an int).
+    CCall { name: usize, nargs: usize, refs: u64, wide: bool },
     /// Static call to another program unit in the same file. `target` is
     /// the first instruction of the callee (resolved at link time); `binds`
     /// pair caller slots with the callee's LINKAGE slots, positionally.
@@ -450,6 +460,61 @@ impl CG {
 
     /// Push what LoadRef/StoreRef take: the subscript (when the item is
     /// subscripted), the start and the length (when given).
+    /// A CALL of a C function: push every argument, call, and store the
+    /// result in the RETURNING item, or in RETURN-CODE without one.
+    fn gen_ccall(
+        &mut self,
+        name: &str,
+        cargs: &[CArg],
+        returning: &Option<String>,
+    ) -> Result<(), String> {
+        if cargs.len() > 8 {
+            return Err(format!("CALL '{}': a C function takes at most 8 arguments here", name));
+        }
+        let mut refs = 0u64;
+        for (k, a) in cargs.iter().enumerate() {
+            match a {
+                CArg::Value(e) => self.gen_expr(e)?,
+                CArg::Ref { name: n, subs, refmod } => {
+                    refs |= 1 << k;
+                    match refmod {
+                        Some((start, len)) => {
+                            let (base, count, dep, sub, len) = self.gen_refmod(n, subs, start, len)?;
+                            self.emit(Ins::PushAddr { base, count, dep, sub, refmod: true, len });
+                        }
+                        None => match subs {
+                            Some(idxs) => {
+                                let (base, count, dep) = self.gen_subscript(n, idxs)?;
+                                self.emit(Ins::PushAddr { base, count, dep, sub: true, refmod: false, len: false });
+                            }
+                            None => {
+                                let base = self.var_id(n)?;
+                                self.emit(Ins::PushAddr { base, count: 1, dep: usize::MAX, sub: false, refmod: false, len: false });
+                            }
+                        },
+                    }
+                }
+                CArg::Bad(e) => return Err(format!("CALL '{}': argument {}: {}", name, k + 1, e)),
+            }
+        }
+        let dst = match returning {
+            Some(r) => self.var_id(r)?,
+            None => self.var_id("RETURN-CODE")?,
+        };
+        let d = &self.var_decls[dst];
+        if d.alnum {
+            return Err(format!("CALL '{}': RETURNING item {} must be numeric", name, d.name));
+        }
+        // an 8-byte binary item, or one with more than 9 digits, takes all
+        // 64 bits of the result; anything else takes the C int
+        let wide = returning.is_some() && (d.int_digits > 9 || (d.bin_bytes == 8));
+        let idx = self.strs.len();
+        self.strs.push(name.to_string());
+        self.emit(Ins::CCall { name: idx, nargs: cargs.len(), refs, wide });
+        self.emit_store(dst, false)?;
+        Ok(())
+    }
+
     fn gen_refmod(
         &mut self,
         name: &str,
@@ -1144,14 +1209,17 @@ impl CG {
                 }
             }
 
-            Stmt::Call { name, args, returning } => {
-                let tu = self
+            Stmt::Call { name, args, returning, cargs, unit_err } => {
+                let Some(tu) = self
                     .unit_ids
                     .iter()
                     .position(|id| id.eq_ignore_ascii_case(name))
-                    .ok_or_else(|| {
-                        format!("CALL '{}': no such program in this file", name)
-                    })?;
+                else {
+                    return self.gen_ccall(name, cargs, returning);
+                };
+                if let Some(e) = unit_err {
+                    return Err(format!("CALL '{}': {}", name, e));
+                }
                 let callee: Vec<usize> = self.unit_linkage[tu].clone();
                 let mut pairs: Vec<(String, bool)> =
                     args.iter().map(|(a, p)| (a.clone(), matches!(p, Pass::Ref))).collect();
@@ -1854,7 +1922,9 @@ fn ins_slots(i: &Ins, cond88: &[Cond88Def], byte_groups: &[ByteGroup]) -> Vec<us
     };
     match i {
         Ins::LoadVar(v) | Ins::StoreVar(v) | Ins::DisplayVar(v) => vec![*v],
-        Ins::LoadRef { base, count, dep, .. } | Ins::StoreRef { base, count, dep, .. } => {
+        Ins::LoadRef { base, count, dep, .. }
+        | Ins::StoreRef { base, count, dep, .. }
+        | Ins::PushAddr { base, count, dep, .. } => {
             let mut v: Vec<usize> = (*base..*base + *count).collect();
             if *dep != usize::MAX {
                 v.push(*dep);
@@ -1911,15 +1981,18 @@ fn native_blocker(
 ) -> Option<String> {
     for i in ins {
         if matches!(i, Ins::LoadRef { .. } | Ins::StoreRef { .. }) {
-            return Some("reference modification".to_string());
+            return Some("reference modification shares storage bytes with other items, which the native backend doesn't model yet".to_string());
+        }
+        if matches!(i, Ins::CCall { .. } | Ins::PushAddr { .. }) {
+            return Some("the native backend has no CALL of a C function yet".to_string());
         }
         for v in ins_slots(i, cond88, byte_groups) {
             let Some(d) = vars.get(v) else { continue };
             if d.group {
-                return Some(format!("the group item {}", d.name));
+                return Some(format!("the group item {} shares storage bytes with other items, which the native backend doesn't model yet", d.name));
             }
             if d.in_record_table {
-                return Some(format!("{}, in a table of records", d.name));
+                return Some(format!("{}, in a table of records, shares storage bytes with other items, which the native backend doesn't model yet", d.name));
             }
         }
     }
@@ -1992,6 +2065,12 @@ pub fn disasm(comp: &Compiled) {
                 "STOREREF {}{}(start{})", comp.vars[*base].name,
                 if *sub { "(sub)" } else { "" }, if *len { ":len" } else { "" }),
             Ins::DisplayPop => println!("DISPLAYPOP"),
+            Ins::PushAddr { base, sub, refmod, .. } => println!(
+                "PUSHADDR {}{}{}", comp.vars[*base].name,
+                if *sub { "(sub)" } else { "" }, if *refmod { "(refmod)" } else { "" }),
+            Ins::CCall { name, nargs, refs, wide } => println!(
+                "CCALL {} args={} refs={:#b}{}", comp.strs[*name], nargs, refs,
+                if *wide { " wide" } else { "" }),
             Ins::Add => println!("ADD"),
             Ins::Sub => println!("SUB"),
             Ins::Mul => println!("MUL"),

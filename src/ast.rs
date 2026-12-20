@@ -98,13 +98,35 @@ pub enum Stmt {
     /// — a static call to another program unit in the same source file.
     /// Each USING argument carries its passing mode; RETURNING is an extra
     /// by-reference argument bound to the callee's last LINKAGE parameter.
-    Call { name: String, args: Vec<(String, Pass)>, returning: Option<String> },
+    ///
+    /// When no unit of the file has that name, the CALL is a call of a C
+    /// function instead (`cargs`), as `cobc -fstatic-call` makes it.
+    /// `unit_err` says why `args` can't bind to a COBOL unit (an argument
+    /// that isn't a plain data name), if so.
+    Call {
+        name: String,
+        args: Vec<(String, Pass)>,
+        returning: Option<String>,
+        cargs: Vec<CArg>,
+        unit_err: Option<String>,
+    },
     // ---- file I/O ----
     Open { file: String, mode: FileMode },
     Write { record: String },
     /// `into` = None reads into the file's own record.
     Read { file: String, into: Option<String>, at_end: Vec<Stmt>, not_at_end: Vec<Stmt> },
     Close { file: String },
+}
+
+/// One argument of a call of a C function. Every argument travels as a
+/// 64-bit integer: BY VALUE the item's integer value, BY REFERENCE the
+/// address of its bytes (of the slice, when reference-modified).
+#[derive(Debug, Clone)]
+pub enum CArg {
+    Value(Expr),
+    Ref { name: String, subs: Option<Vec<Expr>>, refmod: Option<(Expr, Option<Expr>)> },
+    /// An argument a C call can't take, with the reason.
+    Bad(String),
 }
 
 /// Argument passing mode for CALL ... USING.

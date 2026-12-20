@@ -1303,16 +1303,59 @@ fn lower_stmt(st: &cf::Statement) -> R<Vec<Stmt>> {
                 _ => return err(pos, "CALL needs a program name"),
             };
             let mut args = Vec::new();
+            let mut cargs = Vec::new();
+            let mut unit_err = None;
             for a in using {
                 let pass = match a.mode {
                     cf::PassMode::Reference => Pass::Ref,
                     cf::PassMode::Content | cf::PassMode::Value => Pass::Content,
                 };
-                match &a.value {
-                    Some(cf::Operand::Ident { ident }) => {
-                        args.push((plain_name(ident)?.to_string(), pass))
+                let it = match &a.value {
+                    Some(v) => Some(item(v, pos)?),
+                    None => None,
+                };
+                cargs.push(match (a.mode, &it) {
+                    (cf::PassMode::Value, Some(Item::Num(n))) => CArg::Value(Expr::Num(*n)),
+                    (cf::PassMode::Value, Some(Item::Var(v))) => CArg::Value(Expr::Var(v.clone())),
+                    (cf::PassMode::Value, Some(Item::Sub(n, ix))) => CArg::Value(Expr::Subscript {
+                        name: n.clone(),
+                        indexes: ix.clone(),
+                    }),
+                    (cf::PassMode::Value, _) => {
+                        CArg::Bad("BY VALUE takes a number or a numeric item".into())
                     }
-                    _ => return err(pos, "CALL ... USING takes data names only"),
+                    (cf::PassMode::Reference, Some(Item::Var(v))) => CArg::Ref {
+                        name: v.clone(),
+                        subs: None,
+                        refmod: None,
+                    },
+                    (cf::PassMode::Reference, Some(Item::Sub(n, ix))) => CArg::Ref {
+                        name: n.clone(),
+                        subs: Some(ix.clone()),
+                        refmod: None,
+                    },
+                    (cf::PassMode::Reference, Some(Item::RefMod(r))) => CArg::Ref {
+                        name: r.name.clone(),
+                        subs: r.subs.clone(),
+                        refmod: Some((r.start.clone(), r.len.clone())),
+                    },
+                    (cf::PassMode::Reference, _) => CArg::Bad("BY REFERENCE takes a data item".into()),
+                    (cf::PassMode::Content, _) => {
+                        CArg::Bad("BY CONTENT is not supported for a C function".into())
+                    }
+                });
+                match &a.value {
+                    Some(cf::Operand::Ident { ident }) if ident.refmod.is_none() => {
+                        match plain_name(ident) {
+                            Ok(n) => args.push((n.to_string(), pass)),
+                            Err(_) => {
+                                unit_err.get_or_insert("CALL ... USING takes data names only".to_string());
+                            }
+                        }
+                    }
+                    _ => {
+                        unit_err.get_or_insert("CALL ... USING takes data names only".to_string());
+                    }
                 }
             }
             let returning = match returning {
@@ -1323,6 +1366,8 @@ fn lower_stmt(st: &cf::Statement) -> R<Vec<Stmt>> {
                 name,
                 args,
                 returning,
+                cargs,
+                unit_err,
             })
         }
         cf::Stmt::Stop { kind } => match kind {

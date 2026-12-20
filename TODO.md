@@ -86,9 +86,23 @@
   arithmetic on either side of a comparison (Cond::CmpExpr). Test
   condset.cbl, output matches cobol2rust.
 
+- CALL of C functions on the VM (Linux): an unknown CALL name is looked
+  up with dlsym(RTLD_DEFAULT); Ins::PushAddr pushes an item's (or a
+  slice's) address, Ins::CCall pops up to 8 i64 arguments and pushes the
+  result (C int unless the RETURNING item is 8 bytes / >9 digits).
+  stdout is flushed before each call so fork() copies no pending output.
+  Native refuses these programs. linux/ccall.cbl (matches cobol2rust
+  --static-call), scripts/run_linux_tests.sh, CI job linux-vm.
+- Fixed: VM string compares trimmed every trailing whitespace character
+  (Rust trim_end), so " " = X"0A" was true; now only spaces, as native's
+  rt_trim_len does. Test trailws.cbl.
+
 ## Next ideas (pick one)
 - Native backend on the byte array (lift NAME.vmonly).
 - OCCURS DEPENDING ON inside a table of records.
+- BINARY-DOUBLE displays 16 digits (the scaled-i64 model's limit);
+  GnuCOBOL shows 20.
+- A Linux native backend (ELF), with C calls.
 - REDEFINES on OCCURS tables (needs per-element alias propagation).
 - SET with multiple targets (`SET a, b TO n`) and POINTER usage.
 - Chained byte-level REDEFINES (A REDEFINES B REDEFINES C) — pairs are
