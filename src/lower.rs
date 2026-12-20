@@ -226,10 +226,10 @@ fn plain_item(
         cond88: None,
         occurs: Vec::new(),
         odo: None,
+        any_length: false,
         redefines: None,
         comp3: false,
         signed: false,
-        any_length: false,
     }
 }
 
@@ -399,10 +399,10 @@ fn lower_data(it: &cf::DataItem, out: &mut Vec<DataItem>, index_names: &mut Vec<
     let mut d = plain_item(&name, it.level, alnum, int_digits, dec_digits, value);
     d.occurs = occurs;
     d.odo = odo;
+    d.any_length = any_length;
     d.redefines = it.redefines.clone();
     d.comp3 = comp3;
     d.signed = signed;
-    d.any_length = any_length;
     out.push(d);
     for c in &it.children {
         lower_data(c, out, index_names)?;

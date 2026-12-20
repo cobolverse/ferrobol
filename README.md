@@ -151,10 +151,7 @@ rejected at compile time.
   matches the file name (else the first unit); uncalled units are
   eliminated as dead code. `GOBACK` inside a called unit returns to
   its caller; `STOP RUN` always ends the run. Arity and
-  numeric/alphanumeric mismatches are compile errors. A LINKAGE item
-  `PIC X ANY LENGTH` takes the length of its argument; since calls are
-  linked statically, every call must pass the same length (a compile
-  error otherwise), and a parameter no call reaches is one character.
+  numeric/alphanumeric mismatches are compile errors.
 - File I/O: `OPEN INPUT f`, `OPEN OUTPUT f`, `WRITE rec`,
   `READ f [INTO rec] [AT END ...] [NOT AT END ...] [END-READ]` (without
   `INTO` the record is read into the FD's own record; each `AT END`
@@ -185,6 +182,10 @@ folded so its runtime check is preserved.
 
 - Decimals are exact: `VALUE 37.50` * `VALUE 25.00` = `937.50`, no
   floating-point rounding. Division by zero is a runtime error.
+- A LINKAGE item `PIC X ANY LENGTH` takes the length of its CALL
+  argument. Calls are linked statically, so that length is fixed at
+  compile time: every call must pass the same length (a compile error
+  otherwise), and a parameter no call reaches is one character.
 - `PERFORM para` pushes a return address; the paragraph's final `Ret`
   pops it (or halts/falls through when the call stack is empty), which
   mirrors COBOL's fall-through paragraph behavior.

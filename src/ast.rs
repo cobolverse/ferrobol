@@ -203,10 +203,10 @@ pub struct DataItem {
     pub cond88: Option<Cond88Spec>, // set when level == 88
     pub occurs: Vec<i32>, // OCCURS dimensions (empty = plain item; several = nested table)
     pub odo: Option<String>, // DEPENDING ON var name (None = fixed-length table)
+    pub any_length: bool, // LINKAGE `PIC X ANY LENGTH`: sized by its callers' arguments
     pub redefines: Option<String>, // REDEFINES <name>: this item overlays that one
     pub comp3: bool, // USAGE COMP-3 / PACKED-DECIMAL: packed-decimal storage bytes (true nibble packing when overlaid by a REDEFINES X-field)
     pub signed: bool, // PIC carried a leading S: negative values get true storage sign (overpunch / D nibble)
-    pub any_length: bool, // LINKAGE `PIC X ANY LENGTH`: sized by its callers' arguments
 }
 
 #[derive(Debug)]
