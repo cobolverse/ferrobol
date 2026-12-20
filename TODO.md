@@ -113,6 +113,15 @@
   ('A' is 1, not 0). The coffee pot runs native: 437/437, answers match.
   NAME.vmonly is no longer used by any test.
 
+- Native speed (coffee pot, one CPU, pipelined: 126k -> 380k responses/s):
+  Cranelift opt_level=speed; one-byte compares inline, and a slice with a
+  literal length gets a static length (LoadRef after PushNum); binary items
+  with no decimals load as unscaled whole numbers (StTy::Int) that
+  Add/Sub/Mul, Cmp, jumps, subscripts, slices, C-call arguments and stores
+  use without the x100 scaling (pop() still scales for everything else).
+  FERROBOL_SRCMAP=file writes cobol_main's code ranges per bytecode
+  instruction, to map a profiler's addresses back (see working notes).
+
 ## Next ideas (pick one)
 - OCCURS DEPENDING ON inside a table of records.
 - BINARY-DOUBLE displays 16 digits (the scaled-i64 model's limit);

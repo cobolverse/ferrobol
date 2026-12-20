@@ -112,7 +112,12 @@ pub const LINUX: bool = cfg!(target_os = "linux");
 /// Stack type tag for lowering the value stack.
 #[derive(Clone, Copy)]
 enum StTy {
+    /// a number, scaled by 100
     Num,
+    /// a whole number, not scaled: what a binary item with no decimal
+    /// places loads as. pop() scales it; pop_raw() leaves it for the
+    /// consumers that can use it as it is.
+    Int,
     /// text at an address, `n` bytes long
     Str(usize),
     /// text whose length is only known at run time (reference
@@ -230,9 +235,17 @@ fn elem_stride(vars: &[VarSlot], base: usize, count: usize) -> i64 {
 /// into an alphanumeric item, or fitted to the PICTURE and encoded in the
 /// numeric item's USAGE; text into a numeric item is a numeric conversion.
 fn store_item(cx: &Cx, sl: &VarSlot, dst: ir::Value, val: ir::Value, sty: StTy) {
+    let (val, sty) = match sty {
+        StTy::Int if is_int_slot(sl) => {
+            st_word(cx, sl, dst, val);
+            return;
+        }
+        StTy::Int => (cx.imul(val, cx.c(100)), StTy::Num),
+        other => (val, other),
+    };
     if sl.alnum {
         match sty {
-            StTy::Num => {
+            StTy::Num | StTy::Int => {
                 cx.call("rt_format_num",
                     &[dst, val, cx.c(sl.dec as i64), cx.c(sl.int as i64), cx.c(sl.len as i64)]);
             }
@@ -255,7 +268,7 @@ fn store_item(cx: &Cx, sl: &VarSlot, dst: ir::Value, val: ir::Value, sty: StTy) 
         }
     } else {
         let x = match sty {
-            StTy::Num => val,
+            StTy::Num | StTy::Int => val,
             StTy::Str(_) | StTy::Dyn(_) => cx.call("rt_parse_num", &[val, cx.str_len(sty)]).unwrap(),
         };
         let x = fit_num(cx, x, sl.int, sl.dec);
@@ -274,8 +287,7 @@ fn elem_at(cx: &mut Cx, vars: &[VarSlot], strs: &[(u32, usize)], base: usize, co
     if !sub {
         return a0;
     }
-    let (sv, _) = cx.pop();
-    let s = cx.sdiv(sv, cx.c(100));
+    let s = cx.pop_int();
     let bound = if dep == usize::MAX {
         cx.c(count as i64)
     } else {
@@ -300,9 +312,8 @@ fn elem_at(cx: &mut Cx, vars: &[VarSlot], strs: &[(u32, usize)], base: usize, co
 #[allow(clippy::too_many_arguments)]
 fn refmod_at(cx: &mut Cx, vars: &[VarSlot], strs: &[(u32, usize)], base: usize, count: usize,
              dep: usize, sub: bool, has_len: bool, line: i64) -> (ir::Value, ir::Value) {
-    let len = if has_len { let (l, _) = cx.pop(); Some(cx.sdiv(l, cx.c(100))) } else { None };
-    let (st, _) = cx.pop();
-    let start = cx.sdiv(st, cx.c(100));
+    let len = if has_len { Some(cx.pop_int()) } else { None };
+    let start = cx.pop_int();
     let a = elem_at(cx, vars, strs, base, count, dep, sub, line);
     let size = cx.c(vars[base].len as i64);
     let n = match len {
@@ -337,6 +348,58 @@ fn copy_slot(cx: &Cx, vars: &[VarSlot], from: usize, to: usize) {
     } else {
         let v = ld_num(cx, fs, a);
         store_item(cx, &vars[to], d, v, StTy::Num);
+    }
+}
+
+
+/// A binary item with no decimal places: it loads as an unscaled whole
+/// number (StTy::Int).
+fn is_int_slot(sl: &VarSlot) -> bool {
+    use crate::ast::Usage;
+    !sl.alnum && sl.dec == 0 && matches!(sl.usage, Usage::BinNative | Usage::BinBig)
+}
+
+/// The raw machine word of binary item `sl` at `a`, sign- or zero-extended.
+fn ld_word(cx: &Cx, sl: &VarSlot, a: ir::Value) -> ir::Value {
+    use crate::ast::Usage;
+    let ty = bin_ty(sl.len);
+    let mut v = cx.ldt(ty, a);
+    if sl.usage == Usage::BinBig && ty != I8 {
+        v = cx.bswap(v);
+    }
+    if ty != I64 {
+        v = if sl.signed { cx.sext(v) } else { cx.uext(v) };
+    }
+    v
+}
+
+/// Store whole number `x` into binary item `sl` (no decimal places) at
+/// `a`, cut to its PICTURE's digits as fit_num cuts a scaled value.
+fn st_word(cx: &Cx, sl: &VarSlot, a: ir::Value, x: ir::Value) {
+    use crate::ast::Usage;
+    let mut x = x;
+    if (0..=16).contains(&sl.int) {
+        x = cx.srem(x, cx.c(10i64.pow(sl.int as u32)));
+    }
+    let ty = bin_ty(sl.len);
+    if ty != I64 {
+        x = cx.ireduce(ty, x);
+    }
+    if sl.usage == Usage::BinBig && ty != I8 {
+        x = cx.bswap(x);
+    }
+    cx.stt(x, a);
+}
+
+/// Push the value of numeric item `sl` at `a`: a whole number unscaled
+/// when the item is binary with no decimals, else scaled by 100.
+fn push_item_num(cx: &mut Cx, sl: &VarSlot, a: ir::Value) {
+    if is_int_slot(sl) {
+        let x = ld_word(cx, sl, a);
+        cx.push_int(x);
+    } else {
+        let x = ld_num(cx, sl, a);
+        cx.push_num(x);
     }
 }
 
@@ -472,12 +535,32 @@ impl<'a> Cx<'a> {
         match ty {
             StTy::Str(n) => self.c(n as i64),
             StTy::Dyn(lv) => self.uvar(lv),
-            StTy::Num => self.c(0),
+            StTy::Num | StTy::Int => self.c(0),
         }
     }
+    /// Pop a value; a whole number comes back scaled by 100, as Num.
     fn pop(&mut self) -> (ir::Value, StTy) {
+        match self.pop_raw() {
+            (v, StTy::Int) => (self.imul(v, self.c(100)), StTy::Num),
+            other => other,
+        }
+    }
+    /// Pop a value as it was pushed, StTy::Int included.
+    fn pop_raw(&mut self) -> (ir::Value, StTy) {
         let (var, ty) = self.stack.pop().expect("stack underflow");
         (self.fb.borrow_mut().use_var(var), ty)
+    }
+    /// Pop a number's integer part (a subscript, a slice's start or length).
+    fn pop_int(&mut self) -> ir::Value {
+        match self.pop_raw() {
+            (v, StTy::Int) => v,
+            (v, _) => self.sdiv(v, self.c(100)),
+        }
+    }
+    /// Push a whole number, unscaled.
+    fn push_int(&mut self, v: ir::Value) {
+        self.push_num(v);
+        if let Some(e) = self.stack.last_mut() { e.1 = StTy::Int; }
     }
     /// Dispatch on a runtime value to one of the pre-created blocks
     /// (jump table; used for the shadow-callstack `Ret`).
@@ -544,6 +627,23 @@ impl Nat {
         if dump { println!("{}", ctx.func); }
         self.module.define_function(fid, &mut ctx)
             .map_err(|e| format!("{}: {:?}", name, e))?;
+        // FERROBOL_SRCMAP=file: write "start end instruction" code ranges of
+        // cobol_main, to map a profiler's addresses back to the bytecode
+        if name == "cobol_main" {
+            if let Ok(path) = std::env::var("FERROBOL_SRCMAP") {
+                if let Some(cc) = ctx.compiled_code() {
+                    let mut out = String::new();
+                    let base = ctx.func.params.base_srcloc();
+                    for r in cc.buffer.get_srclocs_sorted() {
+                        let l = if r.loc.is_rel() { r.loc.as_rel().expand(base) } else { r.loc.as_abs() };
+                        if !l.is_default() {
+                            out.push_str(&format!("{} {} {}\n", r.start, r.end, l.bits() - 1));
+                        }
+                    }
+                    let _ = std::fs::write(path, out);
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -1438,7 +1538,12 @@ impl Nat {
         // ---- module ----
         let isa = isa::lookup(Triple::host())
             .map_err(|e| format!("isa lookup: {}", e))?
-            .finish(settings::Flags::new(settings::builder()))
+            .finish(settings::Flags::new({
+                use settings::Configurable;
+                let mut b = settings::builder();
+                b.set("opt_level", "speed").expect("opt_level");
+                b
+            }))
             .map_err(|e| format!("isa finish: {}", e))?;
         let mut module = ObjectModule::new(
             ObjectBuilder::new(isa, "ferrobol", default_libcall_names())
@@ -2415,11 +2520,19 @@ impl Nat {
                 cx.br(tgt[0]);
                 for (i, ins) in comp.ins.iter().enumerate() {
                     cx.at(tgt[i]);
+                    // tag the machine code with its bytecode instruction, for
+                    // FERROBOL_SRCMAP (profiling)
+                    cx.fb.borrow_mut().set_srcloc(ir::SourceLoc::new(i as u32 + 1));
                     let next = tgt[i + 1];
                     match ins {
                         Ins::PushNum(v) => {
-                            let x = cx.c(*v);
-                            cx.push_num(x);
+                            if v % 100 == 0 {
+                                let x = cx.c(*v / 100);
+                                cx.push_int(x);
+                            } else {
+                                let x = cx.c(*v);
+                                cx.push_num(x);
+                            }
                             cx.br(next);
                         }
                         Ins::PushStr(k) => {
@@ -2434,13 +2547,12 @@ impl Nat {
                             if sl.alnum {
                                 cx.push_str(a, sl.len);
                             } else {
-                                let x = ld_num(&cx, sl, a);
-                                cx.push_num(x);
+                                push_item_num(cx, sl, a);
                             }
                             cx.br(next);
                         }
                         Ins::StoreVar(v) => {
-                            let (val, sty) = cx.pop();
+                            let (val, sty) = cx.pop_raw();
                             let sl = &vars[*v];
                             let dst = cx.iadd(cx.sym("vars"), cx.c(sl.off as i64));
                             store_item(&cx, sl, dst, val, sty);
@@ -2448,14 +2560,13 @@ impl Nat {
                         }
                         Ins::LoadVarS(base, count, dep) | Ins::StoreVarS(base, count, dep) => {
                             // stack: [value,] index; the index was pushed last
-                            let (sv, _) = cx.pop();
+                            // subscript is 1-based
+                            let sub = cx.pop_int();
                             let stored = if matches!(ins, Ins::StoreVarS(..)) {
-                                Some(cx.pop())
+                                Some(cx.pop_raw())
                             } else {
                                 None
                             };
-                            // subscript is 1-based, arrives scaled ×100
-                            let sub = cx.sdiv(sv, cx.c(100));
                             // bounds check: 1..=count
                             let lo = cx.icmp(IntCC::SignedLessThan, sub, cx.c(1));
                             let bound = if *dep == usize::MAX {
@@ -2487,11 +2598,26 @@ impl Nat {
                                     if sl.alnum {
                                         cx.push_str(a, sl.len);
                                     } else {
-                                        let x = ld_num(&cx, sl, a);
-                                        cx.push_num(x);
+                                        push_item_num(cx, sl, a);
                                     }
                                 }
                             }
+                            cx.br(next);
+                        }
+                        Ins::Add | Ins::Sub | Ins::Mul
+                            if matches!(cx.stack.len().checked_sub(2)
+                                            .and_then(|k| cx.stack.get(k..)),
+                                        Some([(_, StTy::Int), (_, StTy::Int)])) =>
+                        {
+                            // whole numbers stay whole: no scaling at all
+                            let (b, _) = cx.pop_raw();
+                            let (a, _) = cx.pop_raw();
+                            let r = match ins {
+                                Ins::Add => cx.iadd(a, b),
+                                Ins::Sub => cx.isub(a, b),
+                                _ => cx.imul(a, b),
+                            };
+                            cx.push_int(r);
                             cx.br(next);
                         }
                         Ins::Add | Ins::Sub | Ins::Mul | Ins::Div => {
@@ -2528,8 +2654,15 @@ impl Nat {
                             if !matches!(ins, Ins::Div) { cx.br(next); }
                         }
                         Ins::Cmp(op) => {
-                            let (b, tb) = cx.pop();
-                            let (a, ta) = cx.pop();
+                            let (b, tb) = cx.pop_raw();
+                            let (a, ta) = cx.pop_raw();
+                            // a whole number against a scaled one: scale it
+                            let (a, ta, b, tb) = match (ta, tb) {
+                                (StTy::Int, StTy::Int) => (a, StTy::Num, b, StTy::Num),
+                                (StTy::Int, _) => (cx.imul(a, cx.c(100)), StTy::Num, b, tb),
+                                (_, StTy::Int) => (a, ta, cx.imul(b, cx.c(100)), StTy::Num),
+                                _ => (a, ta, b, tb),
+                            };
                             let flag = match (ta, tb) {
                                 (StTy::Num, StTy::Num) => {
                                     let cc = match op {
@@ -2541,6 +2674,31 @@ impl Nat {
                                         CmpOp::Ge => IntCC::SignedGreaterThanOrEqual,
                                     };
                                     cx.icmp(cc, a, b)
+                                }
+                                (StTy::Str(1), StTy::Str(1)) => {
+                                    // one byte each: compare them inline
+                                    let x = cx.ldb(a);
+                                    let y = cx.ldb(b);
+                                    let cc = match op {
+                                        CmpOp::Eq => IntCC::Equal,
+                                        CmpOp::Ne => IntCC::NotEqual,
+                                        CmpOp::Lt => IntCC::UnsignedLessThan,
+                                        CmpOp::Le => IntCC::UnsignedLessThanOrEqual,
+                                        CmpOp::Gt => IntCC::UnsignedGreaterThan,
+                                        CmpOp::Ge => IntCC::UnsignedGreaterThanOrEqual,
+                                    };
+                                    cx.icmp(cc, x, y)
+                                }
+                                (StTy::Str(la), StTy::Str(lb))
+                                    if la == lb && matches!(la, 2 | 4 | 8)
+                                        && matches!(op, CmpOp::Eq | CmpOp::Ne) =>
+                                {
+                                    // equal short lengths: one machine-word compare
+                                    let ty = bin_ty(la);
+                                    let x = cx.ldt(ty, a);
+                                    let y = cx.ldt(ty, b);
+                                    let cc = if matches!(op, CmpOp::Eq) { IntCC::Equal } else { IntCC::NotEqual };
+                                    cx.icmp(cc, x, y)
                                 }
                                 (StTy::Str(_) | StTy::Dyn(_), StTy::Str(_) | StTy::Dyn(_)) => {
                                     let (la, lb) = (cx.str_len(ta), cx.str_len(tb));
@@ -2575,12 +2733,12 @@ impl Nat {
                             cx.br(tgt[*t]);
                         }
                         Ins::JmpT(t) => {
-                            let (v, _) = cx.pop();
+                            let (v, _) = cx.pop_raw();
                             let nz = cx.icmp(IntCC::NotEqual, v, cx.c(0));
                             cx.brif(nz, tgt[*t], next);
                         }
                         Ins::JmpF(t) => {
-                            let (v, _) = cx.pop();
+                            let (v, _) = cx.pop_raw();
                             let z = cx.icmp(IntCC::Equal, v, cx.c(0));
                             cx.brif(z, tgt[*t], next);
                         }
@@ -2605,7 +2763,7 @@ impl Nat {
                                     cx.push_num(cx.imul(n, cx.c(100)));
                                     cx.br(next);
                                 }
-                                StTy::Num => {
+                                StTy::Num | StTy::Int => {
                                     // type error at runtime: exit(1), same
                                     // pattern as division by zero
                                     cx.call("rt_err",
@@ -2626,7 +2784,7 @@ impl Nat {
                                     cx.push_num(x);
                                     cx.br(next);
                                 }
-                                StTy::Num => {
+                                StTy::Num | StTy::Int => {
                                     cx.push_num(v);
                                     cx.br(next);
                                 }
@@ -2635,7 +2793,7 @@ impl Nat {
                         Ins::FnInt => {
                             let (a, ty) = cx.pop();
                             match ty {
-                                StTy::Num => {
+                                StTy::Num | StTy::Int => {
                                     let q = cx.imul(cx.sdiv(a, cx.c(100)), cx.c(100));
                                     cx.push_num(q);
                                     cx.br(next);
@@ -2792,9 +2950,20 @@ impl Nat {
                         }
                         Ins::LoadRef { base, count, dep, sub, len } => {
                             let line = comp.lines.get(i).copied().unwrap_or(0) as i64;
+                            // a literal length (the PushNum just before, in
+                            // the same block) gives the slice a static length,
+                            // so compares and moves of it can be inlined
+                            let klen = match comp.ins.get(i.wrapping_sub(1)) {
+                                Some(Ins::PushNum(k)) if *len && i > 0 && !forced[i]
+                                    && *k > 0 && k % 100 == 0 => Some((k / 100) as usize),
+                                _ => None,
+                            };
                             let (a, n) = refmod_at(cx, &vars, &strs, *base, *count, *dep,
                                                    *sub, *len, line);
-                            cx.push_dyn(a, n);
+                            match klen {
+                                Some(k) => cx.push_str(a, k),
+                                None => cx.push_dyn(a, n),
+                            }
                             cx.br(next);
                         }
                         Ins::StoreRef { base, count, dep, sub, len } => {
@@ -2804,7 +2973,7 @@ impl Nat {
                             let (val, sty) = cx.pop();
                             // a number goes in as its digits, as on the VM
                             let (src, slen) = match sty {
-                                StTy::Num => {
+                                StTy::Num | StTy::Int => {
                                     let w = cx.call("rt_format_num",
                                         &[cx.sym("tmpbuf"), val, cx.c(0), cx.c(0), cx.c(200)]).unwrap();
                                     (cx.sym("tmpbuf"), w)
@@ -2819,7 +2988,7 @@ impl Nat {
                         Ins::DisplayPop => {
                             let (val, sty) = cx.pop();
                             match sty {
-                                StTy::Num => {
+                                StTy::Num | StTy::Int => {
                                     let w = cx.call("rt_format_num",
                                         &[cx.sym("tmpbuf"), val, cx.c(0), cx.c(0), cx.c(200)]).unwrap();
                                     cx.call("rt_print_bytes", &[cx.sym("tmpbuf"), w]);
@@ -2844,8 +3013,11 @@ impl Nat {
                         Ins::CCall { name, nargs, refs, wide } => {
                             let mut args = Vec::new();
                             for k in (0..*nargs).rev() {
-                                let (v, _) = cx.pop();
-                                args.push(if refs & (1 << k) != 0 { v } else { cx.sdiv(v, cx.c(100)) });
+                                args.push(if refs & (1 << k) != 0 {
+                                    cx.pop_raw().0
+                                } else {
+                                    cx.pop_int()
+                                });
                             }
                             args.reverse();
                             // the C function's output may interleave with ours
@@ -2854,7 +3026,7 @@ impl Nat {
                             let fname = format!("c:{}", comp.strs[*name]);
                             let r = cx.call(&fname, &args).unwrap();
                             let r = if *wide { r } else { cx.sext(cx.ireduce(I32, r)) };
-                            cx.push_num(cx.imul(r, cx.c(100)));
+                            cx.push_int(r);
                             cx.br(next);
                         }
                         Ins::Halt => {
