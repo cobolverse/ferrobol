@@ -1,1 +1,7 @@
 compiled CALLTEST (14 data items, 5 paragraphs, 5 programs, 46 instructions)
+C1=-0010
+A=-0005
+C2=-0010
+K=0106
+C3=-0010
+U=HELLO     
