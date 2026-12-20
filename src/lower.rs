@@ -324,14 +324,19 @@ fn lower_data(it: &cf::DataItem, out: &mut Vec<DataItem>, index_names: &mut Vec<
         }
     };
 
-    // BINARY-CHAR/SHORT/LONG carry their size in the USAGE, not a PICTURE
+    // BINARY-CHAR/SHORT/LONG/DOUBLE carry their size in the USAGE, not a PICTURE
     let mut sized_by_usage = false;
     if let (None, Some(cf::Usage::FixedBinary { word, signed: sg })) = (&it.picture, &it.usage) {
-        int_digits = match word.as_str() {
-            "BINARY-CHAR" => 3,
-            "BINARY-SHORT" => 5,
-            "BINARY-LONG" => 10,
-            w => return err(it.pos, format!("USAGE {} of {} is not supported", w, name)),
+        // digits: enough for the type's range (2^63-1 has 19, 2^64-1 has
+        // 20). Values are i64 scaled by 100, so a 64-bit item holds up to
+        // about 9.2e16 here (README, Limits).
+        int_digits = match (word.as_str(), *sg) {
+            ("BINARY-CHAR", _) => 3,
+            ("BINARY-SHORT" | "SIGNED-SHORT" | "UNSIGNED-SHORT", _) => 5,
+            ("BINARY-LONG" | "SIGNED-INT" | "UNSIGNED-INT", _) => 10,
+            ("BINARY-DOUBLE" | "BINARY-C-LONG" | "SIGNED-LONG", true) => 19,
+            ("BINARY-DOUBLE" | "BINARY-C-LONG" | "UNSIGNED-LONG", _) => 20,
+            (w, _) => return err(it.pos, format!("USAGE {} of {} is not supported", w, name)),
         };
         signed = *sg;
         sized_by_usage = true;
