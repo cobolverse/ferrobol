@@ -64,3 +64,7 @@ jobs:
         run: bash scripts/run_tests.sh
       - name: VM suite and C calls
         run: bash scripts/run_linux_tests.sh
+      - name: WebAssembly backend (needs the runner's Node)
+        run: |
+          bash scripts/run_wasm_tests.sh
+          node --test wasm/host.test.mjs

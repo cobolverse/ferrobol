@@ -1,0 +1,4 @@
+compiled READBARE (2 data items, 1 paragraphs, 26 instructions)
+GOT ONE       
+GOT TWO       
+STATUS 10

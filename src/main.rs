@@ -2,8 +2,9 @@
 //
 //   ferrobol prog.cbl          compile and run (VM backend)
 //   ferrobol prog.cbl --asm    compile and disassemble the bytecode
+//   ferrobol prog.cbl --wasm   compile to prog.wasm
 //
-// Modules: cobfront (parser crate) -> lower (AST) -> bytecode (CG) -> vm | native (Cranelift).
+// Modules: cobfront (parser crate) -> lower (AST) -> bytecode (CG) -> vm | native (Cranelift) | wasm.
 
 use std::env;
 use std::path::Path;
@@ -18,17 +19,19 @@ fn main() {
     let mut src_path = None;
     let mut asm = false;
     let mut native = false;
+    let mut wasm = false;
     let mut no_run = false;
     for a in &args {
         match a.as_str() {
             "--asm" | "-asm" => asm = true,
             "--native" | "-native" => native = true,
+            "--wasm" | "-wasm" => wasm = true,
             "--no-run" | "-no-run" => no_run = true,
             _ => src_path = Some(a.clone()),
         }
     }
     let Some(path) = src_path else {
-        eprintln!("usage: ferrobol <file.cbl> [--asm] [--native] [--no-run]");
+        eprintln!("usage: ferrobol <file.cbl> [--asm] [--native] [--wasm] [--no-run]");
         std::process::exit(2);
     };
     // cobfront reads the file, expands COPY books (next to it, then in its
@@ -82,6 +85,20 @@ fn main() {
 
     if asm {
         disasm(&comp);
+        return;
+    }
+
+    if wasm {
+        let out = Path::new(&path).with_extension("wasm");
+        let done = ferrobol::wasm::build(&comp)
+            .and_then(|m| std::fs::write(&out, &m).map(|()| m.len()).map_err(|e| e.to_string()));
+        match done {
+            Ok(n) => eprintln!("wasm: {} ({} bytes)", out.display(), n),
+            Err(e) => {
+                eprintln!("wasm build error: {}", e);
+                std::process::exit(1);
+            }
+        }
         return;
     }
 

@@ -5,7 +5,7 @@
 **🌐 Live site:** [cobolverse.github.io/ferrobol](https://cobolverse.github.io/ferrobol/)
 — features, demo output & benchmarks
 
-A compiler for a practical subset of COBOL. It has **two backends**:
+A compiler for a practical subset of COBOL. It has **three backends**:
 
 ```
 source (.cbl) -> cobfront (source formats, COPY/REPLACE, parser)
@@ -13,6 +13,7 @@ source (.cbl) -> cobfront (source formats, COPY/REPLACE, parser)
               -> codegen (stack bytecode)
                   |-> built-in VM runtime            (ferrobol prog.cbl)
                   |-> Cranelift IR -> COFF -> .exe   (ferrobol prog.cbl --native)
+                  |-> WebAssembly module -> .wasm    (ferrobol prog.cbl --wasm)
 ```
 
 The front end is [cobfront](https://github.com/cobolverse/cobfront), the
@@ -31,6 +32,7 @@ newer cobfront, change `rev` and run `cargo update -p cobfront`.
 ferrobol prog.cbl             # compile to bytecode and run on the VM
 ferrobol prog.cbl --asm       # compile and disassemble the bytecode
 ferrobol prog.cbl --native    # compile to a native x64 .exe and run it
+ferrobol prog.cbl --wasm      # compile to a small WebAssembly module, prog.wasm
 ```
 
 `--native` writes `<prog>.obj` and `<prog>.exe` next to the source and
@@ -47,17 +49,61 @@ ReadFile, CloseHandle, ExitProcess) become small local functions over
 `write`, `read`, `open`/`creat`, `close` and `exit`, and a `main` runs the
 program. `scripts/run_tests.sh` runs both backends on Linux as on Windows.
 
+## WebAssembly
+
+`--wasm` compiles a program to one self-contained module, with neither the
+compiler nor the VM inside: hello world is 318 bytes, `demo.cbl` 1,261, and
+the largest program in the test suite about 2.6 KB. In a page:
+
+```html
+<script type="module">
+  import { runCobol } from './cobol-wasm.js';   // docs/cobol-wasm.js
+  const { exitCode } = await runCobol(fetch('prog.wasm'), {
+    stdout: text => document.body.append(text),
+  });
+</script>
+```
+
+- **WASI:** the module is a WASI preview 1 command that imports only what it
+  uses (hello world: `fd_write`), so `wasmtime prog.wasm` works too. For
+  files, give the runtime a directory (`wasmtime --dir . prog.wasm`);
+  `cobol-wasm.js` keeps files in memory, in the `files` Map it takes and
+  returns.
+- **Calling JavaScript:** a `CALL` that no program unit answers imports the
+  function of that name from the `env` module. `runCobol(module, { functions:
+  { multiply: (a, b) => a * b } })` supplies it. `BY VALUE` passes a 32-bit
+  integer, `BY REFERENCE` the address of the item's bytes in the module's
+  memory; the result is a 32-bit integer, or a `BigInt` when `RETURNING` an
+  8-byte item. A misspelled program name is therefore reported when the module
+  is loaded, not when it is compiled.
+- **How it's built** (`src/wasm/`): each `PERFORM`ed paragraph and `CALL`ed
+  unit becomes a WebAssembly function, with its jumps nested into blocks and
+  loops (`flow.rs`). Numbers whose bytes nothing else can see live in
+  WebAssembly globals instead of being decoded from their digits each time.
+  The run-time routines are WebAssembly text (`rt.wat`), assembled by
+  ferrobol itself (`asm.rs`) and linked in only when used, so there are no
+  tools or crates to install and the playground can compile to `.wasm` too.
+- Output is the VM's, byte for byte, with one exception: bytes that aren't
+  ASCII, such as `HIGH-VALUE`, are written as they are (as the native back
+  end and GnuCOBOL do), where the VM writes them as UTF-8.
+
+`scripts/run_wasm_tests.sh` checks every program of the suite against the
+VM's reference, under `cobol-wasm.js` and under Node's WASI;
+`node --test wasm/host.test.mjs` checks what only a host can show.
+
 ## Browser playground
 
 The library also compiles to `wasm32-unknown-unknown` and runs entirely
 client-side: open **docs/playground.html** (live on the GitHub Pages site)
 to write and run COBOL in the browser — no server, no install. The wasm
-build exposes three C functions (`fb_compile`, `fb_run`, `fb_free`) that
-the page drives over raw pointers; `cargo test` covers the same API on the
-host (`tests/browser_api.rs`). File I/O and COPY are unavailable in the
-browser build, and the first program unit is the entry. Rebuild the
-artifact with `scripts/build_playground_wasm.sh`; CI warns when the
-committed `docs/ferrobol.wasm` drifts from a fresh build.
+build exposes a few C functions (`fb_compile`, `fb_run`, `fb_wasm`,
+`fb_free`, ...) that the page drives over raw pointers; its **Compile to
+.wasm** button makes a module as `--wasm` does, runs it and offers it for
+download; `cargo test` covers the same API on the host
+(`tests/browser_api.rs`). COPY is unavailable in the browser build, file I/O
+works only in compiled modules, and the first program unit is the entry.
+Rebuild the artifact with `scripts/build_playground_wasm.sh`; CI warns when
+the committed `docs/ferrobol.wasm` drifts from a fresh build.
 
 ## Build
 ```
@@ -270,6 +316,7 @@ kernel32 import library from the Rust GNU toolchain.
 - `src/bytecode.rs` — stack-bytecode codegen + disassembler
 - `src/vm.rs` — bytecode VM runtime
 - `src/native.rs` — Cranelift native backend (x64 Windows, COFF + lld-link; x64 Linux, ELF + cc)
+- `src/wasm/` — WebAssembly backend; `docs/cobol-wasm.js` runs its modules in a page
 - `src/main.rs` — CLI driver
 - `demo.cbl` — payroll demo (arithmetic, loops, conditionals)
 - `filedemo.cbl`, `tf1.cbl`, `twm.cbl`, `torg.cbl`, `fstat.cbl` — file

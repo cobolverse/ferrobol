@@ -1,0 +1,10 @@
+compiled GOTOS (1 data items, 4 paragraphs, 36 instructions)
+B 0001
+A 0002
+B 0003
+A 0004
+B 0005
+A 0006
+B 0007
+A 0008
+DONE 0008

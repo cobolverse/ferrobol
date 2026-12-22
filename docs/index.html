@@ -191,6 +191,7 @@ footer .mono{font-family:var(--mono)}
     <a class="logo" href="#top"><span class="ps1">&gt;</span> ferrobol<span class="cur"></span></a>
     <div class="links">
       <a href="#features">Features</a>
+      <a href="#wasm">Wasm</a>
       <a href="#demo">Demo</a>
       <a href="#try">Try it</a>
       <a href="#perf">Performance</a>
@@ -294,7 +295,7 @@ iteration 005
     <h2>A practical COBOL subset — done properly</h2>
     <p class="lead">Not a toy grammar: exact decimals, real tables, COBOL operator precedence, and file I/O with FILE STATUS — implemented consistently on <em>both</em> backends.</p>
     <div class="grid">
-      <div class="card"><div class="ico">⚡</div><h3>Two backends, identical results</h3><p>Run on the bytecode VM or emit a native <code>.exe</code>. 44 of the 45 regression programs produce <strong>byte-identical output</strong> on both, runtime errors included (native multi-unit <code>CALL</code> is still catching up).</p></div>
+      <div class="card"><div class="ico">⚡</div><h3>Three backends, identical results</h3><p>Run on the bytecode VM, emit a native <code>.exe</code> or a <code>.wasm</code> module. Every regression program produces <strong>byte-identical output</strong> on all three, runtime errors included.</p></div>
       <div class="card"><div class="ico">🔢</div><h3>Exact decimal arithmetic</h3><p>Numerics are <code>i64</code> scaled ×100 — <code>37.50 × 25.00 = 937.50</code> exactly, never a float approximation. <code>ROUNDED</code> rounds half away from zero, per the standard.</p></div>
       <div class="card"><div class="ico">📊</div><h3>Real OCCURS tables</h3><p>Runtime subscripts <code>T(I)</code>, nested dimensions <code>GRID(I,J)</code>, <code>DEPENDING ON</code> variable bounds — every subscript bounds-checked on both backends.</p></div>
       <div class="card"><div class="ico">🏷️</div><h3>88-level condition names</h3><p><code>VALUE 1 THRU 9</code>, <code>VALUE "LITERAL"</code> — conditions as first-class citizens in <code>IF</code> and <code>EVALUATE</code>.</p></div>
@@ -307,9 +308,50 @@ iteration 005
       <div class="card"><div class="ico">📞</div><h3>Multi-program CALL</h3><p>Several <code>IDENTIFICATION DIVISION</code> units per file, <code>LINKAGE SECTION</code> parameters, <code>CALL 'name' USING BY REFERENCE / BY CONTENT … RETURNING</code>. Arity and type mismatches are compile errors.</p></div>
       <div class="card"><div class="ico">🧬</div><h3>Real bytes under REDEFINES</h3><p>An alphanumeric/numeric <code>REDEFINES</code> pair shares true storage: zoned decimal with overpunch signs, or <code>COMP-3</code> packed nibbles with a <code>C</code>/<code>D</code> sign. Hex literals <code>X'4D4341'</code> give raw bytes.</p></div>
       <div class="card"><div class="ico">🌐</div><h3>Runs in your browser</h3><p>The compiler and VM also build for <code>wasm32</code>: <a href="#try">try it below</a> or open the <a href="playground.html">full playground</a>. Nothing is sent to a server.</p></div>
+      <div class="card"><div class="ico">🪶</div><h3>COBOL to small .wasm files</h3><p><code>ferrobol prog.cbl --wasm</code> compiles a program to one WebAssembly module with no VM inside: hello world is 318 bytes. <a href="#wasm">How it works</a>.</p></div>
       <div class="card"><div class="ico">🧹</div><h3>Built-in optimizer</h3><p>Constant folding with jump/call target remapping (division by zero never folded), plus BFS dead-code elimination.</p></div>
       <div class="card"><div class="ico">📦</div><h3>Standalone executables</h3><p>~100 ms compile + link via <code>rust-lld</code> and a self-contained kernel32 import library. The <code>.exe</code> needs nothing installed — no VC++ redist, no MinGW.</p></div>
     </div>
+  </div>
+</section>
+
+<section id="wasm">
+  <div class="wrap">
+    <div class="kicker">// webassembly</div>
+    <h2>COBOL straight to a small .wasm</h2>
+    <p class="lead">The playground runs the whole compiler in your browser. <code>--wasm</code> is the other half: it compiles <em>your program</em> to a module of its own, which a page loads like any other script. Press <b>Compile to .wasm</b> in the <a href="playground.html#sample=primes">playground</a> to make one and download it.</p>
+    <div class="demo-grid">
+      <div class="code">
+        <div class="term-bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span><span class="term-title">compile</span></div>
+<pre><span class="p">$</span> <span class="cmd">ferrobol hello.cbl --wasm</span>
+wasm: hello.wasm (318 bytes)
+<span class="p">$</span> <span class="cmd">ferrobol demo.cbl --wasm</span>
+wasm: demo.wasm (1261 bytes)
+
+<span style="color:var(--muted)"># any WASI runtime runs it too</span>
+<span class="p">$</span> <span class="cmd">wasmtime demo.wasm</span>
+=== PAYROLL DEMO ===
+Employee: ADA LOVELACE</pre>
+      </div>
+      <div class="code">
+        <div class="term-bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span><span class="term-title">page.html</span></div>
+<pre>&lt;script type="module"&gt;
+import { runCobol } from './cobol-wasm.js';
+
+await runCobol(fetch('payroll.wasm'), {
+  stdout: text =&gt; output.append(text),
+  <span style="color:var(--muted)">// CALL "setTitle" USING BY REFERENCE T BY VALUE 12</span>
+  functions: {
+    setTitle(at, length) {
+      document.title = this.text(at, length);
+      return 0;
+    },
+  },
+});
+&lt;/script&gt;</pre>
+      </div>
+    </div>
+    <p class="note">Each <code>PERFORM</code>ed paragraph becomes a WebAssembly function and only the run-time routines a program uses are linked in. The primes sample (a sieve up to 100,000) takes about 5 ms compiled and 200 to 450 ms on the VM in the same browser. <a href="cobol-wasm.js">cobol-wasm.js</a> is the only JavaScript needed: it has no dependencies and keeps files in memory.</p>
   </div>
 </section>
 

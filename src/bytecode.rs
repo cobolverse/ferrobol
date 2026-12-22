@@ -1013,9 +1013,12 @@ impl CG {
                     self.gen_stmts(not_at_end, &[])?;
                     self.label_defs.insert(lend, (self.cur_par, self.here()));
                 } else if at_end.is_empty() {
-                    // discard the success flag
-                    let lnext = self.new_label();
+                    // discard the success flag: jump to the next instruction
+                    // either way
+                    let lnext = self.next_label;
+                    self.next_label += 1;
                     self.jmp_op(Ins::JmpT, Target::Label(lnext));
+                    self.label_defs.insert(lnext, (self.cur_par, self.here()));
                 } else {
                     // ReadRec pushed 1 (ok) / 0 (EOF): jump OVER the AT END
                     // body when the read succeeded

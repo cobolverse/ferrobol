@@ -10,6 +10,7 @@
 /F1
 /MISS-FILE
 /RN-FILE
+/RB-FILE
 
 # scratch / debug output
 /dbg*.txt
@@ -18,3 +19,8 @@
 /native_out.txt
 /_methods.txt
 /t4_run.txt
+
+# compiled programs (--wasm); the playground build in docs/ is kept
+/*.wasm
+/neg/*.wasm
+/linux/*.wasm
