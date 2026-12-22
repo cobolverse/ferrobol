@@ -33,7 +33,13 @@ ferrobol prog.cbl             # compile to bytecode and run on the VM
 ferrobol prog.cbl --asm       # compile and disassemble the bytecode
 ferrobol prog.cbl --native    # compile to a native x64 .exe and run it
 ferrobol prog.cbl --wasm      # compile to a small WebAssembly module, prog.wasm
+ferrobol prog.cbl -O0         # any of these, without the bytecode optimizer
 ```
+
+The bytecode optimizer folds constants and drops unreachable code. It is on
+by default (`-O1`); `-O0` turns it off, to find out whether a wrong answer is
+its fault. A program prints the same either way: `scripts/run_linux_tests.sh`
+checks that on the test programs, and crustsmith on random ones.
 
 `--native` writes `<prog>.obj` and `<prog>.exe` next to the source and
 runs the executable. The native path uses Cranelift to emit machine

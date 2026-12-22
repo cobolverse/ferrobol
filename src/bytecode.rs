@@ -1452,6 +1452,12 @@ pub fn compile(prog: &Program) -> Result<Compiled, String> {
 /// their own unit, so two units may reuse names freely. `CALL 'name'`
 /// binds positionally to the callee's LINKAGE SECTION parameters.
 pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String> {
+    compile_units_opt(progs, entry, true)
+}
+
+/// `compile_units`, with the bytecode optimizer on or off (`-O1`, `-O0`). Both
+/// must behave alike: crustsmith's level fuzzing compares them.
+pub fn compile_units_opt(progs: &[Program], entry: usize, optimize: bool) -> Result<Compiled, String> {
     if progs.is_empty() {
         return Err("no program unit in source".into());
     }
@@ -1906,11 +1912,13 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
         }
     }
 
-    // optimization: constant folding (semantics-preserving)
-    fold_constants(&mut ins, &mut lines);
+    if optimize {
+        // optimization: constant folding (semantics-preserving)
+        fold_constants(&mut ins, &mut lines);
 
-    // optimization: dead code elimination (unreachable after Jmp/Halt)
-    dce(&mut ins, &mut lines);
+        // optimization: dead code elimination (unreachable after Jmp/Halt)
+        dce(&mut ins, &mut lines);
+    }
 
     let native_blocker = native_blocker(&ins);
     Ok(Compiled { ins, lines, strs: cg.strs, vars: cg.var_decls, cond88: cg.cond88_defs,
