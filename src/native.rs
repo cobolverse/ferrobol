@@ -876,8 +876,11 @@ impl Nat {
                 let dec = cx.param(3); let signed = cx.param(4); let comp3 = cx.param(5);
                 let done = cx.blk(); let packed = cx.blk(); let zoned = cx.blk();
                 cx.brif(cx.icmp(IntCC::NotEqual, comp3, cx.c(0)), packed, zoned);
-                // digit_at(d, p) = (d / 10^min(p,18)) % 10
+                // digit_at(d, p) = (d / 10^p) % 10, with p held in 0..18: the
+                // packed path asks for a digit in the sign and pad nibbles
+                // too (p < 0), and must not divide by what's before pow10
                 let digit_at = |cx: &mut Cx, d: ir::Value, p: ir::Value| -> ir::Value {
+                    let p = cx.sel(cx.icmp(IntCC::SignedLessThan, p, cx.c(0)), cx.c(0), p);
                     let p18 = cx.sel(cx.icmp(IntCC::SignedGreaterThan, p, cx.c(18)),
                                      cx.c(18), p);
                     cx.srem(cx.sdiv(d, cx.ld(cx.iadd(cx.sym("pow10"),
@@ -2177,7 +2180,7 @@ impl Nat {
                             cx.dvar(nxv, slen);
                             cx.br(b.jcopy);
                             cx.at(b.jsp);
-                            let sptr = cx.ld(cx.sym("space"), 0);
+                            let sptr = cx.sym("space");
                             let pos = cx.call("rt_find",
                                     &[saddr, slen, sptr, cx.c(1), o]).unwrap();
                             cx.br(b.jsp_f);

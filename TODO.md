@@ -14,6 +14,7 @@
 ## Done since last check
 - WebAssembly back end (`--wasm`, src/wasm/): a program becomes one small WASI module, run in a page by docs/cobol-wasm.js; a CALL no unit answers imports a JavaScript function. scripts/run_wasm_tests.sh runs the suite, wasm/host.test.mjs the parts only a host shows. A new bytecode instruction needs an arm in src/wasm/mod.rs.
 - READ with neither AT END nor NOT AT END jumped to itself and ended in "stack underflow"; test readbare.cbl
+- Native: UNSTRING DELIMITED BY SPACE crashed (it used the space as an address), and storing a COMP-3 item could divide by zero; tests unstrsp.cbl, packpad.cbl
 - EXIT PARAGRAPH / EXIT PERFORM [CYCLE] / EXIT PROGRAM: EXIT PARAGRAPH jumps to the paragraph's trailing Ret (a label placed when the paragraph ends), EXIT PERFORM [CYCLE] uses a loop-label stack for inline PERFORM TIMES/UNTIL, EXIT PROGRAM is GOBACK in a called unit and a no-op in the entry unit. EXIT SECTION and EXIT PERFORM outside a loop are compile errors. Output of exitpara.cbl matches GnuCOBOL 3.1.2 byte for byte; tests exitpara.cbl, neg/exitperf-outside.cbl, neg/exitsection.cbl
 - ROUNDED clause: `ROUNDED` on COMPUTE/ADD/SUBTRACT/MULTIPLY/DIVIDE rounds the result to the receiving field's decimal places (half away from zero) via the new Ins::Round opcode; both backends; test rounded.cbl
 - SET/INDEX: `SET v TO n`, `SET v UP BY n`, `SET v DOWN BY n` (desugared to MOVE/ADD/SUBTRACT in the parser); `USAGE INDEX` data clause accepted; string operands rejected (neg/setstr.cbl); test setidx.cbl

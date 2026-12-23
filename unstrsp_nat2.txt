@@ -1,0 +1,3 @@
+compiled UNSTRSP (5 data items, 1 paragraphs, 16 instructions)
+[ONE   ][TWO   ][THREE ] 03
+[ONE   ]
