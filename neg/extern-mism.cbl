@@ -1,0 +1,16 @@
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. EXTMISM.
+      * two declarations of one EXTERNAL item must agree
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 SHARED PIC 9(3) EXTERNAL.
+       PROCEDURE DIVISION.
+           CALL 'OTHER'.
+           STOP RUN.
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. OTHER.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 SHARED PIC X(3) EXTERNAL.
+       PROCEDURE DIVISION.
+           GOBACK.

@@ -19,7 +19,14 @@ use cobfront::ast as cf;
 use cobfront::{CopyLoader, Pos};
 
 /// Intrinsic functions `bytecode` evaluates inside expressions.
-const FUNCS: &[&str] = &["LENGTH", "INTEGER", "MAX", "MIN", "SUM", "MEAN", "NUMVAL"];
+const FUNCS: &[&str] = &[
+    "LENGTH", "INTEGER", "MAX", "MIN", "SUM", "MEAN", "NUMVAL", "MOD", "REM", "ABS",
+    "STORED-CHAR-LENGTH",
+];
+
+/// Intrinsic functions with an alphanumeric result, lowered to a hidden
+/// item that statements before the one using it compute.
+const STR_FUNCS: &[&str] = &["TRIM", "UPPER-CASE", "LOWER-CASE"];
 
 type R<T> = Result<T, String>;
 
@@ -29,10 +36,34 @@ type Paragraphs = Vec<(String, Vec<Stmt>, Vec<u32>)>;
 /// What lowering a statement needs to know about its program.
 #[derive(Default)]
 struct Ctx {
+    /// Statements that must run before the statement being lowered: they
+    /// compute the hidden items holding its intrinsic functions' results.
+    pre: Vec<Stmt>,
     /// Length of each alphanumeric item, to size figurative constants.
     alnum_len: HashMap<String, usize>,
     /// The statement being lowered, for errors from places with no position.
     pos: Pos,
+    /// Hidden data items the statements need (a CALL literal argument's
+    /// storage), appended to the program's data after its procedure.
+    hidden: Vec<DataItem>,
+    /// PROGRAM-IDs of the source file's units: a CALL of any other name is
+    /// a call of a C function.
+    units: Vec<String>,
+    /// Counter for unique hidden item names.
+    hidden_seq: usize,
+}
+
+/// Declare a hidden data item and return its name. Names start with `__`,
+/// which no COBOL word can.
+fn add_hidden(mut d: DataItem) -> String {
+    CTX.with(|c| {
+        let mut c = c.borrow_mut();
+        c.hidden_seq += 1;
+        d.name = format!("__{}{}", d.name, c.hidden_seq);
+        let name = d.name.clone();
+        c.hidden.push(d);
+        name
+    })
 }
 
 thread_local! {
@@ -41,6 +72,10 @@ thread_local! {
 
 fn cur_pos() -> Pos {
     CTX.with(|c| c.borrow().pos)
+}
+
+fn is_unit(name: &str) -> bool {
+    CTX.with(|c| c.borrow().units.iter().any(|u| u.eq_ignore_ascii_case(name)))
 }
 
 fn alnum_len(name: &str) -> Option<usize> {
@@ -88,6 +123,13 @@ fn parse_with(text: &str, path: &str, loader: &mut dyn CopyLoader) -> R<Vec<Prog
     if !errors.is_empty() {
         return Err(errors.join("\n"));
     }
+    fn names(p: &cf::Program, out: &mut Vec<String>) {
+        out.push(p.name.clone());
+        p.nested.iter().for_each(|n| names(n, out));
+    }
+    let mut units = Vec::new();
+    parsed.unit.programs.iter().for_each(|p| names(p, &mut units));
+    CTX.with(|c| c.borrow_mut().units = units);
     let mut out = Vec::new();
     for p in &parsed.unit.programs {
         lower_unit(p, &mut out)?;
@@ -139,7 +181,7 @@ fn lower_program(p: &cf::Program) -> R<Program> {
         if let Some(first) = sect.first() {
             let mut items = Vec::new();
             for it in sect {
-                lower_data(it, &mut items, &mut index_names)?;
+                lower_data(it, &mut items, &mut index_names, false)?;
             }
             segments.push((first.pos, items));
         }
@@ -167,6 +209,7 @@ fn lower_program(p: &cf::Program) -> R<Program> {
             .collect();
     });
 
+    CTX.with(|c| c.borrow_mut().hidden.clear());
     let (paragraphs, linkage) = match &p.procedure {
         Some(pd) => {
             let linkage = if pd.using.is_empty() {
@@ -193,6 +236,7 @@ fn lower_program(p: &cf::Program) -> R<Program> {
             Vec::new(),
         ),
     };
+    data.extend(CTX.with(|c| std::mem::take(&mut c.borrow_mut().hidden)));
     Ok(Program {
         program_id: p.name.clone(),
         data,
@@ -223,16 +267,19 @@ fn plain_item(
         } else {
             int_digits + dec_digits
         },
+        rtrim: false,
         value,
         cond88: None,
         occurs: Vec::new(),
         odo: None,
+        any_length: false,
         redefines: None,
         comp3: false,
         signed: false,
         usage: Usage::Display,
         bin_bytes: 0,
         group: false,
+        external: false,
     }
 }
 
@@ -244,8 +291,6 @@ fn unsupported_clauses(it: &cf::DataItem) -> Option<&'static str> {
         Some("BLANK WHEN ZERO")
     } else if it.synchronized {
         Some("SYNCHRONIZED")
-    } else if it.external {
-        Some("EXTERNAL")
     } else if it.global {
         Some("GLOBAL")
     } else if it.based {
@@ -261,7 +306,14 @@ fn unsupported_clauses(it: &cf::DataItem) -> Option<&'static str> {
     }
 }
 
-fn lower_data(it: &cf::DataItem, out: &mut Vec<DataItem>, index_names: &mut Vec<String>) -> R<()> {
+/// `in_external`: the item is part of an EXTERNAL record, so it is shared
+/// storage too.
+fn lower_data(
+    it: &cf::DataItem,
+    out: &mut Vec<DataItem>,
+    index_names: &mut Vec<String>,
+    in_external: bool,
+) -> R<()> {
     let name = it.name.clone().unwrap_or_else(|| "FILLER".to_string());
     if it.level == 66 || it.renames.is_some() {
         return err(
@@ -276,8 +328,17 @@ fn lower_data(it: &cf::DataItem, out: &mut Vec<DataItem>, index_names: &mut Vec<
     if let Some(c) = unsupported_clauses(it) {
         return err(it.pos, format!("{} clause on {} is not supported", c, name));
     }
-    if let Some(o) = it.other.first() {
+    let any_length = it.other.iter().any(|o| o == "ANY LENGTH");
+    if let Some(o) = it.other.iter().find(|o| *o != "ANY LENGTH") {
         return err(it.pos, format!("{} clause on {} is not supported", o, name));
+    }
+    if any_length
+        && !matches!(&it.picture, Some(p) if p.category == cf::PicCategory::Alphanumeric)
+    {
+        return err(
+            it.pos,
+            format!("ANY LENGTH on {} is supported on PIC X items only", name),
+        );
     }
 
     let mut alnum = false;
@@ -342,17 +403,20 @@ fn lower_data(it: &cf::DataItem, out: &mut Vec<DataItem>, index_names: &mut Vec<
         }
     };
 
-    // BINARY-CHAR/SHORT/LONG carry their size in the USAGE, not a PICTURE
+    // BINARY-CHAR/SHORT/LONG/DOUBLE carry their size in the USAGE, not a PICTURE
     let mut sized_by_usage = false;
     let mut bin_bytes = 0;
     if let (None, Some(cf::Usage::FixedBinary { word, signed: sg })) = (&it.picture, &it.usage) {
-        (int_digits, bin_bytes) = match word.as_str() {
-            "BINARY-CHAR" => (3, 1),
-            "BINARY-SHORT" => (5, 2),
-            "BINARY-LONG" => (10, 4),
-            // 19 digits would overflow the scaled-by-100 i64 values
-            "BINARY-DOUBLE" | "BINARY-LONG-LONG" => (16, 8),
-            w => return err(it.pos, format!("USAGE {} of {} is not supported", w, name)),
+        // digits: enough for the type's range (2^63-1 has 19, 2^64-1 has
+        // 20). Values are i64 scaled by 100, so a 64-bit item holds up to
+        // about 9.2e16 here (README, Limits).
+        (int_digits, bin_bytes) = match (word.as_str(), *sg) {
+            ("BINARY-CHAR", _) => (3, 1),
+            ("BINARY-SHORT" | "SIGNED-SHORT" | "UNSIGNED-SHORT", _) => (5, 2),
+            ("BINARY-LONG" | "SIGNED-INT" | "UNSIGNED-INT", _) => (10, 4),
+            ("BINARY-DOUBLE" | "BINARY-C-LONG" | "SIGNED-LONG", true) => (19, 8),
+            ("BINARY-DOUBLE" | "BINARY-C-LONG" | "UNSIGNED-LONG", _) => (20, 8),
+            (w, _) => return err(it.pos, format!("USAGE {} of {} is not supported", w, name)),
         };
         signed = *sg;
         sized_by_usage = true;
@@ -418,15 +482,21 @@ fn lower_data(it: &cf::DataItem, out: &mut Vec<DataItem>, index_names: &mut Vec<
     let mut d = plain_item(&name, it.level, alnum, int_digits, dec_digits, value);
     d.occurs = occurs;
     d.odo = odo;
+    d.any_length = any_length;
     d.redefines = it.redefines.clone();
     d.comp3 = comp3;
     d.signed = signed;
     d.usage = usage;
     d.bin_bytes = bin_bytes;
     d.group = group;
+    d.external = in_external || it.external;
+    if it.external && it.external_name.is_some() {
+        return err(it.pos, format!("EXTERNAL AS on {} is not supported", name));
+    }
+    let external = d.external;
     out.push(d);
     for c in &it.children {
-        lower_data(c, out, index_names)?;
+        lower_data(c, out, index_names, external)?;
     }
     Ok(())
 }
@@ -801,13 +871,7 @@ fn item(op: &cf::Operand, pos: Pos) -> R<Item> {
         cf::Operand::AllLiteral { lit } => {
             err(pos, format!("ALL {} is not supported here", lit.text))
         }
-        cf::Operand::Function { call } => err(
-            pos,
-            format!(
-                "FUNCTION {} is only supported inside COMPUTE expressions",
-                call.name
-            ),
-        ),
+        cf::Operand::Function { call } => fn_item(call, pos),
         cf::Operand::LengthOf { ident } => err(ident.pos, "LENGTH OF is not supported"),
         cf::Operand::AddressOf { ident } => err(ident.pos, "ADDRESS OF is not supported"),
     }
@@ -836,20 +900,15 @@ fn lower_expr(e: &cf::Expr) -> R<Expr> {
             let pos = operand_pos(operand);
             match operand {
                 cf::Operand::Function { call } => {
-                    if !FUNCS.contains(&call.name.as_str()) {
-                        return err(pos, format!("FUNCTION {} is not supported", call.name));
+                    if STR_FUNCS.contains(&call.name.as_str()) {
+                        // an alphanumeric result, as the argument of LENGTH,
+                        // NUMVAL, ...: its hidden item
+                        return match fn_item(call, pos)? {
+                            Item::Var(v) => Ok(Expr::Var(v)),
+                            _ => err(pos, format!("FUNCTION {} is not supported here", call.name)),
+                        };
                     }
-                    if call.refmod.is_some() || call.modifier.is_some() {
-                        return err(
-                            pos,
-                            format!("FUNCTION {} with a modifier is not supported", call.name),
-                        );
-                    }
-                    let args = call.args.iter().map(lower_expr).collect::<R<Vec<_>>>()?;
-                    Ok(Expr::Call {
-                        name: call.name.clone(),
-                        args,
-                    })
+                    num_fn_expr(call, pos)
                 }
                 cf::Operand::Ident { ident } => Ok(match ident_ref(ident)? {
                     (n, None) => Expr::Var(n),
@@ -893,6 +952,134 @@ fn lower_expr(e: &cf::Expr) -> R<Expr> {
             })
         }
     }
+}
+
+// ---------------------------------------------------------------- functions
+
+/// A numeric intrinsic function as an expression.
+fn num_fn_expr(call: &cf::FunctionCall, pos: Pos) -> R<Expr> {
+    if !FUNCS.contains(&call.name.as_str()) {
+        return err(pos, format!("FUNCTION {} is not supported", call.name));
+    }
+    if call.refmod.is_some() || call.modifier.is_some() {
+        return err(
+            pos,
+            format!("FUNCTION {} with a modifier is not supported", call.name),
+        );
+    }
+    let args = call.args.iter().map(lower_expr).collect::<R<Vec<_>>>()?;
+    Ok(Expr::Call {
+        name: call.name.clone(),
+        args,
+    })
+}
+
+/// An intrinsic function used as an operand outside COMPUTE (MOVE source,
+/// DISPLAY, STRING, a condition, a CALL argument...): a hidden item that
+/// statements queued in `Ctx::pre` compute just before the statement.
+fn fn_item(call: &cf::FunctionCall, pos: Pos) -> R<Item> {
+    let name = call.name.as_str();
+    if !STR_FUNCS.contains(&name) {
+        // numeric result: COMPUTE it into a hidden numeric item
+        let expr = num_fn_expr(call, pos)?;
+        let integer = matches!(
+            name,
+            "LENGTH" | "INTEGER" | "MOD" | "REM" | "STORED-CHAR-LENGTH"
+        );
+        let mut d = plain_item("FN", 1, false, 18, if integer { 0 } else { 2 }, None);
+        d.signed = !matches!(name, "LENGTH" | "STORED-CHAR-LENGTH");
+        let var = add_hidden(d);
+        push_pre(Stmt::Compute {
+            var: var.clone(),
+            sub: None,
+            expr,
+            rounded: false,
+        });
+        return Ok(Item::Var(var));
+    }
+    if call.refmod.is_some() {
+        return err(
+            pos,
+            format!("reference modification of FUNCTION {} is not supported", name),
+        );
+    }
+    if call.args.len() != 1 {
+        return err(pos, format!("FUNCTION {} takes exactly 1 argument", name));
+    }
+    let (kind, rtrim) = match (name, call.modifier.as_deref()) {
+        ("TRIM", None) => (Some(StrFnKind::LeftJustify), true),
+        ("TRIM", Some("LEADING")) => (Some(StrFnKind::LeftJustify), false),
+        ("TRIM", Some("TRAILING")) => (None, true),
+        ("UPPER-CASE", None) => (Some(StrFnKind::Upper), false),
+        ("LOWER-CASE", None) => (Some(StrFnKind::Lower), false),
+        (_, Some(m)) => {
+            return err(pos, format!("FUNCTION {} ... {} is not supported", name, m));
+        }
+        _ => unreachable!(),
+    };
+    let arg = cond_item_len(&call.args[0], pos, 1)?;
+    // the argument's length, and whether it is itself a trimmed result
+    let (len, arg_rtrim) = match &arg {
+        Item::Str(t) => (t.chars().count(), false),
+        Item::Hex(b) => (b.len(), false),
+        // a number shows as at most 20 characters (sign and point included)
+        Item::Num(_) => (20, false),
+        Item::Var(v) | Item::Sub(v, _) => match alnum_len(v) {
+            Some(n) => (n, hidden_rtrim(v)),
+            None => (20, false),
+        },
+        Item::RefMod(r) => {
+            let whole = alnum_len(&r.name).unwrap_or(20);
+            let n = match (&r.start, &r.len) {
+                (_, Some(Expr::Num(n))) => Some((n / 100).max(1) as usize),
+                (Expr::Num(s), None) => Some(whole.saturating_sub((s / 100).max(1) as usize - 1)),
+                _ => None,
+            };
+            match n {
+                Some(n) => (n, false),
+                // only a trimmed result can hide the unused end of its item
+                None if rtrim => (whole, false),
+                None => {
+                    return err(pos, format!(
+                        "FUNCTION {} of a reference modification whose length isn't a literal \
+                         is not supported", name));
+                }
+            }
+        }
+    };
+    let len = len.max(1);
+    let mut d = plain_item("FN", 1, true, len as i32, 0, None);
+    d.rtrim = rtrim || arg_rtrim;
+    let var = add_hidden(d);
+    CTX.with(|c| c.borrow_mut().alnum_len.insert(var.clone(), len));
+    push_pre(Stmt::Move {
+        src: arg,
+        dst: var.clone(),
+        sub: None,
+        refmod: None,
+    });
+    if let Some(f) = kind {
+        push_pre(Stmt::StrFn { var: var.clone(), f });
+    }
+    Ok(Item::Var(var))
+}
+
+fn push_pre(s: Stmt) {
+    CTX.with(|c| c.borrow_mut().pre.push(s));
+}
+
+/// Is `name` a hidden FUNCTION TRIM result (shown without trailing spaces)?
+fn hidden_rtrim(name: &str) -> bool {
+    CTX.with(|c| c.borrow().hidden.iter().any(|d| d.name == name && d.rtrim))
+}
+
+/// Lower a loop condition, and take back the statements its functions
+/// queued: the loop must recompute them before every test.
+fn loop_cond(c: &cf::Cond, pos: Pos) -> R<(Cond, Vec<Stmt>)> {
+    let mark = CTX.with(|x| x.borrow().pre.len());
+    let cond = lower_cond(c, pos)?;
+    let pre = CTX.with(|x| x.borrow_mut().pre.split_off(mark));
+    Ok((cond, pre))
 }
 
 // ---------------------------------------------------------------- conditions
@@ -1091,7 +1278,21 @@ fn lower_procedure(pd: &cf::ProcedureDivision) -> R<Paragraphs> {
     Ok(paragraphs)
 }
 
+/// Lower one statement, preceded by the statements computing its
+/// intrinsic functions' hidden results.
 fn lower_stmt(st: &cf::Statement) -> R<Vec<Stmt>> {
+    let outer = CTX.with(|c| std::mem::take(&mut c.borrow_mut().pre));
+    let r = lower_stmt_one(st);
+    let mut pre = CTX.with(|c| std::mem::replace(&mut c.borrow_mut().pre, outer));
+    let body = r?;
+    if pre.is_empty() {
+        return Ok(body);
+    }
+    pre.extend(body);
+    Ok(pre)
+}
+
+fn lower_stmt_one(st: &cf::Statement) -> R<Vec<Stmt>> {
     let pos = st.pos;
     CTX.with(|c| c.borrow_mut().pos = pos);
     let one = |s: Stmt| Ok(vec![s]);
@@ -1363,12 +1564,20 @@ fn lower_stmt(st: &cf::Statement) -> R<Vec<Stmt>> {
                         match plain_name(ident) {
                             Ok(n) => args.push((n.to_string(), pass)),
                             Err(_) => {
-                                unit_err.get_or_insert("CALL ... USING takes data names only".to_string());
+                                unit_err.get_or_insert("CALL ... USING takes data names and literals only".to_string());
                             }
                         }
                     }
+                    // a literal is passed to a program unit from hidden
+                    // storage holding its value, always BY CONTENT: the
+                    // callee can't change it
+                    Some(cf::Operand::Literal { lit }) if is_unit(&name) => {
+                        args.push((literal_arg(lit, pos)?, Pass::Content))
+                    }
+                    None => return err(pos, "CALL ... USING OMITTED is not supported"),
                     _ => {
-                        unit_err.get_or_insert("CALL ... USING takes data names only".to_string());
+                        unit_err.get_or_insert(
+                            "CALL ... USING takes data names and literals only".to_string());
                     }
                 }
             }
@@ -1598,15 +1807,29 @@ fn lower_stmt(st: &cf::Statement) -> R<Vec<Stmt>> {
             handlers,
         } => {
             no_handlers(handlers, pos, "WRITE")?;
-            if from.is_some() {
-                return err(pos, "WRITE ... FROM is not supported");
-            }
             if advancing.is_some() {
                 return err(pos, "WRITE ... ADVANCING is not supported");
             }
-            one(Stmt::Write {
-                record: plain_name(record)?.to_string(),
-            })
+            let record = plain_name(record)?.to_string();
+            let mut out = Vec::new();
+            // WRITE rec FROM x is MOVE x TO rec, then WRITE rec
+            if let Some(f) = from {
+                let n = alnum_len(&record).unwrap_or(10);
+                let src = match f {
+                    cf::Operand::AllLiteral { lit } if !lit.value.is_empty() => {
+                        Item::Str(lit.value.chars().cycle().take(n).collect())
+                    }
+                    _ => item_len(f, pos, n)?,
+                };
+                out.push(Stmt::Move {
+                    src,
+                    dst: record.clone(),
+                    sub: None,
+                    refmod: None,
+                });
+            }
+            out.push(Stmt::Write { record });
+            Ok(out)
         }
         cf::Stmt::Read {
             file,
@@ -1657,6 +1880,31 @@ fn lower_stmt(st: &cf::Statement) -> R<Vec<Stmt>> {
             err(pos, format!("{} statement is not supported", verb))
         }
     }
+}
+
+/// Hidden storage for a CALL literal argument: an alphanumeric item as long
+/// as the literal, or a numeric one with the literal's digits.
+fn literal_arg(lit: &cf::Literal, pos: Pos) -> R<String> {
+    let d = match literal_item(lit, pos)? {
+        Item::Num(n) => {
+            let ip = (n / 100).unsigned_abs();
+            let int_digits = (ip.to_string().len() as i32).max(1);
+            let dec_digits = if n % 100 != 0 { 2 } else { 0 };
+            let mut d = plain_item("LIT", 1, false, int_digits, dec_digits, Some(Item::Num(n)));
+            d.signed = n < 0;
+            d
+        }
+        Item::Str(s) => {
+            let n = s.chars().count().max(1) as i32;
+            plain_item("LIT", 1, true, n, 0, Some(Item::Str(s)))
+        }
+        Item::Hex(b) => {
+            let n = b.len().max(1) as i32;
+            plain_item("LIT", 1, true, n, 0, Some(Item::Hex(b)))
+        }
+        _ => return err(pos, format!("literal {} cannot be a CALL argument", lit.text)),
+    };
+    Ok(add_hidden(d))
 }
 
 fn add_sub(
@@ -1983,11 +2231,16 @@ fn lower_perform(
         cf::PerformKind::Until {
             test_after: false,
             cond,
-        } => Ok(vec![Stmt::PerformUntil {
-            cond: lower_cond(cond, pos)?,
-            body,
-            step: Vec::new(),
-        }]),
+        } => {
+            let (cond, pre) = loop_cond(cond, pos)?;
+            let mut out = pre.clone();
+            out.push(Stmt::PerformUntil {
+                cond,
+                body,
+                step: pre,
+            });
+            Ok(out)
+        }
         cf::PerformKind::Until {
             test_after: true, ..
         } => err(pos, "PERFORM WITH TEST AFTER is not supported"),
@@ -2030,8 +2283,11 @@ fn varying(clauses: &[cf::VaryingClause], body: Vec<Stmt>, pos: Pos) -> R<Vec<St
         expr: Expr::Bin { op: '+', lhs: Box::new(cur), rhs: Box::new(lower_expr(&c.by)?) },
         rounded: false,
     };
-    Ok(vec![
-        init,
-        Stmt::PerformUntil { cond: lower_cond(&c.until, pos)?, body: inner, step: vec![step] },
-    ])
+    let (cond, pre) = loop_cond(&c.until, pos)?;
+    let mut out = vec![init];
+    out.extend(pre.iter().cloned());
+    let mut steps = vec![step];
+    steps.extend(pre);
+    out.push(Stmt::PerformUntil { cond, body: inner, step: steps });
+    Ok(out)
 }

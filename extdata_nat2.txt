@@ -1,0 +1,7 @@
+compiled EXTDATA (12 data items, 3 paragraphs, 3 programs, 57 instructions)
+COUNTER=102 LAST=BUMPER  
+HITS(1)=0
+HITS(2)=2
+HITS(3)=0
+PEEK SEES 102
+LOCAL-N=007

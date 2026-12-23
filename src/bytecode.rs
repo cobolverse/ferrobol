@@ -96,6 +96,15 @@ pub enum Ins {
     /// scaled Num whose integer part is passed. Pushes the result as a Num;
     /// unless `wide` the result is the low 32 bits, sign-extended (an int).
     CCall { name: usize, nargs: usize, refs: u64, wide: bool },
+    /// Rewrite alphanumeric slot `v` in place for an intrinsic function's
+    /// result (`StrFnKind::code`): 0 = drop leading spaces and pad on the
+    /// right (TRIM), 1 = upper case, 2 = lower case (ASCII letters).
+    StrFn { v: usize, f: u8 },
+    /// DISPLAY slot `v` without its trailing spaces (a FUNCTION TRIM result).
+    DisplayTrim(usize),
+    /// Pop an alphanumeric value, push its length without trailing spaces
+    /// (FUNCTION STORED-CHAR-LENGTH, LENGTH of a TRIM result), scaled.
+    FnTrimLen,
     /// Static call to another program unit in the same file. `target` is
     /// the first instruction of the callee (resolved at link time); `binds`
     /// pair caller slots with the callee's LINKAGE slots, positionally.
@@ -139,6 +148,9 @@ pub enum StrDelim {
 pub struct StrPartDesc {
     pub src: StrSrc,
     pub delim: Option<StrDelim>,
+    /// Drop the source's trailing spaces before delimiting (a FUNCTION
+    /// TRIM result).
+    pub trim: bool,
 }
 
 /// Definition of an 88-level condition name.
@@ -183,6 +195,9 @@ pub struct VarDecl {
     /// The item, or a group above it, REDEFINES another: its bytes are
     /// that item's, so it takes no initial value of its own.
     pub redef: bool,
+    /// A hidden FUNCTION TRIM result: DISPLAY, STRING and LENGTH see it
+    /// without its trailing spaces.
+    pub rtrim: bool,
 }
 
 /// A byte-level REDEFINES group: a numeric member and an alphanumeric
@@ -238,6 +253,7 @@ impl VarDecl {
             group: false,
             in_record_table: false,
             redef: false,
+            rtrim: false,
         }
     }
 }
@@ -559,12 +575,66 @@ impl CG {
                         self.gen_expr(&args[0])?;
                         self.emit(Ins::Numval);
                     }
-                    "LENGTH" | "INTEGER" => {
+                    "LENGTH" | "INTEGER" | "STORED-CHAR-LENGTH" => {
                         if args.len() != 1 {
                             return Err(format!("{} takes exactly 1 argument", name));
                         }
                         self.gen_expr(&args[0])?;
-                        self.emit(if name == "LENGTH" { Ins::FnLen } else { Ins::FnInt });
+                        // LENGTH of a FUNCTION TRIM result is its length
+                        // without the padding of its hidden item
+                        let trimmed = matches!(&args[0], Expr::Var(v)
+                            if self.var_index.get(v).is_some_and(|&i| self.var_decls[i].rtrim));
+                        self.emit(match name.as_str() {
+                            "INTEGER" => Ins::FnInt,
+                            "LENGTH" if !trimmed => Ins::FnLen,
+                            _ => Ins::FnTrimLen,
+                        });
+                    }
+                    "REM" | "MOD" => {
+                        if args.len() != 2 {
+                            return Err(format!("{} takes exactly 2 arguments", name));
+                        }
+                        // REM(a, b) = a - b * INTEGER-PART(a / b): `/` keeps
+                        // two decimals and FnInt truncates toward zero, so
+                        // the quotient's whole part is exact.
+                        let rem = |a: Expr, b: Expr| Expr::Bin {
+                            op: '-',
+                            lhs: Box::new(a.clone()),
+                            rhs: Box::new(Expr::Bin {
+                                op: '*',
+                                lhs: Box::new(b.clone()),
+                                rhs: Box::new(Expr::Call {
+                                    name: "INTEGER".into(),
+                                    args: vec![Expr::Bin {
+                                        op: '/',
+                                        lhs: Box::new(a),
+                                        rhs: Box::new(b),
+                                    }],
+                                }),
+                            }),
+                        };
+                        let (a, b) = (args[0].clone(), args[1].clone());
+                        let e = if name == "REM" {
+                            rem(a, b)
+                        } else {
+                            // MOD takes the divisor's sign: REM(REM(a,b) + b, b)
+                            let r = rem(a, b.clone());
+                            rem(Expr::Bin { op: '+', lhs: Box::new(r), rhs: Box::new(b.clone()) }, b)
+                        };
+                        self.gen_expr(&e)?;
+                    }
+                    "ABS" => {
+                        if args.len() != 1 {
+                            return Err("ABS takes exactly 1 argument".into());
+                        }
+                        // ABS(x) = MAX(x, 0 - x)
+                        self.gen_expr(&args[0])?;
+                        self.gen_expr(&Expr::Bin {
+                            op: '-',
+                            lhs: Box::new(Expr::Num(0)),
+                            rhs: Box::new(args[0].clone()),
+                        })?;
+                        self.emit(Ins::FnMax);
                     }
                     "SUM" | "MEAN" | "MAX" | "MIN" => {
                         if args.len() < 2 {
@@ -813,7 +883,11 @@ impl CG {
                         }
                         Item::Var(v) => {
                             let id = self.var_id(v)?;
-                            self.emit(Ins::DisplayVar(id));
+                            if self.var_decls[id].rtrim {
+                                self.emit(Ins::DisplayTrim(id));
+                            } else {
+                                self.emit(Ins::DisplayVar(id));
+                            }
                         }
                         Item::Sub(name, indexes) => {
                             let (base, count, dep) = self.gen_subscript(name, indexes)?;
@@ -1144,7 +1218,8 @@ impl CG {
                 for p in parts {
                     let ssrc = self.str_src(&p.src)?;
                     let delim = self.delim_desc(&p.delim)?;
-                    desc_parts.push(StrPartDesc { src: ssrc, delim: Some(delim) });
+                    let trim = matches!(ssrc, StrSrc::Var(v) if self.var_decls[v].rtrim);
+                    desc_parts.push(StrPartDesc { src: ssrc, delim: Some(delim), trim });
                 }
                 self.emit(Ins::StrCat { parts: desc_parts, dst });
                 self.emit_alias(dst);
@@ -1264,6 +1339,15 @@ impl CG {
                 let idx = self.here();
                 self.emit(Ins::CallUnit { target: usize::MAX, binds });
                 self.fixups.push((idx, Target::Unit(tu)));
+            }
+
+            Stmt::StrFn { var, f } => {
+                let v = self.var_id(var)?;
+                if !self.var_decls[v].alnum {
+                    return Err(format!("'{}' is not alphanumeric", var));
+                }
+                self.emit(Ins::StrFn { v, f: f.code() });
+                self.emit_alias(v);
             }
 
             Stmt::GoTo(p) => self.jmp(Target::Para(p.clone())),
@@ -1437,6 +1521,40 @@ pub fn compile(prog: &Program) -> Result<Compiled, String> {
     compile_units(std::slice::from_ref(prog), 0)
 }
 
+/// The argument names (USING, then RETURNING) of every CALL to `callee`
+/// in `body`, nested statements included.
+fn calls_to(body: &[Stmt], callee: &str, out: &mut Vec<Vec<String>>) {
+    for s in body {
+        match s {
+            Stmt::Call { name, args, returning, .. } if name.eq_ignore_ascii_case(callee) => {
+                let mut v: Vec<String> = args.iter().map(|(a, _)| a.clone()).collect();
+                v.extend(returning.iter().cloned());
+                out.push(v);
+            }
+            Stmt::If { then_body, else_body, .. } => {
+                calls_to(then_body, callee, out);
+                calls_to(else_body, callee, out);
+            }
+            Stmt::PerformTimes { body, .. } => calls_to(body, callee, out),
+            Stmt::PerformUntil { body, step, .. } => {
+                calls_to(body, callee, out);
+                calls_to(step, callee, out);
+            }
+            Stmt::Evaluate { whens, other, .. } => {
+                for (_, b) in whens {
+                    calls_to(b, callee, out);
+                }
+                calls_to(other, callee, out);
+            }
+            Stmt::Read { at_end, not_at_end, .. } => {
+                calls_to(at_end, callee, out);
+                calls_to(not_at_end, callee, out);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Compile every program unit in one source file into a single flat
 /// instruction stream. `entry` selects the unit that starts execution
 /// (normally the one whose PROGRAM-ID matches the file name); it is laid
@@ -1471,6 +1589,13 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
     // after another, a group's subordinate items inside it, a REDEFINES
     // over the item it names, a table's elements one stride apart.
     let mut mem_size = 0usize;
+    // EXTERNAL items: the first unit to declare a record allocates its
+    // slots; every later declaration maps its names onto them. Keyed by the
+    // record's name and the item's place in it, with the declaration's shape
+    // (checked to match) and its table entry.
+    type Shape = (String, bool, i32, i32, i32, Vec<i32>, Usage, i32, bool);
+    let mut externals: HashMap<(String, usize), (usize, Shape, Option<(usize, usize, usize, Vec<usize>)>)> =
+        HashMap::new();
     for prog in progs {
         let mut var_index: HashMap<String, usize> = HashMap::new();
         let mut groups: HashMap<String, (usize, usize, usize, Vec<usize>)> = HashMap::new();
@@ -1539,6 +1664,27 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
             };
             let dims: Vec<usize> = elems[k].iter().map(|(n, _)| *n).collect();
             let n: usize = if dims.is_empty() { 1 } else { dims.iter().product() };
+            let shape: Shape = (d.name.clone(), d.alnum, d.int_digits, d.dec_digits, d.len,
+                                d.occurs.clone(), d.usage, d.bin_bytes, d.signed);
+            let mut rec = k;
+            while let Some(p) = parents[rec] {
+                rec = p;
+            }
+            let ext_key = (prog.data[rec].name.clone(), k - rec);
+            if d.external {
+                if let Some((slot, first, table)) = externals.get(&ext_key) {
+                    if *first != shape {
+                        return Err(format!(
+                            "EXTERNAL '{}' is declared differently in two programs",
+                            d.name));
+                    }
+                    var_index.insert(d.name.clone(), *slot);
+                    if let Some(t) = table {
+                        groups.insert(d.name.clone(), t.clone());
+                    }
+                    continue; // shared storage: no slots of its own
+                }
+            }
             if n > 1 {
                 groups.insert(d.name.clone(), (var_decls.len(), n, dep, dims.clone()));
             }
@@ -1574,7 +1720,14 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
                     group: d.group,
                     in_record_table: inherited,
                     redef: redef_under[k],
+                    rtrim: d.rtrim,
                 });
+            }
+            if d.external {
+                externals.insert(
+                    ext_key,
+                    (var_index[d.name.as_str()], shape, groups.get(&d.name).cloned()),
+                );
             }
             // REDEFINES: link this item's slot with the original's, within
             // the unit (cross-unit overlays are not a thing).
@@ -1641,6 +1794,66 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
         unit_linkage.push(link_slots);
     }
 
+    // ---- ANY LENGTH parameters take the length of their arguments ----
+    // Calls are static, so the length is known at compile time: every call
+    // site must pass an argument of the same length (else a compile error).
+    // A parameter no call site reaches keeps its PICTURE's length.
+    let mut any_len: HashMap<usize, (usize, String)> = HashMap::new();
+    for (u, prog) in progs.iter().enumerate() {
+        let any: Vec<&str> = prog
+            .data
+            .iter()
+            .filter(|d| d.any_length)
+            .map(|d| d.name.as_str())
+            .collect();
+        if any.is_empty() {
+            continue;
+        }
+        for (k, pname) in prog.linkage.iter().enumerate() {
+            if !any.contains(&pname.as_str()) {
+                continue;
+            }
+            let pslot = unit_linkage[u][k];
+            for (c, caller) in progs.iter().enumerate() {
+                let mut sites: Vec<Vec<String>> = Vec::new();
+                for (_, body, _) in &caller.paragraphs {
+                    calls_to(body, &prog.program_id, &mut sites);
+                }
+                for site in sites {
+                    let Some(arg) = site.get(k) else { continue };
+                    let Some(&aslot) = unit_var[c].get(arg.as_str()) else { continue };
+                    let alen = var_decls[aslot].len.max(0) as usize;
+                    match any_len.get(&pslot) {
+                        Some((l, first)) if *l != alen => {
+                            return Err(format!(
+                                "ANY LENGTH parameter '{}' of '{}' gets arguments of \
+                                 different lengths ('{}' has {}, '{}' has {}); \
+                                 ferrobol sizes it at compile time",
+                                pname, prog.program_id, first, l, arg, alen
+                            ));
+                        }
+                        Some(_) => {}
+                        None => {
+                            any_len.insert(pslot, (alen, arg.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // storage was laid out before the length was known: give the parameter
+    // its own bytes at the end (sorted, so the layout doesn't vary)
+    let mut any_len: Vec<(usize, usize)> = any_len.into_iter().map(|(s, (l, _))| (s, l)).collect();
+    any_len.sort_unstable();
+    for (slot, l) in any_len {
+        let d = &mut var_decls[slot];
+        d.len = l as i32;
+        d.int_digits = l as i32;
+        d.off = mem_size;
+        d.size = l;
+        mem_size += l;
+    }
+
     // ---- byte-level REDEFINES groups ----
     // A REDEFINES pair where exactly one member is alphanumeric shares true
     // storage bytes: the numeric member's value lives in the alnum member's
@@ -1704,6 +1917,7 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
         group: false,
         in_record_table: false,
         redef: false,
+        rtrim: false,
     });
     mem_size += 9;
     for vi in unit_var.iter_mut() {
@@ -2007,6 +2221,9 @@ pub fn disasm(comp: &Compiled) {
             Ins::LAnd => println!("LAND"),
             Ins::LOr => println!("LOR"),
             Ins::FnLen => println!("FNLEN"),
+            Ins::FnTrimLen => println!("FNTRIMLEN"),
+            Ins::StrFn { v, f } => println!("STRFN {} f={}", comp.vars[*v].name, f),
+            Ins::DisplayTrim(i) => println!("DISPTRIM {}", comp.vars[*i].name),
             Ins::Numval => println!("NUMVAL"),
             Ins::FnInt => println!("FNINT"),
             Ins::FnMax => println!("FNMAX"),
