@@ -59,7 +59,7 @@ program. `scripts/run_tests.sh` runs both backends on Linux as on Windows.
 
 `--wasm` compiles a program to one self-contained module, with neither the
 compiler nor the VM inside: hello world is 318 bytes, `demo.cbl` 1,261, and
-the largest program in the test suite about 2.6 KB. In a page:
+the largest program in the test suite about 3.5 KB. In a page:
 
 ```html
 <script type="module">
