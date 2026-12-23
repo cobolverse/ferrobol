@@ -11,6 +11,7 @@
 /MISS-FILE
 /RN-FILE
 /RB-FILE
+/WF-FILE
 
 # scratch / debug output
 /dbg*.txt

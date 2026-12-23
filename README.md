@@ -130,6 +130,12 @@ displayed in full, trailing spaces included; numerics are zero-padded
 per the PIC on display (a signed PIC shows `+` or `-` in front) and
 stored as exact i64 fixed-point scaled by 100. `USAGE INDEX` items
 (numeric, subscript-friendly) and `REDEFINES` overlays are supported.
+Fixed-size binary usages carry their size in place of a `PIC`:
+`BINARY-CHAR` (3 digits), `BINARY-SHORT` / `SIGNED-SHORT` /
+`UNSIGNED-SHORT` (5), `BINARY-LONG` / `SIGNED-INT` / `UNSIGNED-INT` (10),
+`BINARY-DOUBLE` / `BINARY-LONG-LONG` / `BINARY-C-LONG` / `SIGNED-LONG`
+(19 signed, 20 unsigned); values past about 9.2e16 overflow the scaled
+i64.
 A store fits the value to the receiving `PIC` the way COBOL does
 without `ROUNDED`: decimal places the field lacks are truncated and
 high-order integer digits it can't hold are dropped (`COMPUTE Q = 7 / 2`
@@ -145,6 +151,9 @@ alnum/alnum) keep value-copy sync. Hex literals `X'4D4341'` (even
 number of hex digits only) give raw byte values — for `VALUE` clauses
 and MOVEs. REDEFINES on OCCURS tables and chained redefinitions are
 rejected at compile time.
+A data item declared `EXTERNAL` (or inside an `EXTERNAL` record) is one
+storage shared by every program unit in the file that declares it; the
+declarations must agree.
 
 **Storage:** both backends lay data out in one byte array the way
 GnuCOBOL does. A group item is its subordinate items' bytes (`MOVE`,
@@ -169,7 +178,14 @@ rt_pack).
   `ADD a TO b GIVING c` (c = a + b, b unchanged),
   `SUBTRACT a FROM b GIVING c` (c = b − a)
 - `COMPUTE x = a + b * (c - d) / e` (parens, unary minus, exact decimals)
-- Intrinsic functions in COMPUTE expressions: `LENGTH(x)`, `INTEGER(x)`, `MAX(a,b,...)`, `MIN(a,b,...)`, `SUM(a,b,...)`, `MEAN(a,b,...)`, `NUMVAL(s)` (results truncated, consistent with `/`)
+- Intrinsic functions in COMPUTE expressions: `LENGTH(x)`, `INTEGER(x)`, `MAX(a,b,...)`, `MIN(a,b,...)`, `SUM(a,b,...)`, `MEAN(a,b,...)`, `NUMVAL(s)`, `MOD(a,b)`, `REM(a,b)`, `ABS(x)`, `STORED-CHAR-LENGTH(x)` (results truncated, consistent with `/`)
+- Intrinsic functions anywhere an operand goes (`MOVE`, `DISPLAY`,
+  `STRING`, conditions, `PERFORM ... UNTIL`, `CALL` arguments), the
+  above plus `TRIM(x [LEADING|TRAILING])`, `UPPER-CASE(x)` and
+  `LOWER-CASE(x)`: the result is computed into a hidden item just
+  before the statement (before every test, in a loop condition). A
+  `TRIM` result shows without its trailing spaces in `DISPLAY` and
+  `STRING`, and `LENGTH(FUNCTION TRIM(x))` counts only what is left.
 - `OCCURS n TIMES` tables with runtime subscripts: `ELEM(I)` reads
   (`DISPLAY T(I)`, `MOVE T(I) TO X`), and `COMPUTE ELEM(I) = ...` /
   `MOVE ... TO ELEM(I)` write, bounds-checked (1..=n) on both backends
@@ -231,7 +247,9 @@ rt_pack).
   matches the file name (else the first unit); uncalled units are
   eliminated as dead code. `GOBACK` inside a called unit returns to
   its caller; `STOP RUN` always ends the run. Arity and
-  numeric/alphanumeric mismatches are compile errors.
+  numeric/alphanumeric mismatches are compile errors. An argument may
+  be a literal (`CALL 'P' USING "text" 42 X'0A'`): it is passed from
+  hidden storage holding its value, always by content.
 - `CALL` of a C function (VM on Linux): a `CALL "name"` that no unit in
   the file answers calls the C function of that name in the running
   process, as `cobc -fstatic-call` does, with up to 8 arguments. `BY
@@ -249,7 +267,8 @@ rt_pack).
   `INTO` the record is read into the FD's own record; each `AT END`
   phrase holds one statement in ferrobol's dialect), `CLOSE f`, with `FD f STATUS IS area`
   two-character FILE STATUS (`00` ok, `10` end-of-file, `35` file not
-  found / already open, `30` open failed)
+  found / already open, `30` open failed); `WRITE rec FROM x` moves
+  `x` into the record first
 
 **Case:** keywords and identifiers are case-insensitive (upper-cased).
 
@@ -274,6 +293,10 @@ folded so its runtime check is preserved.
 
 - Decimals are exact: `VALUE 37.50` * `VALUE 25.00` = `937.50`, no
   floating-point rounding. Division by zero is a runtime error.
+- A LINKAGE item `PIC X ANY LENGTH` takes the length of its CALL
+  argument. Calls are linked statically, so that length is fixed at
+  compile time: every call must pass the same length (a compile error
+  otherwise), and a parameter no call reaches is one character.
 - `PERFORM para` pushes a return address; the paragraph's final `Ret`
   pops it (or halts/falls through when the call stack is empty), which
   mirrors COBOL's fall-through paragraph behavior.

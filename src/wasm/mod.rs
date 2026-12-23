@@ -313,7 +313,7 @@ impl<'a> Gen<'a> {
             named_globals: HashMap::new(),
             c_calls: Vec::new(),
             recursive: false,
-            shows: comp.ins.iter().any(|i| matches!(i, Ins::DisplayVar(_) | Ins::DisplayVarS(..)
+            shows: comp.ins.iter().any(|i| matches!(i, Ins::DisplayVar(_) | Ins::DisplayVarS(..) | Ins::DisplayTrim(_)
                 | Ins::DisplayStr(_) | Ins::DisplayNum(_) | Ins::DisplayPop | Ins::Newline)),
             sets_rc: false,
         }
@@ -351,7 +351,8 @@ impl<'a> Gen<'a> {
         };
         for ins in &self.comp.ins {
             match ins {
-                Ins::LoadVar(i) | Ins::StoreVar(i) | Ins::DisplayVar(i) => {
+                Ins::LoadVar(i) | Ins::StoreVar(i) | Ins::DisplayVar(i) | Ins::DisplayTrim(i)
+                | Ins::StrFn { v: i, .. } => {
                     used.insert(*i);
                 }
                 Ins::LoadVarS(b, c, d) | Ins::StoreVarS(b, c, d) | Ins::DisplayVarS(b, c, d) => {
@@ -1135,6 +1136,31 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 };
                 self.stack.push(Val::Num(v));
             }
+            Ins::FnTrimLen => {
+                let v = match self.pop()? {
+                    Val::Str { code, len } => {
+                        let mut c = with_len(&code, len);
+                        c.call("rtrim").op(op::I64_EXTEND_I32_U);
+                        Num::new(c, true, 100 << 32)
+                    }
+                    _ => {
+                        let mut c = self.raise("LENGTH requires an alphanumeric argument");
+                        c.op(op::UNREACHABLE);
+                        Num::new(c, true, MAX)
+                    }
+                };
+                self.stack.push(Val::Num(v));
+            }
+            Ins::StrFn { v, f } => {
+                let p = self.slot_addr(*v).whole();
+                self.code.add(&p).i32c(self.g.comp.vars[*v].size as i64);
+                match f {
+                    0 => self.code.call("ljust"),
+                    // the first of the letters to change
+                    1 => self.code.i32c(b'a' as i64).call("recase"),
+                    _ => self.code.i32c(b'A' as i64).call("recase"),
+                };
+            }
             Ins::Numval => {
                 let v = self.pop()?;
                 let n = self.to_num(v);
@@ -1184,6 +1210,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
             Ins::DisplayVar(i) => {
                 let v = self.load(*i);
                 self.show(v, Some(*i));
+            }
+            Ins::DisplayTrim(i) => {
+                let c = self.source(&StrSrc::Var(*i), 0);
+                let c = self.trimmed(c);
+                self.end_text();
+                self.code.add(&c).call("out");
             }
             Ins::DisplayVarS(b, c, d) => {
                 let (slot, a) = self.element(*b, *c, *d)?;
@@ -1469,13 +1501,25 @@ impl<'g, 'a> FnGen<'g, 'a> {
 
     /// STRING: build the result in the scratch buffer (a source may be the
     /// receiving item), then store it.
+    /// A text's address and length, its trailing spaces left out.
+    fn trimmed(&mut self, mut c: Code) -> Code {
+        let (a, l) = (self.local(Ty::I32), self.local(Ty::I32));
+        c.op_u(op::LOCAL_SET, l).op_u(op::LOCAL_TEE, a);
+        c.op_u(op::LOCAL_GET, a).op_u(op::LOCAL_GET, l).call("rtrim");
+        c
+    }
+
     fn string(&mut self, parts: &[crate::bytecode::StrPartDesc], dst: usize) {
         let (at, cap) = (self.g.scratch as i64, self.g.comp.vars[dst].size as i64);
         // offset so far, on the WebAssembly stack
         let mut c = Code::new();
         c.i32c(at).i32c(0);
         for p in parts {
-            c.add(&self.source(&p.src, 0));
+            let mut src = self.source(&p.src, 0);
+            if p.trim {
+                src = self.trimmed(src);
+            }
+            c.add(&src);
             if let Some(d) = p.delim.as_ref().and_then(|d| self.delimiter(d)) {
                 let (a, l) = (self.local(Ty::I32), self.local(Ty::I32));
                 c.op_u(op::LOCAL_SET, l).op_u(op::LOCAL_TEE, a);

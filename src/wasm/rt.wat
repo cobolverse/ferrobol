@@ -379,6 +379,41 @@
   (memory.fill (i32.add (local.get $dst) (local.get $l)) (i32.const 32)
                (i32.sub (local.get $cap) (local.get $l))))
 
+;; The length of the $l bytes at $p without their trailing spaces.
+(func $rtrim (param $p i32) (param $l i32) (result i32)
+  (block $done
+    (loop $more
+      (br_if $done (i32.eqz (local.get $l)))
+      (br_if $done (i32.ne (i32.load8_u (i32.sub (i32.add (local.get $p) (local.get $l)) (i32.const 1)))
+                           (i32.const 32)))
+      (local.set $l (i32.sub (local.get $l) (i32.const 1)))
+      (br $more)))
+  (local.get $l))
+
+;; Move the $n bytes at $p left over their leading spaces, padded with
+;; spaces on the right.
+(func $ljust (param $p i32) (param $n i32) (local $k i32)
+  (block $done
+    (loop $more
+      (br_if $done (i32.eq (local.get $k) (local.get $n)))
+      (br_if $done (i32.ne (i32.load8_u (i32.add (local.get $p) (local.get $k))) (i32.const 32)))
+      (local.set $k (i32.add (local.get $k) (i32.const 1)))
+      (br $more)))
+  (call $put (i32.add (local.get $p) (local.get $k)) (i32.sub (local.get $n) (local.get $k))
+             (local.get $p) (local.get $n)))
+
+;; Change the case of the letters $from to $from + 25 in the $n bytes at $p.
+(func $recase (param $p i32) (param $n i32) (param $from i32) (local $c i32)
+  (block $done
+    (loop $more
+      (br_if $done (i32.eqz (local.get $n)))
+      (local.set $c (i32.load8_u (local.get $p)))
+      (if (i32.lt_u (i32.sub (local.get $c) (local.get $from)) (i32.const 26))
+        (then (i32.store8 (local.get $p) (i32.xor (local.get $c) (i32.const 32)))))
+      (local.set $p (i32.add (local.get $p) (i32.const 1)))
+      (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+      (br $more))))
+
 ;; Compare two texts, the shorter one padded with spaces: <0, 0 or >0.
 (func $compare (param $p i32) (param $l i32) (param $q i32) (param $m i32) (result i32)
                (local $a i32) (local $b i32)

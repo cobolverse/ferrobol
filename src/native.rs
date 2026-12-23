@@ -70,6 +70,7 @@ const HELPERS: &[(&str, &[ir::Type], Option<ir::Type>)] = &[
     ("rt_cat_part",     &[I64, I64, I64, I64, I64, I64, I64, I64], Some(I64)),
     ("rt_err",          &[I64, I64, I64], None),
     ("rt_bind_copy",    &[I64, I64], None),
+    ("rt_strfn",        &[I64, I64, I64], None),
 ];
 
 struct Nat {
@@ -478,6 +479,7 @@ impl<'a> Cx<'a> {
     }
     fn band(&self, a: ir::Value, b: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().band(a, b) }
     fn bor(&self, a: ir::Value, b: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().bor(a, b) }
+    fn ushr(&self, a: ir::Value, b: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().ushr(a, b) }
     fn ireduce(&self, ty: ir::Type, v: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().ireduce(ty, v) }
     fn sext(&self, v: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().sextend(I64, v) }
     fn uext(&self, v: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().uextend(I64, v) }
@@ -796,6 +798,62 @@ impl Nat {
                 cx.br(test);
                 cx.at(done);
                 cx.retn(cx.uvar(i));
+            })?;
+
+        // rt_strfn(ptr, len, f) — rewrite a field in place for an
+        // intrinsic function (VM Ins::StrFn): f 0 = drop leading spaces and
+        // pad on the right (TRIM), 1 = upper case, 2 = lower case
+        let sig = self.sig_of("rt_strfn");
+        self.build_fn("rt_strfn", Linkage::Local, &sig,
+            &[], &[("rt_copy", self.fids["rt_copy"]), ("rt_pad", self.fids["rt_pad"])],
+            &|cx: &mut Cx| {
+                let p = cx.param(0); let n = cx.param(1); let f = cx.param(2);
+                let lj = cx.blk(); let cs = cx.blk();
+                cx.brif(cx.icmp(IntCC::Equal, f, cx.c(0)), lj, cs);
+                // ---- left-justify ----
+                cx.at(lj);
+                let k = cx.var(); cx.dvar(k, cx.c(0));
+                let lcond = cx.blk(); let lchk = cx.blk(); let linc = cx.blk();
+                let ldone = cx.blk();
+                cx.br(lcond);
+                cx.at(lcond);
+                let kv = cx.uvar(k);
+                cx.brif(cx.icmp(IntCC::UnsignedLessThan, kv, n), lchk, ldone);
+                cx.at(lchk);
+                let b = cx.ldb(cx.iadd(p, kv));
+                cx.brif(cx.icmp(IntCC::Equal, b, cx.c(32)), linc, ldone);
+                cx.at(linc);
+                cx.dvar(k, cx.iadd(kv, cx.c(1)));
+                cx.br(lcond);
+                cx.at(ldone);
+                let kv = cx.uvar(k);
+                let m = cx.isub(n, kv);
+                // forward byte copy: safe with the destination below the source
+                cx.call("rt_copy", &[p, cx.iadd(p, kv), m]);
+                cx.call("rt_pad", &[cx.iadd(p, m), kv]);
+                cx.ret();
+                // ---- case ----
+                cx.at(cs);
+                let up = cx.icmp(IntCC::Equal, f, cx.c(1));
+                let lo = cx.sel(up, cx.c(97), cx.c(65));
+                let hi = cx.sel(up, cx.c(122), cx.c(90));
+                let delta = cx.sel(up, cx.c(-32), cx.c(32));
+                let i = cx.var(); cx.dvar(i, cx.c(0));
+                let ccond = cx.blk(); let cbody = cx.blk(); let cdone = cx.blk();
+                cx.br(ccond);
+                cx.at(ccond);
+                let iv = cx.uvar(i);
+                cx.brif(cx.icmp(IntCC::UnsignedLessThan, iv, n), cbody, cdone);
+                cx.at(cbody);
+                let a = cx.iadd(p, iv);
+                let b = cx.ldb(a);
+                let inr = cx.band(cx.icmp(IntCC::UnsignedGreaterThanOrEqual, b, lo),
+                                  cx.icmp(IntCC::UnsignedLessThanOrEqual, b, hi));
+                cx.stb(a, cx.sel(inr, cx.iadd(b, delta), b));
+                cx.dvar(i, cx.iadd(iv, cx.c(1)));
+                cx.br(ccond);
+                cx.at(cdone);
+                cx.ret();
             })?;
         Ok(())
     }
@@ -1459,7 +1517,7 @@ impl Nat {
         let sig = self.sig_of("rt_bind_copy");
         self.build_fn("rt_bind_copy", Linkage::Local, &sig,
             &["vars"],
-            &[("rt_copy", self.fids["rt_copy"])],
+            &[("rt_copy", self.fids["rt_copy"]), ("rt_pad", self.fids["rt_pad"])],
             &|cx: &mut Cx| {
                 let block = cx.param(0);
                 let mode = cx.param(1);
@@ -1474,13 +1532,17 @@ impl Nat {
                 cx.at(cont);
                 let e = cx.iadd(cx.iadd(block, cx.c(8)),
                                 cx.imul(cx.uvar(i), cx.c(32)));
-                let src = cx.ld(e, 0);
-                let dst = cx.ld(e, 8);
+                // the table holds offsets into __vars
+                let src = cx.iadd(cx.sym("vars"), cx.ld(e, 0));
+                let dst = cx.iadd(cx.sym("vars"), cx.ld(e, 8));
                 let len = cx.ld(e, 16);
                 let flags = cx.ld(e, 24);
                 let mode1 = cx.icmp(IntCC::Equal, mode, cx.c(1));
                 let from = cx.sel(mode1, dst, src);
                 let to = cx.sel(mode1, src, dst);
+                let pad_in = cx.band(cx.ushr(flags, cx.c(8)), cx.c(0xFF_FFFF));
+                let pad_back = cx.band(cx.ushr(flags, cx.c(32)), cx.c(0xFF_FFFF));
+                let pad = cx.sel(mode1, pad_back, pad_in);
                 let wb = cx.icmp(IntCC::NotEqual,
                                  cx.band(flags, cx.c(2)), cx.c(0));
                 let act = cx.bor(cx.icmp(IntCC::Equal, mode, cx.c(0)), wb);
@@ -1493,6 +1555,8 @@ impl Nat {
                 cx.brif(isb, bytesb, numb);
                 cx.at(bytesb);
                 cx.call("rt_copy", &[to, from, len]);
+                // a longer receiving field is space-filled past the copy
+                cx.call("rt_pad", &[cx.iadd(to, len), pad]);
                 cx.br(next);
                 cx.at(numb);
                 let v = cx.ld(from, 0);
@@ -1683,8 +1747,11 @@ impl Nat {
         //   [count i64] then count x 32-byte entries
         //   (src_off i64, dst_off i64, len i64, flags i64)
         // flags: bit0 = byte-string copy (else 8-byte numeric), bit1 =
-        // writeback (BY REFERENCE). Byte offsets are resolved here against
-        // the final __vars layout.
+        // writeback (BY REFERENCE); bits 8..31 = spaces to pad the callee
+        // field with after a copy-in (its length past `len`), bits 32..55 =
+        // the same for the caller field on copy-back (as VM::convert pads).
+        // Byte offsets are resolved here against the final __vars layout;
+        // rt_bind_copy adds the __vars base.
         let mut cb_bytes: Vec<u8> = Vec::new();
         for ins in &comp.ins {
             if let Ins::CallUnit { binds, .. } = ins {
@@ -1693,11 +1760,16 @@ impl Nat {
                     let (ss, ds) = (&self.vars[b.src], &self.vars[b.dst]);
                     cb_bytes.extend_from_slice(&(ss.off as i64).to_le_bytes());
                     cb_bytes.extend_from_slice(&(ds.off as i64).to_le_bytes());
-                    // numeric binds of the same shape (native_blocker refuses
-                    // others) copy their bytes too: the encodings match
+                    // numeric binds copy their bytes too
                     let len = if b.bytes { b.len } else { ss.len as i64 };
                     cb_bytes.extend_from_slice(&len.to_le_bytes());
-                    let flags: i64 = 1 | if b.writeback { 2 } else { 0 };
+                    let mut flags: i64 = 1 | if b.writeback { 2 } else { 0 };
+                    if b.bytes {
+                        let pad_in = (ds.len as i64 - b.len).clamp(0, 0xFF_FFFF);
+                        let pad_back = (ss.len as i64 - b.len).clamp(0, 0xFF_FFFF);
+                        flags |= pad_in << 8;
+                        flags |= pad_back << 32;
+                    }
                     cb_bytes.extend_from_slice(&flags.to_le_bytes());
                 }
             }
@@ -2006,6 +2078,7 @@ impl Nat {
                     let dlen = dslot.len as i64;
                     let doff = dslot.off as i32;
                     frels.push(("rt_cat_part", self.fids["rt_cat_part"]));
+                    frels.push(("rt_trim_len", self.fids["rt_trim_len"]));
                     let n_parts = parts.len();
                     self.build_fn(&name, Linkage::Local, &Signature::new(isa::CallConv::WindowsFastcall),
                         &gnames, &frels,
@@ -2016,6 +2089,13 @@ impl Nat {
                             for p in &parts {
                                 let (saddr, slen) =
                                     site_src(cx, &p.src, &vars, &strs);
+                                // a FUNCTION TRIM result: without its
+                                // trailing spaces
+                                let slen = if p.trim {
+                                    cx.call("rt_trim_len", &[saddr, slen]).unwrap()
+                                } else {
+                                    slen
+                                };
                                 let (dk, dp, dl) = match &p.delim {
                                     None | Some(StrDelim::Size) =>
                                         (cx.c(0), cx.c(0), cx.c(0)),
@@ -2468,7 +2548,7 @@ impl Nat {
                     Ins::Jmp(_) | Ins::JmpT(_) | Ins::JmpF(_) | Ins::Call(_)
                     | Ins::CallUnit { .. }
                     | Ins::Ret | Ins::Halt | Ins::Raise(_) | Ins::Div
-                    | Ins::FnLen | Ins::FnInt | Ins::OpenFile { .. }
+                    | Ins::FnLen | Ins::FnTrimLen | Ins::FnInt | Ins::OpenFile { .. }
                     | Ins::LoadVarS(..) | Ins::StoreVarS(..)
                     | Ins::DisplayVarS(..) | Ins::ByteSync { .. }
                     | Ins::LoadRef { .. } | Ins::StoreRef { .. }
@@ -2773,6 +2853,37 @@ impl Nat {
                                     cx.retn(cx.c(1));
                                 }
                             }
+                        }
+                        Ins::FnTrimLen => {
+                            let (v, ty) = cx.pop();
+                            match ty {
+                                StTy::Str(_) | StTy::Dyn(_) => {
+                                    let n = cx.str_len(ty);
+                                    let l = cx.call("rt_trim_len", &[v, n]).unwrap();
+                                    cx.push_num(cx.imul(l, cx.c(100)));
+                                    cx.br(next);
+                                }
+                                StTy::Num | StTy::Int => {
+                                    cx.call("rt_err",
+                                        &[cx.iadd(cx.sym("strs"), cx.c(strs[3].0 as i64)),
+                                          cx.c(strs[3].1 as i64),
+                                          cx.c(comp.lines.get(i).copied().unwrap_or(0) as i64)]);
+                                    cx.retn(cx.c(1));
+                                }
+                            }
+                        }
+                        Ins::StrFn { v, f } => {
+                            let sl = &vars[*v];
+                            let a = cx.iadd(cx.sym("vars"), cx.c(sl.off as i64));
+                            cx.call("rt_strfn", &[a, cx.c(sl.len as i64), cx.c(*f as i64)]);
+                            cx.br(next);
+                        }
+                        Ins::DisplayTrim(v) => {
+                            let sl = &vars[*v];
+                            let a = cx.iadd(cx.sym("vars"), cx.c(sl.off as i64));
+                            // the hidden item is always alphanumeric
+                            cx.call("rt_print_trim", &[a, cx.c(sl.len as i64)]);
+                            cx.br(next);
                         }
                         Ins::Numval => {
                             let (v, ty) = cx.pop();

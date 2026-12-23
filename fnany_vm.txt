@@ -1,0 +1,25 @@
+compiled FNANY (33 data items, 1 paragraphs, 388 instructions)
+[Ada Lovelace]
+[Ada Lovelace    ]
+[  Ada Lovelace]
+[LONDON    ]
+[ada lovelace]
+[Ada Love]
+[MIXED CA]
+[London, Ada Lovelace!         ]
+[cd/efg                        ]
+trimmed name matches
+case differs
+stored length +00014
+trimmed length +00012
+LENGTH +00010
+MOD(17,5) +00002
+MOD(-17,5) +00003
+REM(-17,5) -00002
+MOD(17,-5) -00003
+ABS(-42) +00042
+MAX +00009
+I=001
+I=002
+I=003
+first multiple of 7 from 10: 014
