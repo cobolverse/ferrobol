@@ -2,7 +2,8 @@
 # The VM half of run_tests.sh, on Linux, plus the programs in linux/ that
 # only Linux can run (CALLs of C library functions). Every *.cbl with a
 # *_vm.txt reference must print exactly that; every neg/*.cbl must exit
-# non-zero.
+# non-zero. Without the bytecode optimizer (-O0) each program must print the
+# same; only the "compiled ..." line, which counts instructions, may differ.
 set -u
 cd "$(dirname "$0")/.."
 BIN=target/release/ferrobol
@@ -24,6 +25,14 @@ for f in *.cbl linux/*.cbl; do
       echo "FAIL(vm): $name"; diff "${name}_vm.txt" <(echo "$out") | head -6
       fail=$((fail+1))
     fi
+  fi
+  o1=$(grep -v "^compiled " <<< "$out")
+  o0=$(timeout 60 "./$BIN" -O0 "$f" 2>&1); rc0=$?
+  if [ "$rc0" -eq "$rc" ] && [ "$(grep -v "^compiled " <<< "$o0")" == "$o1" ]; then
+    pass=$((pass+1))
+  else
+    echo "FAIL(-O0): $name"; diff <(echo "$o1") <(echo "$o0") | head -6
+    fail=$((fail+1))
   fi
 done
 for f in neg/*.cbl; do
