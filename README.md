@@ -36,9 +36,9 @@ ferrobol prog.cbl --wasm      # compile to a small WebAssembly module, prog.wasm
 ferrobol prog.cbl -O0         # any of these, without the bytecode optimizer
 ```
 
-The bytecode optimizer folds constants and drops unreachable code. It is on
-by default (`-O1`); `-O0` turns it off, to find out whether a wrong answer is
-its fault. A program prints the same either way: `scripts/run_linux_tests.sh`
+The bytecode optimizer folds constants, drops unreachable code and keeps
+numbers whose digits nothing looks at as machine integers. It is on by default
+(`-O1`); `-O0` turns it off, to find out whether a wrong answer is its fault. A program prints the same either way: `scripts/run_linux_tests.sh`
 checks that on the test programs, and crustsmith on random ones.
 
 `--native` writes `<prog>.obj` and `<prog>.exe` next to the source and
@@ -168,7 +168,10 @@ writing: `LINE-TEXT(P:N)`, `LINE-TEXT(P + 5:)`, `ENTRY-TXT(I)(2:1)`,
 backend reads and writes the same bytes: its storage starts as the VM's
 initial bytes, and a numeric item loads and stores through its USAGE
 (machine words inline, zoned and packed decimal through rt_unpack and
-rt_pack).
+rt_pack). An item whose bytes nothing in the program can see (no group
+`MOVE`, `REDEFINES`, `STRING`, `CALL` and so on touches it) needs no digits:
+`src/keep.rs` moves it out of that layout and makes it a machine integer.
+`--wasm` does the same in its own way, with WebAssembly globals.
 
 **Statements:**
 - `DISPLAY` (strings, variables, numbers; multiple items per line)

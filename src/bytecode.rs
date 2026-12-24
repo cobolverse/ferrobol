@@ -198,6 +198,9 @@ pub struct VarDecl {
     /// A hidden FUNCTION TRIM result: DISPLAY, STRING and LENGTH see it
     /// without its trailing spaces.
     pub rtrim: bool,
+    /// A Display or Packed item kept as a machine integer in the machine's
+    /// byte order, because nothing looks at its digits (`crate::keep`).
+    pub kept: bool,
 }
 
 /// A byte-level REDEFINES group: a numeric member and an alphanumeric
@@ -254,11 +257,12 @@ impl VarDecl {
             in_record_table: false,
             redef: false,
             rtrim: false,
+            kept: false,
         }
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Compiled {
     pub ins: Vec<Ins>,
     /// Source line for each instruction (parallel to `ins`); 0 = unknown.
@@ -1730,6 +1734,7 @@ pub fn compile_units_opt(progs: &[Program], entry: usize, optimize: bool) -> Res
                     in_record_table: inherited,
                     redef: redef_under[k],
                     rtrim: d.rtrim,
+                    kept: false,
                 });
             }
             if d.external {
@@ -1927,6 +1932,7 @@ pub fn compile_units_opt(progs: &[Program], entry: usize, optimize: bool) -> Res
         in_record_table: false,
         redef: false,
         rtrim: false,
+        kept: false,
     });
     mem_size += 9;
     for vi in unit_var.iter_mut() {
