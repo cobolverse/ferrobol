@@ -2,16 +2,18 @@
 //!
 //! Front end: cobfront (git dependency: source formats, COPY, parser) ->
 //! `lower` (ferrobol's AST) -> `bytecode` (codegen).
-//! Back ends: `vm` (always) and `native` (Cranelift -> standalone exe,
-//! host targets only). The `wasm32-unknown-unknown` build exposes the
-//! compiler + VM through a small C API in `wasm_api` for the in-browser
-//! playground; file I/O is not available there.
+//! Back ends: `vm` and `wasm` (a standalone WebAssembly module) always, and
+//! `native` (Cranelift -> standalone exe) on host targets only. The
+//! `wasm32-unknown-unknown` build exposes the compiler + VM through a small
+//! C API in `wasm_api` for the in-browser playground; the VM has no file I/O
+//! there.
 
 pub mod ast;
 pub mod bytes;
 pub mod bytecode;
 pub mod lower;
 pub mod vm;
+pub mod wasm;
 pub mod wasm_api;
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -1087,9 +1087,12 @@ impl CG {
                     self.gen_stmts(not_at_end, &[])?;
                     self.label_defs.insert(lend, (self.cur_par, self.here()));
                 } else if at_end.is_empty() {
-                    // discard the success flag
-                    let lnext = self.new_label();
+                    // discard the success flag: jump to the next instruction
+                    // either way
+                    let lnext = self.next_label;
+                    self.next_label += 1;
                     self.jmp_op(Ins::JmpT, Target::Label(lnext));
+                    self.label_defs.insert(lnext, (self.cur_par, self.here()));
                 } else {
                     // ReadRec pushed 1 (ok) / 0 (EOF): jump OVER the AT END
                     // body when the read succeeded
@@ -1567,6 +1570,12 @@ fn calls_to(body: &[Stmt], callee: &str, out: &mut Vec<Vec<String>>) {
 /// their own unit, so two units may reuse names freely. `CALL 'name'`
 /// binds positionally to the callee's LINKAGE SECTION parameters.
 pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String> {
+    compile_units_opt(progs, entry, true)
+}
+
+/// `compile_units`, with the bytecode optimizer on or off (`-O1`, `-O0`). Both
+/// must behave alike: crustsmith's level fuzzing compares them.
+pub fn compile_units_opt(progs: &[Program], entry: usize, optimize: bool) -> Result<Compiled, String> {
     if progs.is_empty() {
         return Err("no program unit in source".into());
     }
@@ -2117,11 +2126,13 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
         }
     }
 
-    // optimization: constant folding (semantics-preserving)
-    fold_constants(&mut ins, &mut lines);
+    if optimize {
+        // optimization: constant folding (semantics-preserving)
+        fold_constants(&mut ins, &mut lines);
 
-    // optimization: dead code elimination (unreachable after Jmp/Halt)
-    dce(&mut ins, &mut lines);
+        // optimization: dead code elimination (unreachable after Jmp/Halt)
+        dce(&mut ins, &mut lines);
+    }
 
     let native_blocker = native_blocker(&ins);
     Ok(Compiled { ins, lines, strs: cg.strs, vars: cg.var_decls, cond88: cg.cond88_defs,

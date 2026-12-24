@@ -1,6 +1,7 @@
 //! Small dependency-free C API around the compiler + VM, used by the
 //! in-browser playground (and by host integration tests). One compiled
-//! program is "prepared" with `fb_compile`, then run with `fb_run`.
+//! program is "prepared" with `fb_compile`, then run with `fb_run` or
+//! compiled to a WebAssembly module of its own with `fb_wasm`.
 //!
 //! Memory contract: all pointers/lengths refer to raw bytes in the
 //! caller's memory (wasm linear memory for the browser build). Output
@@ -18,6 +19,8 @@ thread_local! {
     static OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     /// The currently prepared program (None after fb_free / fb_compile).
     static COMP: RefCell<Option<Compiled>> = const { RefCell::new(None) };
+    /// The module the last fb_wasm built.
+    static MODULE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Push text into the captured output buffer (called by the VM's
@@ -140,9 +143,42 @@ pub unsafe extern "C" fn fb_run(
     rc
 }
 
+/// Compile the prepared program to a WebAssembly module of its own.
+/// Returns 0 on success: the module is `fb_wasm_len` bytes at
+/// `fb_wasm_ptr`, valid until the next fb_wasm or fb_free. On failure
+/// writes the message to `err`/`err_len` and returns 1.
+///
+/// # Safety
+/// `err`/`err_len` (when non-null) must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fb_wasm(err: *mut u8, err_len: *mut i32) -> i32 {
+    let built = COMP.with(|c| match c.borrow().as_ref() {
+        Some(comp) => crate::wasm::build(comp),
+        None => Err("no program prepared (call fb_compile first)".into()),
+    });
+    match built {
+        Ok(m) => {
+            MODULE.with(|b| *b.borrow_mut() = m);
+            0
+        }
+        Err(e) => fail(err, err_len, &e),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fb_wasm_ptr() -> *const u8 {
+    MODULE.with(|b| b.borrow().as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fb_wasm_len() -> i32 {
+    MODULE.with(|b| b.borrow().len() as i32)
+}
+
 /// Drop the prepared program (frees its data on the next compile).
 #[unsafe(no_mangle)]
 pub extern "C" fn fb_free() {
     COMP.with(|c| *c.borrow_mut() = None);
+    MODULE.with(|b| *b.borrow_mut() = Vec::new());
     OUT.with(|o| o.borrow_mut().clear());
 }

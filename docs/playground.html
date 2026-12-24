@@ -27,6 +27,7 @@
   #out { flex:1; background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px 12px; overflow:auto; white-space:pre-wrap; font-size:13px; }
   #out .err { color:var(--err); }
   #out .sys { color:var(--dim); }
+  #save { color:var(--acc); font-size:13px; }
   .hint { color:var(--dim); font-size:12px; margin:6px 2px 0; }
   @media (max-width:820px){ .wrap{ flex-direction:column; height:auto; } textarea,#out{ min-height:260px; } }
 </style>
@@ -36,12 +37,13 @@
   <h1>&gt;_ Ferrobol Playground</h1>
   <a href="index.html">&larr; back to the project page</a>
   <a href="https://github.com/cobolverse/ferrobol">GitHub</a>
-  <span class="hint">the compiler + VM run entirely in your browser via WebAssembly — nothing is sent anywhere</span>
+  <span class="hint">the compiler runs entirely in your browser: run a program on its VM, or compile it to a small .wasm module and keep it. Nothing is sent anywhere</span>
 </header>
 <div class="wrap">
   <div class="col">
     <div class="bar">
-      <button class="primary" id="run">&#9654; Run</button>
+      <button class="primary" id="run" title="Run on the bytecode VM (Ctrl+Enter)">&#9654; Run</button>
+      <button id="compile" title="Compile to a .wasm module of its own, and run that">Compile to .wasm</button>
       <select id="samples">
         <option value="hello">Hello, world</option>
         <option value="call">Multi-unit CALL</option>
@@ -49,15 +51,17 @@
         <option value="string">String handling</option>
         <option value="bytere">Byte-level REDEFINES</option>
         <option value="hexlit">Hex literals</option>
+        <option value="primes">Primes (compare Run and Compile)</option>
+        <option value="files">Files (Compile only)</option>
         <option value="blank">Blank</option>
       </select>
       <button id="share" title="Copy a link to this program">Share</button>
-      <span class="hint">Ctrl+Enter runs &middot; COBOL is fixed-format, keywords case-insensitive</span>
+      <span class="hint">Ctrl+Enter runs, Ctrl+Shift+Enter compiles &middot; COBOL is fixed-format, keywords case-insensitive</span>
     </div>
     <textarea id="src" spellcheck="false"></textarea>
   </div>
   <div class="col">
-    <div class="bar"><strong>Output</strong><span class="hint" id="stats"></span></div>
+    <div class="bar"><strong>Output</strong><a id="save" hidden></a><span class="hint" id="stats"></span></div>
     <div id="out"><span class="sys">Pick a sample and press Run.</span></div>
   </div>
 </div>
@@ -139,6 +143,64 @@ string: `       IDENTIFICATION DIVISION.
            DISPLAY 'WORDS: ' N
            STOP RUN.
 `,
+primes: `       IDENTIFICATION DIVISION.
+       PROGRAM-ID. PRIMES.
+      * Run it on the VM, then compile it to .wasm, and compare the times.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 SIEVE.
+          05 CROSSED PIC 9 OCCURS 100000 TIMES.
+       01 I       PIC 9(6).
+       01 J       PIC 9(6).
+       01 SQ      PIC 9(11).
+       01 FOUND   PIC 9(6) VALUE 0.
+       PROCEDURE DIVISION.
+           PERFORM VARYING I FROM 1 BY 1 UNTIL I > 100000
+               MOVE 0 TO CROSSED(I)
+           END-PERFORM
+           PERFORM VARYING I FROM 2 BY 1 UNTIL I > 100000
+               IF CROSSED(I) = 0
+                   ADD 1 TO FOUND
+                   COMPUTE SQ = I * I
+                   IF SQ <= 100000
+                       PERFORM VARYING J FROM SQ BY I UNTIL J > 100000
+                           MOVE 1 TO CROSSED(J)
+                       END-PERFORM
+                   END-IF
+               END-IF
+           END-PERFORM
+           DISPLAY 'PRIMES UP TO 100000: ' FOUND
+           STOP RUN.
+`,
+files: `       IDENTIFICATION DIVISION.
+       PROGRAM-ID. FILES.
+      * A compiled program can open files; the page keeps them in memory.
+       DATA DIVISION.
+       FILE SECTION.
+       FD GUESTS STATUS IS FS.
+       01 GUEST PIC X(12).
+       WORKING-STORAGE SECTION.
+       01 FS PIC X(2).
+       PROCEDURE DIVISION.
+           OPEN OUTPUT GUESTS
+           MOVE 'GRACE HOPPER' TO GUEST
+           WRITE GUEST
+           MOVE 'JEAN SAMMET' TO GUEST
+           WRITE GUEST
+           CLOSE GUESTS
+           OPEN INPUT GUESTS
+           IF FS NOT = '00'
+               DISPLAY 'NO FILES ON THE VM: PRESS COMPILE TO .WASM'
+           END-IF
+           PERFORM UNTIL FS NOT = '00'
+               READ GUESTS
+               IF FS = '00'
+                   DISPLAY 'HELLO ' GUEST
+               END-IF
+           END-PERFORM
+           CLOSE GUESTS
+           STOP RUN.
+`,
 blank: `       IDENTIFICATION DIVISION.
        PROGRAM-ID. MINE.
        DATA DIVISION.
@@ -207,7 +269,7 @@ async function boot() {
   const { instance } = await WebAssembly.instantiateStreaming(resp, {});
   W = instance.exports;
   W.memory.grow(8);
-  $('run').disabled = false;
+  $('run').disabled = $('compile').disabled = false;
   run();
 }
 
@@ -216,20 +278,24 @@ async function boot() {
 const bytes = () => new Uint8Array(W.memory.buffer);
 const i32at = off => new Int32Array(W.memory.buffer, off, 1)[0];
 const text = (off, len) => len > 0 ? new TextDecoder().decode(bytes().slice(off, off + len)) : '';
-function run() {
-  if (!W) return;
-  const t0 = performance.now();
+// Compile the source for fb_run or fb_wasm: '' or the error message.
+function compileSource() {
   const src = new TextEncoder().encode($('src').value);
   if (src.length >= OUT_OFF - SRC_OFF) {
-    showResult('', 'source too long for the playground (max ' + (OUT_OFF - SRC_OFF - 1) + ' bytes)', 1, 0);
-    return;
+    return 'source too long for the playground (max ' + (OUT_OFF - SRC_OFF - 1) + ' bytes)';
   }
   bytes().fill(0, SRC_OFF, SRC_OFF + src.length + 1);
   bytes().set(src, SRC_OFF);
   new Int32Array(W.memory.buffer, ERRL_OFF, 1)[0] = 0;
   new Int32Array(W.memory.buffer, OUTL_OFF, 1)[0] = 0;
-  let rc = W.fb_compile(SRC_OFF, src.length, ERR_OFF, ERRL_OFF);
-  let err = text(ERR_OFF, i32at(ERRL_OFF)), out = '';
+  const rc = W.fb_compile(SRC_OFF, src.length, ERR_OFF, ERRL_OFF);
+  return rc === 0 ? '' : text(ERR_OFF, i32at(ERRL_OFF)) || 'error';
+}
+function run() {
+  if (!W) return;
+  $('save').hidden = true;
+  const t0 = performance.now();
+  let err = compileSource(), out = '', rc = err ? 1 : 0;
   if (rc === 0) {
     new Int32Array(W.memory.buffer, ERRL_OFF, 1)[0] = 0;
     rc = W.fb_run(OUT_OFF, OUT_MAX, OUTL_OFF, ERR_OFF, ERRL_OFF);
@@ -237,6 +303,32 @@ function run() {
     err = text(ERR_OFF, i32at(ERRL_OFF));
   }
   showResult(out, err, rc, performance.now() - t0);
+}
+// Compile the program to a WebAssembly module of its own, run that, and
+// offer it for download.
+let moduleUrl = null;
+async function compile() {
+  if (!W) return;
+  $('save').hidden = true;
+  let err = compileSource();
+  if (!err && W.fb_wasm(ERR_OFF, ERRL_OFF) !== 0) err = text(ERR_OFF, i32at(ERRL_OFF));
+  if (err) return showResult('', err, 1, 0);
+  const wasm = bytes().slice(W.fb_wasm_ptr(), W.fb_wasm_ptr() + W.fb_wasm_len());
+  const name = ($('src').value.match(/PROGRAM-ID\.\s*([\w-]+)/i)?.[1] ?? 'program').toLowerCase() + '.wasm';
+  if (moduleUrl) URL.revokeObjectURL(moduleUrl);
+  moduleUrl = URL.createObjectURL(new Blob([wasm], { type: 'application/wasm' }));
+  Object.assign($('save'), { href: moduleUrl, download: name, hidden: false,
+    textContent: '\u2193 ' + name + ' (' + wasm.length.toLocaleString('en') + ' bytes)' });
+  try {
+    const { runCobol } = await import('./cobol-wasm.js');
+    const module = await WebAssembly.compile(wasm);
+    const t0 = performance.now();
+    const r = await runCobol(module);
+    // RETURN-CODE alone is not a failure to report
+    showResult(r.stdout, r.stderr, r.stderr ? 1 : 0, performance.now() - t0);
+  } catch (e) {
+    showResult('', e.message, 1, 0);
+  }
 }
 function showResult(out, err, rc, ms) {
   const outEl = $('out');
@@ -278,15 +370,16 @@ $('samples').addEventListener('change', e => {
   $('src').value = SAMPLES[e.target.value] ?? '';
 });
 $('run').addEventListener('click', run);
+$('compile').addEventListener('click', compile);
 $('src').addEventListener('keydown', e => {
-  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); run(); }
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); e.shiftKey ? compile() : run(); }
   if (e.key === 'Tab') {
     e.preventDefault();
     const t = e.target, s = t.selectionStart;
     t.setRangeText('        ', s, t.selectionEnd, 'end');
   }
 });
-$('run').disabled = true;
+$('run').disabled = $('compile').disabled = true;
 boot().catch(e => {
   $('out').innerHTML = '<span class="err">Failed to load the compiler: ' + e + '</span>';
 });

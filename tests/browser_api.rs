@@ -48,3 +48,19 @@ fn compile_error_reported() {
     assert_eq!(rc, 1);
     assert!(String::from_utf8_lossy(&err).contains("NOPE"), "{:?}", err);
 }
+
+#[test]
+fn compiles_to_a_module() {
+    let src = "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. HELLO.\n       PROCEDURE DIVISION.\n           DISPLAY \"HELLO WASM\".\n           STOP RUN.\n";
+    let mut err = vec![0u8; 4096];
+    let mut err_len = 0i32;
+    // nothing prepared yet on this thread
+    assert_eq!(unsafe { api::fb_wasm(err.as_mut_ptr(), &mut err_len) }, 1);
+    assert_eq!(unsafe { api::fb_compile(src.as_ptr(), src.len() as i32, err.as_mut_ptr(), &mut err_len) }, 0);
+    assert_eq!(unsafe { api::fb_wasm(err.as_mut_ptr(), &mut err_len) }, 0);
+    let m = unsafe { std::slice::from_raw_parts(api::fb_wasm_ptr(), api::fb_wasm_len() as usize) };
+    assert!(m.starts_with(b"\0asm\x01\0\0\0"));
+    assert!(m.windows(11).any(|w| w == b"HELLO WASM\n"));
+    api::fb_free();
+    assert_eq!(api::fb_wasm_len(), 0);
+}
