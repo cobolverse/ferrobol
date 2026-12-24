@@ -3,6 +3,8 @@
 // Lowers the stack bytecode to x86-64 machine code via Cranelift, emits a
 // COFF object, links with rust-lld (GNU flavor) against the self-contained
 // kernel32 import library -> standalone .exe, no deps beyond kernel32.dll.
+// On Linux it emits an ELF object instead and links it with cc against the
+// C library; the kernel32 calls become local shims (emit_linux_shims).
 //
 // All program state lives in static data objects (__vars, __strs, an output
 // buffer, a shadow call stack), so the machine stack sees only tiny frames.
@@ -14,9 +16,9 @@ use cranelift_codegen::{isa, settings, Context};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
 use cranelift_module::{default_libcall_names, DataDescription, DataId, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
-use crate::ast::{CmpOp, Item};
+use crate::ast::CmpOp;
 use crate::bytecode::*;
-use crate::vm::{init_values, Value};
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -31,18 +33,21 @@ const I8: ir::Type = types::I8;
 
 fn merr<E: std::fmt::Display>(e: E) -> String { e.to_string() }
 
-/// Layout of one data variable inside __vars.
+/// Layout of one data variable inside __vars: the VM's byte layout
+/// (VarDecl::off/size), so group items, tables of records and REDEFINES
+/// share bytes on both backends.
 #[derive(Clone)]
 struct VarSlot {
+    /// byte offset in __vars; `len` is the item's size in bytes
     off: u32, len: usize, alnum: bool, dec: i32, int: i32,
     /// PIC carried a leading S: DISPLAY shows `+` for values >= 0
     signed: bool,
-    /// byte-group index when this slot is a member of a mixed
-    /// numeric/alnum REDEFINES overlay (shared true storage bytes)
-    bg: Option<usize>,
-    /// per-element REDEFINES partner slot (table overlays link element
-    /// k to element k; None for plain slots)
-    link: Option<usize>,
+    /// how a numeric item's value is held in its bytes
+    usage: crate::ast::Usage,
+}
+
+impl VarSlot {
+    fn ndigits(&self) -> i32 { self.int + self.dec }
 }
 
 /// Runtime helpers: (name, params, ret).
@@ -81,12 +86,45 @@ struct Nat {
     f_closehandle: FuncId,
     f_getsh: FuncId,
     f_exit: FuncId,
+    /// Linux: the C library functions the Windows-shaped shims call.
+    libc: Option<Libc>,
+    /// C functions the program CALLs, by name (sorted, for a stable order)
+    cfuns: std::collections::BTreeMap<String, FuncId>,
     sites: Vec<(usize, FuncId)>,
 }
 
+/// The C library functions a Linux build imports. The generated code calls
+/// the same six "kernel32" entry points on every target; on Linux those are
+/// local shims (GetStdHandle, WriteFile, ...) over these.
+#[derive(Clone, Copy)]
+struct Libc {
+    write: FuncId,
+    read: FuncId,
+    open: FuncId,
+    creat: FuncId,
+    close: FuncId,
+    exit: FuncId,
+}
+
+/// True when the native backend targets Linux (ELF, the C library) rather
+/// than Windows (COFF, kernel32): it follows the host ferrobol runs on.
+pub const LINUX: bool = cfg!(target_os = "linux");
+
 /// Stack type tag for lowering the value stack.
 #[derive(Clone, Copy)]
-enum StTy { Num, Str(usize) }
+enum StTy {
+    /// a number, scaled by 100
+    Num,
+    /// a whole number, not scaled: what a binary item with no decimal
+    /// places loads as. pop() scales it; pop_raw() leaves it for the
+    /// consumers that can use it as it is.
+    Int,
+    /// text at an address, `n` bytes long
+    Str(usize),
+    /// text whose length is only known at run time (reference
+    /// modification): the length is in this variable
+    Dyn(Variable),
+}
 
 /// Per-destination block set for a StrSplit site.
 #[derive(Clone, Copy)]
@@ -111,6 +149,261 @@ fn fit_num(cx: &Cx, v: ir::Value, int: i32, dec: i32) -> ir::Value {
     v
 }
 
+
+/// The integer type of a binary item `n` bytes wide.
+fn bin_ty(n: usize) -> ir::Type {
+    match n { 1 => I8, 2 => types::I16, 4 => I32, _ => I64 }
+}
+
+/// Load the numeric item `sl` at `a` as the scaled-by-100 value the
+/// value stack carries, the way vm::decode_num reads its bytes.
+fn ld_num(cx: &Cx, sl: &VarSlot, a: ir::Value) -> ir::Value {
+    use crate::ast::Usage;
+    match sl.usage {
+        Usage::Display | Usage::Packed => cx.call("rt_unpack",
+            &[a, cx.c(sl.ndigits() as i64), cx.c(sl.dec as i64),
+              cx.c((sl.usage == Usage::Packed) as i64)]).unwrap(),
+        Usage::BinNative | Usage::BinBig => {
+            let ty = bin_ty(sl.len);
+            let mut v = cx.ldt(ty, a);
+            if sl.usage == Usage::BinBig && ty != I8 {
+                v = cx.bswap(v);
+            }
+            if ty != I64 {
+                v = if sl.signed { cx.sext(v) } else { cx.uext(v) };
+            }
+            if sl.dec <= 2 {
+                cx.imul(v, cx.c(10i64.pow((2 - sl.dec) as u32)))
+            } else {
+                cx.sdiv(v, cx.c(10i64.pow((sl.dec - 2).min(18) as u32)))
+            }
+        }
+    }
+}
+
+/// Store the scaled value `v` (already fitted to the PICTURE) into the
+/// numeric item `sl` at `a`, the way vm::encode_num writes its bytes.
+fn st_num(cx: &Cx, sl: &VarSlot, a: ir::Value, v: ir::Value) {
+    use crate::ast::Usage;
+    match sl.usage {
+        Usage::Display | Usage::Packed => {
+            // a negative value keeps its sign even in an unsigned field,
+            // as on the VM
+            let neg = cx.uext(cx.icmp(IntCC::SignedLessThan, v, cx.c(0)));
+            let signed = cx.bor(cx.c(sl.signed as i64), neg);
+            cx.call("rt_pack", &[a, v, cx.c(sl.ndigits() as i64), cx.c(sl.dec as i64),
+                                 signed, cx.c((sl.usage == Usage::Packed) as i64)]);
+        }
+        Usage::BinNative | Usage::BinBig => {
+            let mut x = if sl.dec <= 2 {
+                cx.sdiv(v, cx.c(10i64.pow((2 - sl.dec) as u32)))
+            } else {
+                cx.imul(v, cx.c(10i64.pow((sl.dec - 2).min(18) as u32)))
+            };
+            let ty = bin_ty(sl.len);
+            if ty != I64 {
+                x = cx.ireduce(ty, x);
+            }
+            if sl.usage == Usage::BinBig && ty != I8 {
+                x = cx.bswap(x);
+            }
+            cx.stt(x, a);
+        }
+    }
+}
+
+/// The value of numeric slot `v` (unsubscripted).
+fn ld_var(cx: &Cx, vars: &[VarSlot], v: usize) -> ir::Value {
+    let sl = &vars[v];
+    ld_num(cx, sl, cx.iadd(cx.sym("vars"), cx.c(sl.off as i64)))
+}
+
+/// Store the scaled value `x` (already fitted) into numeric slot `v`.
+fn st_var(cx: &Cx, vars: &[VarSlot], v: usize, x: ir::Value) {
+    let sl = &vars[v];
+    st_num(cx, sl, cx.iadd(cx.sym("vars"), cx.c(sl.off as i64)), x)
+}
+
+
+/// Bytes from one element of the table at slot `base` to the next (a
+/// table of records repeats the whole record).
+fn elem_stride(vars: &[VarSlot], base: usize, count: usize) -> i64 {
+    if count > 1 { vars[base + 1].off as i64 - vars[base].off as i64 } else { 0 }
+}
+
+/// Store the popped value `val` (of stack type `sty`) into item `sl` at
+/// `dst`: text is copied and space-padded or cut; a number is formatted
+/// into an alphanumeric item, or fitted to the PICTURE and encoded in the
+/// numeric item's USAGE; text into a numeric item is a numeric conversion.
+fn store_item(cx: &Cx, sl: &VarSlot, dst: ir::Value, val: ir::Value, sty: StTy) {
+    let (val, sty) = match sty {
+        StTy::Int if is_int_slot(sl) => {
+            st_word(cx, sl, dst, val);
+            return;
+        }
+        StTy::Int => (cx.imul(val, cx.c(100)), StTy::Num),
+        other => (val, other),
+    };
+    if sl.alnum {
+        match sty {
+            StTy::Num | StTy::Int => {
+                cx.call("rt_format_num",
+                    &[dst, val, cx.c(sl.dec as i64), cx.c(sl.int as i64), cx.c(sl.len as i64)]);
+            }
+            StTy::Str(slen) => {
+                let m = sl.len.min(slen);
+                if m > 0 {
+                    cx.call("rt_copy", &[dst, val, cx.c(m as i64)]);
+                }
+                if sl.len > m {
+                    cx.call("rt_pad", &[cx.iadd(dst, cx.c(m as i64)), cx.c((sl.len - m) as i64)]);
+                }
+            }
+            StTy::Dyn(lv) => {
+                let n = cx.uvar(lv);
+                let room = cx.c(sl.len as i64);
+                let m = cx.sel(cx.icmp(IntCC::SignedLessThan, n, room), n, room);
+                cx.call("rt_copy", &[dst, val, m]);
+                cx.call("rt_pad", &[cx.iadd(dst, m), cx.isub(room, m)]);
+            }
+        }
+    } else {
+        let x = match sty {
+            StTy::Num | StTy::Int => val,
+            StTy::Str(_) | StTy::Dyn(_) => cx.call("rt_parse_num", &[val, cx.str_len(sty)]).unwrap(),
+        };
+        let x = fit_num(cx, x, sl.int, sl.dec);
+        st_num(cx, sl, dst, x);
+    }
+}
+
+
+/// The address of item `base`, subscripted when `sub` (the subscript is
+/// popped and bounds-checked against `count`, or the DEPENDING ON item).
+#[allow(clippy::too_many_arguments)]
+fn elem_at(cx: &mut Cx, vars: &[VarSlot], strs: &[(u32, usize)], base: usize, count: usize,
+           dep: usize, sub: bool, line: i64) -> ir::Value {
+    let sl = &vars[base];
+    let a0 = cx.iadd(cx.sym("vars"), cx.c(sl.off as i64));
+    if !sub {
+        return a0;
+    }
+    let s = cx.pop_int();
+    let bound = if dep == usize::MAX {
+        cx.c(count as i64)
+    } else {
+        cx.sdiv(ld_var(cx, vars, dep), cx.c(100))
+    };
+    let bad = cx.bor(cx.icmp(IntCC::SignedLessThan, s, cx.c(1)),
+                     cx.icmp(IntCC::SignedGreaterThan, s, bound));
+    let okb = cx.blk();
+    let errb = cx.blk();
+    cx.brif(bad, errb, okb);
+    cx.at(errb);
+    cx.call("rt_err", &[cx.iadd(cx.sym("strs"), cx.c(strs[0].0 as i64)),
+                        cx.c(strs[0].1 as i64), cx.c(line)]);
+    cx.retn(cx.c(1));
+    cx.at(okb);
+    cx.iadd(a0, cx.imul(cx.isub(s, cx.c(1)), cx.c(elem_stride(vars, base, count))))
+}
+
+/// Address and length of a reference-modified item: the stack holds the
+/// subscript when `sub`, the start, and the length when `has_len`, as
+/// for vm::ref_bytes. A slice outside the item is a runtime error.
+#[allow(clippy::too_many_arguments)]
+fn refmod_at(cx: &mut Cx, vars: &[VarSlot], strs: &[(u32, usize)], base: usize, count: usize,
+             dep: usize, sub: bool, has_len: bool, line: i64) -> (ir::Value, ir::Value) {
+    let len = if has_len { Some(cx.pop_int()) } else { None };
+    let start = cx.pop_int();
+    let a = elem_at(cx, vars, strs, base, count, dep, sub, line);
+    let size = cx.c(vars[base].len as i64);
+    let n = match len {
+        Some(l) => l,
+        None => cx.iadd(cx.isub(size, start), cx.c(1)),
+    };
+    let end = cx.iadd(start, n); // one past the last byte, 1-based
+    let bad = cx.bor(cx.bor(cx.icmp(IntCC::SignedLessThan, start, cx.c(1)),
+                            cx.icmp(IntCC::SignedLessThan, n, cx.c(1))),
+                     cx.icmp(IntCC::SignedGreaterThan, end, cx.iadd(size, cx.c(1))));
+    let okb = cx.blk();
+    let errb = cx.blk();
+    cx.brif(bad, errb, okb);
+    cx.at(errb);
+    cx.call("rt_err", &[cx.iadd(cx.sym("strs"), cx.c(strs[4].0 as i64)),
+                        cx.c(strs[4].1 as i64), cx.c(line)]);
+    cx.retn(cx.c(1));
+    cx.at(okb);
+    (cx.iadd(a, cx.isub(start, cx.c(1))), n)
+}
+
+
+/// Copy slot `from` into slot `to` as the VM's CALL binds do: the value
+/// is converted to `to`'s declaration (text copied and padded or cut, a
+/// number fitted to the PICTURE and encoded in the USAGE).
+fn copy_slot(cx: &Cx, vars: &[VarSlot], from: usize, to: usize) {
+    let fs = &vars[from];
+    let a = cx.iadd(cx.sym("vars"), cx.c(fs.off as i64));
+    let d = cx.iadd(cx.sym("vars"), cx.c(vars[to].off as i64));
+    if fs.alnum {
+        store_item(cx, &vars[to], d, a, StTy::Str(fs.len));
+    } else {
+        let v = ld_num(cx, fs, a);
+        store_item(cx, &vars[to], d, v, StTy::Num);
+    }
+}
+
+
+/// A binary item with no decimal places: it loads as an unscaled whole
+/// number (StTy::Int).
+fn is_int_slot(sl: &VarSlot) -> bool {
+    use crate::ast::Usage;
+    !sl.alnum && sl.dec == 0 && matches!(sl.usage, Usage::BinNative | Usage::BinBig)
+}
+
+/// The raw machine word of binary item `sl` at `a`, sign- or zero-extended.
+fn ld_word(cx: &Cx, sl: &VarSlot, a: ir::Value) -> ir::Value {
+    use crate::ast::Usage;
+    let ty = bin_ty(sl.len);
+    let mut v = cx.ldt(ty, a);
+    if sl.usage == Usage::BinBig && ty != I8 {
+        v = cx.bswap(v);
+    }
+    if ty != I64 {
+        v = if sl.signed { cx.sext(v) } else { cx.uext(v) };
+    }
+    v
+}
+
+/// Store whole number `x` into binary item `sl` (no decimal places) at
+/// `a`, cut to its PICTURE's digits as fit_num cuts a scaled value.
+fn st_word(cx: &Cx, sl: &VarSlot, a: ir::Value, x: ir::Value) {
+    use crate::ast::Usage;
+    let mut x = x;
+    if (0..=16).contains(&sl.int) {
+        x = cx.srem(x, cx.c(10i64.pow(sl.int as u32)));
+    }
+    let ty = bin_ty(sl.len);
+    if ty != I64 {
+        x = cx.ireduce(ty, x);
+    }
+    if sl.usage == Usage::BinBig && ty != I8 {
+        x = cx.bswap(x);
+    }
+    cx.stt(x, a);
+}
+
+/// Push the value of numeric item `sl` at `a`: a whole number unscaled
+/// when the item is binary with no decimals, else scaled by 100.
+fn push_item_num(cx: &mut Cx, sl: &VarSlot, a: ir::Value) {
+    if is_int_slot(sl) {
+        let x = ld_word(cx, sl, a);
+        cx.push_int(x);
+    } else {
+        let x = ld_num(cx, sl, a);
+        cx.push_num(x);
+    }
+}
+
 /// A StrSplit destination, precomputed at emit time.
 struct SDest { off: i32, len: i64, dk: i64, lit: Option<usize> }
 
@@ -124,6 +417,8 @@ struct Cx<'a> {
     params: Vec<ir::Value>,
     // value stack (variable slots reused across expressions)
     vars: Vec<Variable>,
+    /// per-depth length variables for StTy::Dyn entries
+    lvars: Vec<Variable>,
     stack: Vec<(Variable, StTy)>,
 }
 
@@ -132,7 +427,7 @@ impl<'a> Cx<'a> {
            syms: HashMap<&'static str, ir::Value>,
            f: HashMap<String, ir::FuncRef>,
            params: Vec<ir::Value>) -> Self {
-        Cx { fb, syms, f, params, vars: Vec::new(), stack: Vec::new() }
+        Cx { fb, syms, f, params, vars: Vec::new(), lvars: Vec::new(), stack: Vec::new() }
     }
     fn c(&self, n: i64) -> ir::Value { self.fb.borrow_mut().ins().iconst(I64, n) }
     fn c32(&self, n: i32) -> ir::Value { self.fb.borrow_mut().ins().iconst(I32, n as i64) }
@@ -186,6 +481,21 @@ impl<'a> Cx<'a> {
     fn bor(&self, a: ir::Value, b: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().bor(a, b) }
     fn ushr(&self, a: ir::Value, b: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().ushr(a, b) }
     fn ireduce(&self, ty: ir::Type, v: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().ireduce(ty, v) }
+    fn sext(&self, v: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().sextend(I64, v) }
+    fn uext(&self, v: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().uextend(I64, v) }
+    fn uext32(&self, v: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().uextend(I32, v) }
+    /// Load a `ty`-wide integer at `addr` (no alignment assumed).
+    fn ldt(&self, ty: ir::Type, addr: ir::Value) -> ir::Value {
+        self.fb.borrow_mut().ins().load(ty, ir::MemFlagsData::new(), addr, Offset32::new(0))
+    }
+    /// Store `v` (any integer width) at `addr`.
+    fn stt(&self, v: ir::Value, addr: ir::Value) {
+        self.fb.borrow_mut().ins().store(ir::MemFlagsData::new(), v, addr, Offset32::new(0));
+    }
+    fn bswap(&self, v: ir::Value) -> ir::Value { self.fb.borrow_mut().ins().bswap(v) }
+    fn st32(&self, addr: ir::Value, v: ir::Value) {
+        self.fb.borrow_mut().ins().store(ir::MemFlagsData::new(), v, addr, Offset32::new(0));
+    }
     fn var(&mut self) -> Variable { self.fb.borrow_mut().declare_var(I64) }
     fn dvar(&self, v: Variable, val: ir::Value) { self.fb.borrow_mut().def_var(v, val); }
     fn uvar(&self, v: Variable) -> ir::Value { self.fb.borrow_mut().use_var(v) }
@@ -193,13 +503,8 @@ impl<'a> Cx<'a> {
     fn call(&self, name: &str, args: &[ir::Value]) -> Option<ir::Value> {
         let fref = *self.f.get(name).expect("funcref");
         let inst = self.fb.borrow_mut().ins().call(fref, args);
-        let ret = helper_ret(name);
-        if ret.is_some() {
-            let fb = self.fb.borrow();
-            Some(fb.inst_results(inst)[0])
-        } else {
-            None
-        }
+        let fb = self.fb.borrow();
+        fb.inst_results(inst).first().copied()
     }
     fn param(&self, i: usize) -> ir::Value { self.params[i] }
     fn push_num(&mut self, v: ir::Value) {
@@ -216,9 +521,48 @@ impl<'a> Cx<'a> {
         self.fb.borrow_mut().def_var(var, addr);
         self.stack.push((var, StTy::Str(len)));
     }
+    /// Push text of a run-time length: its address and its length.
+    fn push_dyn(&mut self, addr: ir::Value, len: ir::Value) {
+        let d = self.stack.len();
+        if self.vars.len() <= d { self.vars.push(self.fb.borrow_mut().declare_var(I64)); }
+        while self.lvars.len() <= d { let v = self.fb.borrow_mut().declare_var(I64); self.lvars.push(v); }
+        let var = self.vars[d];
+        let lv = self.lvars[d];
+        self.fb.borrow_mut().def_var(var, addr);
+        self.fb.borrow_mut().def_var(lv, len);
+        self.stack.push((var, StTy::Dyn(lv)));
+    }
+    /// The length of a text stack entry, as a value.
+    fn str_len(&self, ty: StTy) -> ir::Value {
+        match ty {
+            StTy::Str(n) => self.c(n as i64),
+            StTy::Dyn(lv) => self.uvar(lv),
+            StTy::Num | StTy::Int => self.c(0),
+        }
+    }
+    /// Pop a value; a whole number comes back scaled by 100, as Num.
     fn pop(&mut self) -> (ir::Value, StTy) {
+        match self.pop_raw() {
+            (v, StTy::Int) => (self.imul(v, self.c(100)), StTy::Num),
+            other => other,
+        }
+    }
+    /// Pop a value as it was pushed, StTy::Int included.
+    fn pop_raw(&mut self) -> (ir::Value, StTy) {
         let (var, ty) = self.stack.pop().expect("stack underflow");
         (self.fb.borrow_mut().use_var(var), ty)
+    }
+    /// Pop a number's integer part (a subscript, a slice's start or length).
+    fn pop_int(&mut self) -> ir::Value {
+        match self.pop_raw() {
+            (v, StTy::Int) => v,
+            (v, _) => self.sdiv(v, self.c(100)),
+        }
+    }
+    /// Push a whole number, unscaled.
+    fn push_int(&mut self, v: ir::Value) {
+        self.push_num(v);
+        if let Some(e) = self.stack.last_mut() { e.1 = StTy::Int; }
     }
     /// Dispatch on a runtime value to one of the pre-created blocks
     /// (jump table; used for the shadow-callstack `Ret`).
@@ -235,18 +579,6 @@ impl<'a> Cx<'a> {
     }
 }
 
-fn helper_ret(name: &str) -> Option<ir::Type> {
-    // Windows import return types (not in HELPERS).
-    match name {
-        "getsh" => return Some(I64),        // GetStdHandle -> HANDLE
-        "writefile" => return Some(I32),    // WriteFile -> BOOL
-        "createfile" => return Some(I64),   // CreateFileA -> HANDLE
-        "readfile" => return Some(I32),     // ReadFile -> BOOL
-        "closehandle" => return Some(I32),  // CloseHandle -> BOOL
-        _ => {}
-    }
-    HELPERS.iter().find(|h| h.0 == name).and_then(|h| h.2)
-}
 
 
 
@@ -297,6 +629,23 @@ impl Nat {
         if dump { println!("{}", ctx.func); }
         self.module.define_function(fid, &mut ctx)
             .map_err(|e| format!("{}: {:?}", name, e))?;
+        // FERROBOL_SRCMAP=file: write "start end instruction" code ranges of
+        // cobol_main, to map a profiler's addresses back to the bytecode
+        if name == "cobol_main" {
+            if let Ok(path) = std::env::var("FERROBOL_SRCMAP") {
+                if let Some(cc) = ctx.compiled_code() {
+                    let mut out = String::new();
+                    let base = ctx.func.params.base_srcloc();
+                    for r in cc.buffer.get_srclocs_sorted() {
+                        let l = if r.loc.is_rel() { r.loc.as_rel().expand(base) } else { r.loc.as_abs() };
+                        if !l.is_default() {
+                            out.push_str(&format!("{} {} {}\n", r.start, r.end, l.bits() - 1));
+                        }
+                    }
+                    let _ = std::fs::write(path, out);
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -661,7 +1010,7 @@ impl Nat {
                 let ov = cx.band(islastb, cx.band(notdig, cx.bor(isbrb, isaib)));
                 let valid = cx.bor(isdigb, cx.band(islastb, cx.bor(isbrb, isaib)));
                 let digit = cx.sel(isdigb, cx.isub(b, cx.c(48)),
-                               cx.sel(isbrb, cx.c(0), cx.isub(b, cx.c(65))));
+                               cx.sel(isbrb, cx.c(0), cx.isub(b, cx.c(64)))); // 'A' = 1
                 cx.dvar(zd, cx.iadd(cx.imul(cx.uvar(zd), cx.c(10)), digit));
                 cx.dvar(zneg, cx.bor(cx.uvar(zneg), cx.sel(ov, cx.c(1), cx.c(0))));
                 cx.dvar(zbad, cx.bor(cx.uvar(zbad), cx.sel(valid, cx.c(0), cx.c(1))));
@@ -820,40 +1169,40 @@ impl Nat {
                 cx.retn(cx.c(-1));
             })?;
 
-        // rt_str_cmp(a, alen, b, blen) -> i64 (-1/0/1), trailing-trimmed compare
+        // rt_str_cmp(a, alen, b, blen) -> i64 (-1/0/1): COBOL's compare,
+        // the shorter side taken as padded with spaces. It stops at the
+        // first difference, so a long field costs only what is compared.
         let sig = self.sig_of("rt_str_cmp");
         self.build_fn("rt_str_cmp", Linkage::Local, &sig,
-            &[], &[("rt_trim_len", self.fids["rt_trim_len"])],
+            &["space"], &[],
             &|cx: &mut Cx| {
                 let a = cx.param(0); let al = cx.param(1);
                 let b = cx.param(2); let bl = cx.param(3);
-                let la = cx.call("rt_trim_len", &[a, al]).unwrap();
-                let lb = cx.call("rt_trim_len", &[b, bl]).unwrap();
-                let m = cx.sel(cx.icmp(IntCC::UnsignedLessThan, la, lb), la, lb);
+                let n = cx.sel(cx.icmp(IntCC::UnsignedLessThan, al, bl), bl, al);
                 let i = cx.var(); cx.dvar(i, cx.c(0));
-                let cond = cx.blk(); let bd = cx.blk(); let nx = cx.blk();
-                let diff = cx.blk(); let tail = cx.blk();
+                let cond = cx.blk(); let body = cx.blk(); let nx = cx.blk();
+                let diff = cx.blk(); let same = cx.blk();
                 cx.br(cond);
                 cx.at(cond);
                 let iv = cx.uvar(i);
-                cx.brif(cx.icmp(IntCC::UnsignedLessThan, iv, m), bd, tail);
-                cx.at(bd);
-                let x = cx.ldb(cx.iadd(a, iv));
-                let y = cx.ldb(cx.iadd(b, iv));
+                cx.brif(cx.icmp(IntCC::UnsignedLessThan, iv, n), body, same);
+                cx.at(body);
+                // a byte past either side's end is a space
+                let ina = cx.icmp(IntCC::UnsignedLessThan, iv, al);
+                let inb = cx.icmp(IntCC::UnsignedLessThan, iv, bl);
+                let pa = cx.sel(ina, cx.iadd(a, iv), cx.sym("space"));
+                let pb = cx.sel(inb, cx.iadd(b, iv), cx.sym("space"));
+                let x = cx.ldb(pa);
+                let y = cx.ldb(pb);
                 cx.brif(cx.icmp(IntCC::NotEqual, x, y), diff, nx);
                 cx.at(nx);
                 cx.dvar(i, cx.iadd(iv, cx.c(1)));
                 cx.br(cond);
                 cx.at(diff);
-                let dv = cx.isub(x, y);
-                let r = cx.sel(cx.icmp(IntCC::SignedLessThan, dv, cx.c(0)),
-                               cx.c(-1),
-                               cx.sel(cx.icmp(IntCC::SignedGreaterThan, dv, cx.c(0)), cx.c(1), cx.c(0)));
+                let r = cx.sel(cx.icmp(IntCC::UnsignedLessThan, x, y), cx.c(-1), cx.c(1));
                 cx.retn(r);
-                cx.at(tail);
-                let r = cx.sel(cx.icmp(IntCC::SignedGreaterThan, la, lb), cx.c(1),
-                          cx.sel(cx.icmp(IntCC::SignedLessThan, la, lb), cx.c(-1), cx.c(0)));
-                cx.retn(r);
+                cx.at(same);
+                cx.retn(cx.c(0));
             })?;
 
         // rt_err(msgptr, msglen, line): prints "runtime error: <msg> (line N)"
@@ -1227,56 +1576,16 @@ impl Nat {
 // ============================================================ module setup
 impl Nat {
     fn new(comp: &Compiled) -> Res<Nat> {
-        // ---- data layout ----
-        // Byte-group membership: the alnum member of a mixed REDEFINES
-        // overlay owns a `buf_len`-byte buffer holding the shared true
-        // storage bytes; the numeric member keeps its 8-byte i64 slot.
-        let mut alnum_bg: HashMap<usize, usize> = HashMap::new();
-        let mut num_bg: HashMap<usize, usize> = HashMap::new();
-        for (g, grp) in comp.byte_groups.iter().enumerate() {
-            alnum_bg.insert(grp.alnum, g);
-            num_bg.insert(grp.num, g);
-        }
-        let mut vars = Vec::new();
-        let mut vars_bytes: Vec<u8> = Vec::new();
-        for (di, d) in comp.vars.iter().enumerate() {
-            let len = d.len.max(0) as usize;
-            let off = vars_bytes.len();
-            if d.alnum {
-                let g = alnum_bg.get(&di).copied();
-                let region = match g {
-                    Some(g) => comp.byte_groups[g].buf_len.max(0) as usize,
-                    None => len,
-                };
-                let mut b = vec![b' '; region];
-                match g {
-                    Some(g) => {
-                        // shared group buffer: true init bytes, space-padded
-                        let raw = crate::vm::group_init_bytes(comp, g);
-                        let m = raw.len().min(region);
-                        b[..m].copy_from_slice(&raw[..m]);
-                    }
-                    None => {
-                        if let Some(Item::Str(s)) = &d.init {
-                            let sb = s.as_bytes();
-                            let m = sb.len().min(len);
-                            b[..m].copy_from_slice(&sb[..m]);
-                        }
-                    }
-                }
-                vars_bytes.extend_from_slice(&b);
-                vars.push(VarSlot { off: off as u32, len, alnum: true,
-                                    dec: d.dec_digits, int: d.int_digits, signed: d.signed, bg: g,
-                                    link: d.link });
-            } else {
-                let v = match &d.init { Some(Item::Num(n)) => *n, _ => 0 };
-                vars_bytes.extend_from_slice(&v.to_le_bytes());
-                vars.push(VarSlot { off: off as u32, len: 8, alnum: false,
-                                    dec: d.dec_digits, int: d.int_digits, signed: d.signed,
-                                    bg: num_bg.get(&di).copied(),
-                                    link: d.link });
-            }
-        }
+        // ---- data layout: the VM's ----
+        let vars: Vec<VarSlot> = comp.vars.iter().map(|d| VarSlot {
+            off: d.off as u32,
+            len: d.size,
+            alnum: d.alnum,
+            dec: d.dec_digits,
+            int: d.int_digits,
+            signed: d.signed,
+            usage: d.usage,
+        }).collect();
         let mut strs = Vec::new();
         let mut strs_bytes: Vec<u8> = Vec::new();
         for (si, s) in comp.strs.iter().enumerate() {
@@ -1293,57 +1602,84 @@ impl Nat {
         // ---- module ----
         let isa = isa::lookup(Triple::host())
             .map_err(|e| format!("isa lookup: {}", e))?
-            .finish(settings::Flags::new(settings::builder()))
+            .finish(settings::Flags::new({
+                use settings::Configurable;
+                let mut b = settings::builder();
+                b.set("opt_level", "speed").expect("opt_level");
+                b
+            }))
             .map_err(|e| format!("isa finish: {}", e))?;
         let mut module = ObjectModule::new(
             ObjectBuilder::new(isa, "ferrobol", default_libcall_names())
                 .map_err(|e| format!("object module: {}", e))?);
         let ptrty = module.target_config().pointer_type();
 
-        // ---- kernel32 imports ----
+        // ---- kernel32 imports (Windows) or local shims of them (Linux) ----
+        let k32link = if LINUX { Linkage::Local } else { Linkage::Import };
         let mut s = Signature::new(isa::CallConv::WindowsFastcall);
         s.call_conv = isa::CallConv::WindowsFastcall;
         s.params.push(AbiParam::new(I32));
         s.returns.push(AbiParam::new(I64));
         let f_getsh = module.declare_function("GetStdHandle",
-                        Linkage::Import, &s).map_err(merr)?;
+                        k32link, &s).map_err(merr)?;
         let mut s = Signature::new(isa::CallConv::WindowsFastcall);
         s.call_conv = isa::CallConv::WindowsFastcall;
         for t in [I64, I64, I32, I64, I64] { s.params.push(AbiParam::new(t)); }
         s.returns.push(AbiParam::new(I32));
         let f_writefile = module.declare_function("WriteFile",
-                        Linkage::Import, &s).map_err(merr)?;
+                        k32link, &s).map_err(merr)?;
         // CreateFileA(name, access, share, sec, disp, flags, template) -> HANDLE
         let mut s = Signature::new(isa::CallConv::WindowsFastcall);
         s.call_conv = isa::CallConv::WindowsFastcall;
         for t in [I64, I32, I32, I64, I32, I32, I64] { s.params.push(AbiParam::new(t)); }
         s.returns.push(AbiParam::new(I64));
         let f_createfile = module.declare_function("CreateFileA",
-                        Linkage::Import, &s).map_err(merr)?;
+                        k32link, &s).map_err(merr)?;
         // ReadFile(h, buf, n, &read, overlapped) -> BOOL
         let mut s = Signature::new(isa::CallConv::WindowsFastcall);
         s.call_conv = isa::CallConv::WindowsFastcall;
         for t in [I64, I64, I32, I64, I64] { s.params.push(AbiParam::new(t)); }
         s.returns.push(AbiParam::new(I32));
         let f_readfile = module.declare_function("ReadFile",
-                        Linkage::Import, &s).map_err(merr)?;
+                        k32link, &s).map_err(merr)?;
         // CloseHandle(h) -> BOOL
         let mut s = Signature::new(isa::CallConv::WindowsFastcall);
         s.call_conv = isa::CallConv::WindowsFastcall;
         s.params.push(AbiParam::new(I64));
         s.returns.push(AbiParam::new(I32));
         let f_closehandle = module.declare_function("CloseHandle",
-                        Linkage::Import, &s).map_err(merr)?;
+                        k32link, &s).map_err(merr)?;
         let mut s = Signature::new(isa::CallConv::WindowsFastcall);
         s.call_conv = isa::CallConv::WindowsFastcall;
         s.params.push(AbiParam::new(I32));
         let f_exit = module.declare_function("ExitProcess",
-                        Linkage::Import, &s).map_err(merr)?;
+                        k32link, &s).map_err(merr)?;
+
+        let libc = if LINUX {
+            // every C function is imported as taking and returning 64-bit
+            // integers, so a COBOL CALL of the same name shares the import
+            let mut imp = |name: &str, nargs: usize| {
+                let mut s = Signature::new(isa::CallConv::SystemV);
+                for _ in 0..nargs { s.params.push(AbiParam::new(I64)); }
+                s.returns.push(AbiParam::new(I64));
+                module.declare_function(name, Linkage::Import, &s).map_err(merr)
+            };
+            Some(Libc {
+                write: imp("write", 3)?,
+                read: imp("read", 3)?,
+                open: imp("open", 2)?,
+                creat: imp("creat", 2)?,
+                close: imp("close", 1)?,
+                exit: imp("exit", 1)?,
+            })
+        } else {
+            None
+        };
 
         Ok(Nat { module, ptrty, vars, strs,
                  d: HashMap::new(), fids: HashMap::new(),
                  f_writefile, f_createfile, f_readfile, f_closehandle,
-                 f_getsh, f_exit,
+                 f_getsh, f_exit, libc, cfuns: Default::default(),
                  sites: Vec::new() })
     }
 
@@ -1370,49 +1706,12 @@ impl Nat {
 
     fn declare_all(&mut self, comp: &Compiled) -> Res<()> {
         // ---- data objects ----
-        // __vars is rebuilt from the shared initial-value computation
-        // (defaults + VALUE clauses + REDEFINES propagation), serialized
-        // to the native layout: 8-byte LE numerics, space-padded alnum.
-        let mut vars_bytes: Vec<u8> = Vec::new();
-        for (i, (v, slot)) in init_values(comp).iter().zip(self.vars.iter()).enumerate() {
-            // a hex VALUE (VALUE X'..', HIGH-VALUES) is raw bytes: as a
-            // String, 0xFF would be the two UTF-8 bytes of U+00FF
-            if let Some(crate::ast::Item::Hex(raw)) = comp.vars.get(i).and_then(|d| d.init.as_ref()) {
-                if slot.alnum && slot.bg.is_none() {
-                    let mut b = vec![b' '; slot.len];
-                    let m = raw.len().min(slot.len);
-                    b[..m].copy_from_slice(&raw[..m]);
-                    vars_bytes.extend_from_slice(&b);
-                    continue;
-                }
-            }
-            if slot.alnum {
-                if let Some(g) = slot.bg {
-                    // byte-group buffer: raw storage bytes (may contain
-                    // bytes >= 0x80 that the UTF-8 chars view would corrupt)
-                    let raw = crate::vm::group_init_bytes(comp, g);
-                    vars_bytes.extend_from_slice(&raw);
-                    continue;
-                }
-                let mut b = vec![b' '; slot.len];
-                let sb = match v { Value::Str(s) => s.clone(), _ => String::new() };
-                let sb = sb.as_bytes();
-                let m = sb.len().min(slot.len);
-                b[..m].copy_from_slice(&sb[..m]);
-                vars_bytes.extend_from_slice(&b);
-                continue;
-            }
-            match v {
-                Value::Str(s) => {
-                    let mut b = vec![b' '; slot.len];
-                    let sb = s.as_bytes();
-                    let m = sb.len().min(slot.len);
-                    b[..m].copy_from_slice(&sb[..m]);
-                    vars_bytes.extend_from_slice(&b);
-                }
-                Value::Num(n) => vars_bytes.extend_from_slice(&n.to_le_bytes()),
-            }
-        }
+        // __vars starts as the VM's initial storage: every item's default,
+        // then the VALUE clauses, in each item's own USAGE.
+        let mut vars_bytes = crate::vm::init_mem(comp);
+        // keep a little slack past the last item so a 16-byte vector load
+        // of a short item never reads past the object
+        vars_bytes.resize(vars_bytes.len() + 16, 0);
         self.def_data("vars", Linkage::Local, true, vars_bytes)?;
         let mut strs_bytes: Vec<u8> = Vec::new();
         for (si, s) in comp.strs.iter().enumerate() {
@@ -1461,14 +1760,10 @@ impl Nat {
                     let (ss, ds) = (&self.vars[b.src], &self.vars[b.dst]);
                     cb_bytes.extend_from_slice(&(ss.off as i64).to_le_bytes());
                     cb_bytes.extend_from_slice(&(ds.off as i64).to_le_bytes());
-                    cb_bytes.extend_from_slice(&b.len.to_le_bytes());
-                    let mut flags: i64 = 0;
-                    if b.bytes {
-                        flags |= 1;
-                    }
-                    if b.writeback {
-                        flags |= 2;
-                    }
+                    // numeric binds copy their bytes too
+                    let len = if b.bytes { b.len } else { ss.len as i64 };
+                    cb_bytes.extend_from_slice(&len.to_le_bytes());
+                    let mut flags: i64 = 1 | if b.writeback { 2 } else { 0 };
                     if b.bytes {
                         let pad_in = (ds.len as i64 - b.len).clamp(0, 0xFF_FFFF);
                         let pad_back = (ss.len as i64 - b.len).clamp(0, 0xFF_FFFF);
@@ -1505,6 +1800,25 @@ impl Nat {
             }
         }
 
+        // ---- C functions the program CALLs (Linux) ----
+        for ins in &comp.ins {
+            if let Ins::CCall { name, nargs, .. } = ins {
+                let cname = comp.strs[*name].clone();
+                if self.cfuns.contains_key(&cname) {
+                    continue;
+                }
+                let mut s = Signature::new(isa::CallConv::SystemV);
+                for _ in 0..*nargs { s.params.push(AbiParam::new(I64)); }
+                s.returns.push(AbiParam::new(I64));
+                // the same name again (the OS shims import write, read,
+                // open, creat, close and exit) must take as many arguments
+                let fid = self.module.declare_function(&cname, Linkage::Import, &s)
+                    .map_err(|_| format!("CALL '{}' with {} argument(s) doesn't match the C library \
+                                          function the native backend already uses", cname, nargs))?;
+                self.cfuns.insert(cname, fid);
+            }
+        }
+
         // ---- entry point ----
         let mut s = Signature::new(isa::CallConv::WindowsFastcall);
         s.returns.push(AbiParam::new(I64));
@@ -1515,10 +1829,113 @@ impl Nat {
     }
 }
 
+
+// ------------------------------------------------------- Linux OS shims
+impl Nat {
+    /// On Linux, define the six kernel32 entry points the generated code
+    /// calls as local functions over the C library, and a `main` that
+    /// runs cobol_main. On Windows they are real kernel32 imports.
+    fn emit_linux_shims(&mut self) -> Res<()> {
+        let Some(c) = self.libc else { return Ok(()) };
+        let fast = |params: &[ir::Type], ret: Option<ir::Type>| {
+            let mut s = Signature::new(isa::CallConv::WindowsFastcall);
+            for p in params { s.params.push(AbiParam::new(*p)); }
+            if let Some(r) = ret { s.returns.push(AbiParam::new(r)); }
+            s
+        };
+        for (n, id) in [("GetStdHandle", self.f_getsh), ("WriteFile", self.f_writefile),
+                        ("CreateFileA", self.f_createfile), ("ReadFile", self.f_readfile),
+                        ("CloseHandle", self.f_closehandle), ("ExitProcess", self.f_exit)] {
+            self.fids.insert(n.to_string(), id);
+        }
+        // GetStdHandle(-10/-11/-12) -> fd 0/1/2
+        self.build_fn("GetStdHandle", Linkage::Local, &fast(&[I32], Some(I64)), &[], &[],
+            &|cx: &mut Cx| {
+                let n = cx.sext(cx.param(0));
+                cx.retn(cx.isub(cx.c(-10), n));
+            })?;
+        // WriteFile(h, buf, n, &written, overlapped) -> BOOL
+        self.build_fn("WriteFile", Linkage::Local, &fast(&[I64, I64, I32, I64, I64], Some(I32)),
+            &[], &[("write", c.write)],
+            &|cx: &mut Cx| {
+                let r = cx.call("write", &[cx.param(0), cx.param(1), cx.uext(cx.param(2))]).unwrap();
+                let done = cx.blk(); let put = cx.blk();
+                cx.brif(cx.icmp(IntCC::Equal, cx.param(3), cx.c(0)), done, put);
+                cx.at(put);
+                cx.st32(cx.param(3), cx.ireduce(I32, r));
+                cx.br(done);
+                cx.at(done);
+                let ok = cx.icmp(IntCC::SignedGreaterThanOrEqual, r, cx.c(0));
+                cx.retn(cx.uext32(ok));
+            })?;
+        // CreateFileA(name, access, share, sec, disposition, flags, template)
+        // -> fd, or -1 (INVALID_HANDLE_VALUE). GENERIC_WRITE creates or
+        // truncates the file; anything else opens it to read.
+        self.build_fn("CreateFileA", Linkage::Local,
+            &fast(&[I64, I32, I32, I64, I32, I32, I64], Some(I64)),
+            &[], &[("open", c.open), ("creat", c.creat)],
+            &|cx: &mut Cx| {
+                let wr = cx.blk(); let rd = cx.blk();
+                let access = cx.uext(cx.param(1));
+                cx.brif(cx.icmp(IntCC::NotEqual, cx.band(access, cx.c(0x4000_0000)), cx.c(0)), wr, rd);
+                cx.at(wr);
+                let fd = cx.call("creat", &[cx.param(0), cx.c(0o644)]).unwrap();
+                cx.retn(cx.sext(cx.ireduce(I32, fd)));
+                cx.at(rd);
+                let fd = cx.call("open", &[cx.param(0), cx.c(0)]).unwrap();
+                cx.retn(cx.sext(cx.ireduce(I32, fd)));
+            })?;
+        // ReadFile(h, buf, n, &read, overlapped) -> BOOL
+        self.build_fn("ReadFile", Linkage::Local, &fast(&[I64, I64, I32, I64, I64], Some(I32)),
+            &[], &[("read", c.read)],
+            &|cx: &mut Cx| {
+                let r = cx.call("read", &[cx.param(0), cx.param(1), cx.uext(cx.param(2))]).unwrap();
+                let ok = cx.icmp(IntCC::SignedGreaterThanOrEqual, r, cx.c(0));
+                let n = cx.sel(ok, r, cx.c(0));
+                let done = cx.blk(); let put = cx.blk();
+                cx.brif(cx.icmp(IntCC::Equal, cx.param(3), cx.c(0)), done, put);
+                cx.at(put);
+                cx.st32(cx.param(3), cx.ireduce(I32, n));
+                cx.br(done);
+                cx.at(done);
+                cx.retn(cx.uext32(ok));
+            })?;
+        // CloseHandle(h) -> BOOL
+        self.build_fn("CloseHandle", Linkage::Local, &fast(&[I64], Some(I32)),
+            &[], &[("close", c.close)],
+            &|cx: &mut Cx| {
+                let r = cx.call("close", &[cx.param(0)]).unwrap();
+                cx.retn(cx.uext32(cx.icmp(IntCC::Equal, cx.sext(cx.ireduce(I32, r)), cx.c(0))));
+            })?;
+        // ExitProcess(code)
+        self.build_fn("ExitProcess", Linkage::Local, &fast(&[I32], None),
+            &[], &[("exit", c.exit)],
+            &|cx: &mut Cx| {
+                cx.call("exit", &[cx.sext(cx.param(0))]);
+                cx.ret();
+            })?;
+        // int main(void) { return cobol_main(); }
+        let mut ms = Signature::new(isa::CallConv::SystemV);
+        ms.returns.push(AbiParam::new(I32));
+        let mid = self.module.declare_function("main", Linkage::Export, &ms).map_err(merr)?;
+        self.fids.insert("main".to_string(), mid);
+        let cm = self.fids["cobol_main"];
+        self.build_fn("main", Linkage::Export, &ms, &[], &[("cobol_main", cm)],
+            &|cx: &mut Cx| {
+                let r = cx.call("cobol_main", &[]).unwrap();
+                cx.retn(cx.ireduce(I32, r));
+            })?;
+        Ok(())
+    }
+}
+
 // ============================================================ build + link
 /// Compile `comp` to a standalone .exe. Returns the object bytes too so the
 /// caller can keep them for debugging.
 pub fn build_native_exe(comp: &Compiled, obj_path: &Path, exe_path: &Path) -> Res<()> {
+    if let Some(why) = &comp.native_blocker {
+        return Err(format!("{}; run the program on the VM", why));
+    }
     let mut nat = Nat::new(comp)?;
     nat.declare_all(comp)?;
     nat.emit_helpers_a()?;
@@ -1526,6 +1943,7 @@ pub fn build_native_exe(comp: &Compiled, obj_path: &Path, exe_path: &Path) -> Re
     nat.emit_helpers_c()?;
     nat.emit_sites(comp)?;
     nat.emit_main(comp)?;
+    nat.emit_linux_shims()?;
     let product = nat.module.finish();
     let bytes = product.emit().map_err(|e| format!("object emit: {}", e))?;
     std::fs::write(obj_path, &bytes)
@@ -1537,20 +1955,33 @@ pub fn build_native_exe(comp: &Compiled, obj_path: &Path, exe_path: &Path) -> Re
 /// (shipped with the Rust GNU toolchain) and the self-contained kernel32
 /// import library. No MSVC or MinGW installation required.
 fn link_exe(obj_path: &Path, exe_path: &Path) -> Res<()> {
-    let (lld, k32) = find_toolchain()?;
-    let status = Command::new(&lld)
-        .arg("/NOLOGO")
-        .arg("/SUBSYSTEM:CONSOLE")
-        .arg("/ENTRY:cobol_main")
-        .arg(obj_path)
-        .arg(&k32)
-        .arg(format!("/OUT:{}", exe_path.display()))
-        .output()
-        .map_err(|e| format!("spawn {}: {}", lld.display(), e))?;
-    if !status.status.success() {
-        let mut msg = String::from_utf8_lossy(&status.stderr).to_string();
+    let output = if LINUX {
+        // the system C compiler links against the C library; the object's
+        // data references are absolute, so no PIE
+        let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+        Command::new(&cc)
+            .arg("-no-pie")
+            .arg(obj_path)
+            .arg("-o")
+            .arg(exe_path)
+            .output()
+            .map_err(|e| format!("spawn {}: {}", cc, e))?
+    } else {
+        let (lld, k32) = find_toolchain()?;
+        Command::new(&lld)
+            .arg("/NOLOGO")
+            .arg("/SUBSYSTEM:CONSOLE")
+            .arg("/ENTRY:cobol_main")
+            .arg(obj_path)
+            .arg(&k32)
+            .arg(format!("/OUT:{}", exe_path.display()))
+            .output()
+            .map_err(|e| format!("spawn {}: {}", lld.display(), e))?
+    };
+    if !output.status.success() {
+        let mut msg = String::from_utf8_lossy(&output.stderr).to_string();
         if msg.trim().is_empty() {
-            msg = String::from_utf8_lossy(&status.stdout).to_string();
+            msg = String::from_utf8_lossy(&output.stdout).to_string();
         }
         return Err(format!("link failed: {}", msg.trim()));
     }
@@ -1612,7 +2043,7 @@ fn site_src(cx: &mut Cx, src: &StrSrc, vars: &[VarSlot],
                 (cx.iadd(cx.sym("vars"), cx.c(sl.off as i64)),
                  cx.c(sl.len as i64))
             } else {
-                let x = cx.ld(cx.sym("vars"), sl.off as i32);
+                let x = ld_var(cx, vars, *i);
                 let w = cx.call("rt_format_num",
                     &[cx.sym("tmpbuf"), x, cx.c(sl.dec as i64),
                       cx.c(sl.int as i64), cx.c(200)]).unwrap();
@@ -1637,6 +2068,8 @@ impl Nat {
                 ("rt_copy", self.fids["rt_copy"]),
                 ("rt_pad", self.fids["rt_pad"]),
                 ("rt_find", self.fids["rt_find"]),
+                ("rt_pack", self.fids["rt_pack"]),
+                ("rt_unpack", self.fids["rt_unpack"]),
             ];
             match ins {
                 Ins::StrCat { parts, dst } => {
@@ -1801,8 +2234,8 @@ impl Nat {
                         cx.at(endblk);
                         if let Some(t) = tally {
                             let cv = cx.uvar(cntv);
-                            cx.st(cx.sym("vars"), vars[t].off as i32,
-                                  cx.imul(cv, cx.c(100)));
+                            let x = fit_num(cx, cx.imul(cv, cx.c(100)), vars[t].int, vars[t].dec);
+                            st_var(cx, &vars, t, x);
                         }
                         cx.ret();
                     })?;
@@ -1885,8 +2318,8 @@ impl Nat {
                             }
                         }
                         let cv = cx.uvar(cntv);
-                        cx.st(cx.sym("vars"), vars[tally].off as i32,
-                              cx.imul(cv, cx.c(100)));
+                        let x = fit_num(cx, cx.imul(cv, cx.c(100)), vars[tally].int, vars[tally].dec);
+                        st_var(cx, &vars, tally, x);
                         cx.ret();
                     })?;
             }
@@ -1897,7 +2330,9 @@ impl Nat {
                     vec![("rt_find", self.fids["rt_find"]),
                          ("rt_copy", self.fids["rt_copy"]),
                          ("rt_pad", self.fids["rt_pad"]),
-                         ("rt_format_num", self.fids["rt_format_num"])];
+                         ("rt_format_num", self.fids["rt_format_num"]),
+                         ("rt_pack", self.fids["rt_pack"]),
+                         ("rt_unpack", self.fids["rt_unpack"])];
                 let gnames2 = ["vars", "strs", "tmpbuf", "scratch"];
                 self.build_fn(&name, Linkage::Local, &Signature::new(isa::CallConv::WindowsFastcall),
                     &gnames2, &frels2,
@@ -2065,8 +2500,13 @@ impl Nat {
         frels.push(("readfile", self.f_readfile));
         frels.push(("closehandle", self.f_closehandle));
         frels.push(("exit", self.f_exit));
+        // C functions the program CALLs: imported from the C library
+        let cnames: Vec<String> = self.cfuns.keys().map(|k| format!("c:{}", k)).collect();
+        for (cn, (_, fid)) in cnames.iter().zip(self.cfuns.iter()) {
+            frels.push((cn.as_str(), *fid));
+        }
         let gnames = ["vars", "strs", "callstack", "sp", "outh", "errmsg", "scratch",
-                      "files", "nread", "written", "callbinds"];
+                      "files", "nread", "written", "callbinds", "tmpbuf"];
         let site_k: std::collections::HashMap<usize, usize> =
             self.sites.iter().enumerate()
                 .map(|(k, (ii, _))| (*ii, k)).collect();
@@ -2082,6 +2522,13 @@ impl Nat {
                 }
             }
         }
+        // every CALL site's binds, by its offset in the callbinds table
+        let unit_sites: Vec<(i64, Vec<CallBind>)> = comp.ins.iter().enumerate()
+            .filter_map(|(i, ins)| match ins {
+                Ins::CallUnit { binds, .. } => Some((bind_site[&i], binds.clone())),
+                _ => None,
+            })
+            .collect();
         let mut sig = Signature::new(isa::CallConv::WindowsFastcall);
         sig.returns.push(AbiParam::new(I64));
         self.build_fn("cobol_main", Linkage::Export, &sig, &gnames, &frels,
@@ -2103,7 +2550,9 @@ impl Nat {
                     | Ins::Ret | Ins::Halt | Ins::Raise(_) | Ins::Div
                     | Ins::FnLen | Ins::FnTrimLen | Ins::FnInt | Ins::OpenFile { .. }
                     | Ins::LoadVarS(..) | Ins::StoreVarS(..)
-                    | Ins::DisplayVarS(..) | Ins::ByteSync { .. } => true,
+                    | Ins::DisplayVarS(..) | Ins::ByteSync { .. }
+                    | Ins::LoadRef { .. } | Ins::StoreRef { .. }
+                    | Ins::PushAddr { .. } => true,
                     Ins::WriteRec { st, .. } | Ins::ReadRec { st, .. } => {
                         *st != NO_STATUS
                     }
@@ -2151,11 +2600,19 @@ impl Nat {
                 cx.br(tgt[0]);
                 for (i, ins) in comp.ins.iter().enumerate() {
                     cx.at(tgt[i]);
+                    // tag the machine code with its bytecode instruction, for
+                    // FERROBOL_SRCMAP (profiling)
+                    cx.fb.borrow_mut().set_srcloc(ir::SourceLoc::new(i as u32 + 1));
                     let next = tgt[i + 1];
                     match ins {
                         Ins::PushNum(v) => {
-                            let x = cx.c(*v);
-                            cx.push_num(x);
+                            if v % 100 == 0 {
+                                let x = cx.c(*v / 100);
+                                cx.push_int(x);
+                            } else {
+                                let x = cx.c(*v);
+                                cx.push_num(x);
+                            }
                             cx.br(next);
                         }
                         Ins::PushStr(k) => {
@@ -2170,86 +2627,34 @@ impl Nat {
                             if sl.alnum {
                                 cx.push_str(a, sl.len);
                             } else {
-                                let x = cx.ld(a, 0);
-                                cx.push_num(x);
+                                push_item_num(cx, sl, a);
                             }
                             cx.br(next);
                         }
                         Ins::StoreVar(v) => {
-                            let (val, sty) = cx.pop();
+                            let (val, sty) = cx.pop_raw();
                             let sl = &vars[*v];
                             let dst = cx.iadd(cx.sym("vars"), cx.c(sl.off as i64));
-                            if sl.alnum {
-                                match sty {
-                                    StTy::Num => {
-                                        if let Some(g) = sl.bg {
-                                            // byte-group alnum member: store
-                                            // the true storage bytes
-                                            // (zoned or packed), space-filled
-                                            // to the group buffer length
-                                            let grp = &comp.byte_groups[g];
-                                            cx.call("rt_pad",
-                                                &[dst, cx.c(grp.buf_len.max(0) as i64)]);
-                                            cx.call("rt_pack",
-                                                &[dst, val,
-                                                  cx.c(grp.ndigits as i64),
-                                                  cx.c(grp.dec as i64),
-                                                  cx.c(grp.signed as i64),
-                                                  cx.c(grp.comp3 as i64)]);
-                                        } else {
-                                            cx.call("rt_format_num",
-                                                &[dst, val,
-                                                  cx.c(sl.dec as i64),
-                                                  cx.c(sl.int as i64),
-                                                  cx.c(sl.len as i64)]);
-                                        }
-                                    }
-                                    StTy::Str(slen) => {
-                                        let m = sl.len.min(slen);
-                                        if m > 0 {
-                                            cx.call("rt_copy",
-                                                &[dst, val, cx.c(m as i64)]);
-                                        }
-                                        if sl.len > m {
-                                            cx.call("rt_pad",
-                                                &[cx.iadd(dst, cx.c(m as i64)),
-                                                  cx.c((sl.len - m) as i64)]);
-                                        }
-                                    }
-                                }
-                            } else {
-                                match sty {
-                                    StTy::Num => {
-                                        let x = fit_num(&cx, val, sl.int, sl.dec);
-                                        cx.st(cx.sym("vars"), sl.off as i32, x);
-                                    }
-                                    StTy::Str(slen) => {
-                                        // MOVE string -> numeric field is
-                                        // always a numeric conversion; the
-                                        // raw-bytes rule belongs to the alnum
-                                        // member of a byte group.
-                                        let x = cx.call("rt_parse_num",
-                                            &[val, cx.c(slen as i64)]).unwrap();
-                                        let x = fit_num(&cx, x, sl.int, sl.dec);
-                                        cx.st(cx.sym("vars"), sl.off as i32, x);
-                                    }
-                                }
-                            }
+                            store_item(&cx, sl, dst, val, sty);
                             cx.br(next);
                         }
-                        Ins::LoadVarS(base, count, dep) => {
-                            let (sv, _) = cx.pop();
-                            // subscript is 1-based, arrives scaled ×100
-                            let sub = cx.sdiv(sv, cx.c(100));
+                        Ins::LoadVarS(base, count, dep) | Ins::StoreVarS(base, count, dep) => {
+                            // stack: [value,] index; the index was pushed last
+                            // subscript is 1-based
+                            let sub = cx.pop_int();
+                            let stored = if matches!(ins, Ins::StoreVarS(..)) {
+                                Some(cx.pop_raw())
+                            } else {
+                                None
+                            };
                             // bounds check: 1..=count
                             let lo = cx.icmp(IntCC::SignedLessThan, sub, cx.c(1));
                             let bound = if *dep == usize::MAX {
-                                   cx.c(*count as i64)
-                               } else {
-                                   let dv = cx.ld(cx.sym("vars"), vars[*dep].off as i32);
-                                   cx.sdiv(dv, cx.c(100))
-                               };
-                               let hi = cx.icmp(IntCC::SignedGreaterThan, sub, bound);
+                                cx.c(*count as i64)
+                            } else {
+                                cx.sdiv(ld_var(&cx, &vars, *dep), cx.c(100))
+                            };
+                            let hi = cx.icmp(IntCC::SignedGreaterThan, sub, bound);
                             let bad = cx.bor(lo, hi);
                             // fresh single-predecessor OK block: the popped raw
                             // operand values must stay dominated
@@ -2264,142 +2669,35 @@ impl Nat {
                             cx.retn(cx.c(1));
                             cx.at(okb);
                             let sl = &vars[*base];
-                            let stride = (vars[*base + 1].off - sl.off) as i64;
                             let a = cx.iadd(
                                 cx.iadd(cx.sym("vars"), cx.c(sl.off as i64)),
-                                cx.imul(cx.isub(sub, cx.c(1)), cx.c(stride)));
-                            if sl.alnum {
-                                cx.push_str(a, sl.len);
-                            } else {
-                                let x = cx.ld(a, 0);
-                                cx.push_num(x);
+                                cx.imul(cx.isub(sub, cx.c(1)), cx.c(elem_stride(&vars, *base, *count))));
+                            match stored {
+                                Some((val, sty)) => store_item(&cx, sl, a, val, sty),
+                                None => {
+                                    if sl.alnum {
+                                        cx.push_str(a, sl.len);
+                                    } else {
+                                        push_item_num(cx, sl, a);
+                                    }
+                                }
                             }
                             cx.br(next);
                         }
-                        Ins::StoreVarS(base, count, dep) => {
-                            // stack order: [value, index] — index pushed last, so pop it first
-                            let (sv, _) = cx.pop();
-                            let (val, sty) = cx.pop();
-                            let sub = cx.sdiv(sv, cx.c(100));
-                            let lo = cx.icmp(IntCC::SignedLessThan, sub, cx.c(1));
-                            let bound = if *dep == usize::MAX {
-                                   cx.c(*count as i64)
-                               } else {
-                                   let dv = cx.ld(cx.sym("vars"), vars[*dep].off as i32);
-                                   cx.sdiv(dv, cx.c(100))
-                               };
-                               let hi = cx.icmp(IntCC::SignedGreaterThan, sub, bound);
-                            let bad = cx.bor(lo, hi);
-                            // fresh single-predecessor OK block: the popped raw
-                            // operand values must stay dominated
-                            let okb = cx.blk();
-                            let errb = cx.blk();
-                            cx.brif(bad, errb, okb);
-                            cx.at(errb);
-                            cx.call("rt_err",
-                                &[cx.iadd(cx.sym("strs"), cx.c(strs[0].0 as i64)),
-                                  cx.c(strs[0].1 as i64),
-                                  cx.c(comp.lines.get(i).copied().unwrap_or(0) as i64)]);
-                            cx.retn(cx.c(1));
-                            cx.at(okb);
-                            let sl = &vars[*base];
-                            let stride = (vars[*base + 1].off - sl.off) as i64;
-                            let dst = cx.iadd(
-                                cx.iadd(cx.sym("vars"), cx.c(sl.off as i64)),
-                                cx.imul(cx.isub(sub, cx.c(1)), cx.c(stride)));
-                            if sl.alnum {
-                                match sty {
-                                    StTy::Num => {
-                                        cx.call("rt_format_num",
-                                            &[dst, val,
-                                              cx.c(sl.dec as i64),
-                                              cx.c(sl.int as i64),
-                                              cx.c(sl.len as i64)]);
-                                    }
-                                    StTy::Str(slen) => {
-                                        let m = sl.len.min(slen);
-                                        if m > 0 {
-                                            cx.call("rt_copy",
-                                                &[dst, val, cx.c(m as i64)]);
-                                        }
-                                        if sl.len > m {
-                                            cx.call("rt_pad",
-                                                &[cx.iadd(dst, cx.c(m as i64)),
-                                                  cx.c((sl.len - m) as i64)]);
-                                        }
-                                    }
-                                }
-                            } else {
-                                match sty {
-                                    StTy::Num => {
-                                        let x = fit_num(&cx, val, sl.int, sl.dec);
-                                        cx.st(dst, 0, x);
-                                    }
-                                    StTy::Str(slen) => {
-                                        let x = cx.call("rt_parse_num",
-                                            &[val, cx.c(slen as i64)]).unwrap();
-                                        let x = fit_num(&cx, x, sl.int, sl.dec);
-                                        cx.st(dst, 0, x);
-                                    }
-                                }
-                            }
-                            // per-element REDEFINES sync: the partner
-                            // element mirrors the stored value in its own
-                            // type (links are uniform across the table)
-                            if let Some(lk) = vars[*base].link {
-                                let sd = &vars[*base];
-                                let pd = &vars[lk];
-                                let pstride = if lk + 1 < vars.len() {
-                                    (vars[lk + 1].off - pd.off) as i64
-                                } else { 0 };
-                                let pdst = cx.iadd(
-                                    cx.iadd(cx.sym("vars"), cx.c(pd.off as i64)),
-                                    cx.imul(cx.isub(sub, cx.c(1)), cx.c(pstride)));
-                                if let Some(g) = sd.bg.or(pd.bg) {
-                                    let grp = &comp.byte_groups[g];
-                                    if pd.alnum {
-                                        let v = cx.ld(dst, 0);
-                                        cx.call("rt_pack",
-                                            &[pdst, v,
-                                              cx.c(grp.ndigits as i64),
-                                              cx.c(grp.dec as i64),
-                                              cx.c(grp.signed as i64),
-                                              cx.c(grp.comp3 as i64)]);
-                                    } else {
-                                        let x = cx.call("rt_unpack",
-                                            &[dst,
-                                              cx.c(grp.ndigits as i64),
-                                              cx.c(grp.dec as i64),
-                                              cx.c(grp.comp3 as i64)]).unwrap();
-                                        cx.st(pdst, 0, x);
-                                    }
-                                } else if sl.alnum {
-                                    if pd.alnum {
-                                        let m = sl.len.min(pd.len);
-                                        if m > 0 {
-                                            cx.call("rt_copy", &[pdst, dst, cx.c(m as i64)]);
-                                        }
-                                        if pd.len > m {
-                                            cx.call("rt_pad",
-                                                &[cx.iadd(pdst, cx.c(m as i64)),
-                                                  cx.c((pd.len - m) as i64)]);
-                                        }
-                                    } else {
-                                        let x = cx.call("rt_parse_num",
-                                            &[dst, cx.c(sl.len as i64)]).unwrap();
-                                        cx.st(pdst, 0, x);
-                                    }
-                                } else {
-                                    let v = cx.ld(dst, 0);
-                                    if pd.alnum {
-                                        cx.call("rt_format_num",
-                                            &[pdst, v, cx.c(pd.dec as i64),
-                                              cx.c(pd.int as i64), cx.c(pd.len as i64)]);
-                                    } else {
-                                        cx.st(pdst, 0, v);
-                                    }
-                                }
-                            }
+                        Ins::Add | Ins::Sub | Ins::Mul
+                            if matches!(cx.stack.len().checked_sub(2)
+                                            .and_then(|k| cx.stack.get(k..)),
+                                        Some([(_, StTy::Int), (_, StTy::Int)])) =>
+                        {
+                            // whole numbers stay whole: no scaling at all
+                            let (b, _) = cx.pop_raw();
+                            let (a, _) = cx.pop_raw();
+                            let r = match ins {
+                                Ins::Add => cx.iadd(a, b),
+                                Ins::Sub => cx.isub(a, b),
+                                _ => cx.imul(a, b),
+                            };
+                            cx.push_int(r);
                             cx.br(next);
                         }
                         Ins::Add | Ins::Sub | Ins::Mul | Ins::Div => {
@@ -2436,8 +2734,15 @@ impl Nat {
                             if !matches!(ins, Ins::Div) { cx.br(next); }
                         }
                         Ins::Cmp(op) => {
-                            let (b, tb) = cx.pop();
-                            let (a, ta) = cx.pop();
+                            let (b, tb) = cx.pop_raw();
+                            let (a, ta) = cx.pop_raw();
+                            // a whole number against a scaled one: scale it
+                            let (a, ta, b, tb) = match (ta, tb) {
+                                (StTy::Int, StTy::Int) => (a, StTy::Num, b, StTy::Num),
+                                (StTy::Int, _) => (cx.imul(a, cx.c(100)), StTy::Num, b, tb),
+                                (_, StTy::Int) => (a, ta, cx.imul(b, cx.c(100)), StTy::Num),
+                                _ => (a, ta, b, tb),
+                            };
                             let flag = match (ta, tb) {
                                 (StTy::Num, StTy::Num) => {
                                     let cc = match op {
@@ -2450,10 +2755,34 @@ impl Nat {
                                     };
                                     cx.icmp(cc, a, b)
                                 }
-                                (StTy::Str(la), StTy::Str(lb)) => {
-                                    let r = cx.call("rt_str_cmp",
-                                        &[a, cx.c(la as i64),
-                                          b, cx.c(lb as i64)]).unwrap();
+                                (StTy::Str(1), StTy::Str(1)) => {
+                                    // one byte each: compare them inline
+                                    let x = cx.ldb(a);
+                                    let y = cx.ldb(b);
+                                    let cc = match op {
+                                        CmpOp::Eq => IntCC::Equal,
+                                        CmpOp::Ne => IntCC::NotEqual,
+                                        CmpOp::Lt => IntCC::UnsignedLessThan,
+                                        CmpOp::Le => IntCC::UnsignedLessThanOrEqual,
+                                        CmpOp::Gt => IntCC::UnsignedGreaterThan,
+                                        CmpOp::Ge => IntCC::UnsignedGreaterThanOrEqual,
+                                    };
+                                    cx.icmp(cc, x, y)
+                                }
+                                (StTy::Str(la), StTy::Str(lb))
+                                    if la == lb && matches!(la, 2 | 4 | 8)
+                                        && matches!(op, CmpOp::Eq | CmpOp::Ne) =>
+                                {
+                                    // equal short lengths: one machine-word compare
+                                    let ty = bin_ty(la);
+                                    let x = cx.ldt(ty, a);
+                                    let y = cx.ldt(ty, b);
+                                    let cc = if matches!(op, CmpOp::Eq) { IntCC::Equal } else { IntCC::NotEqual };
+                                    cx.icmp(cc, x, y)
+                                }
+                                (StTy::Str(_) | StTy::Dyn(_), StTy::Str(_) | StTy::Dyn(_)) => {
+                                    let (la, lb) = (cx.str_len(ta), cx.str_len(tb));
+                                    let r = cx.call("rt_str_cmp", &[a, la, b, lb]).unwrap();
                                     let cc = match op {
                                         CmpOp::Eq => IntCC::Equal,
                                         CmpOp::Ne => IntCC::NotEqual,
@@ -2484,12 +2813,12 @@ impl Nat {
                             cx.br(tgt[*t]);
                         }
                         Ins::JmpT(t) => {
-                            let (v, _) = cx.pop();
+                            let (v, _) = cx.pop_raw();
                             let nz = cx.icmp(IntCC::NotEqual, v, cx.c(0));
                             cx.brif(nz, tgt[*t], next);
                         }
                         Ins::JmpF(t) => {
-                            let (v, _) = cx.pop();
+                            let (v, _) = cx.pop_raw();
                             let z = cx.icmp(IntCC::Equal, v, cx.c(0));
                             cx.brif(z, tgt[*t], next);
                         }
@@ -2508,12 +2837,13 @@ impl Nat {
                         Ins::FnLen => {
                             let (_, ty) = cx.pop();
                             match ty {
-                                StTy::Str(n) => {
+                                StTy::Str(_) | StTy::Dyn(_) => {
                                     // LENGTH is a numeric result: scale ×100
-                                    cx.push_num(cx.c(n as i64 * 100));
+                                    let n = cx.str_len(ty);
+                                    cx.push_num(cx.imul(n, cx.c(100)));
                                     cx.br(next);
                                 }
-                                StTy::Num => {
+                                StTy::Num | StTy::Int => {
                                     // type error at runtime: exit(1), same
                                     // pattern as division by zero
                                     cx.call("rt_err",
@@ -2527,13 +2857,13 @@ impl Nat {
                         Ins::FnTrimLen => {
                             let (v, ty) = cx.pop();
                             match ty {
-                                StTy::Str(n) => {
-                                    let l = cx.call("rt_trim_len",
-                                        &[v, cx.c(n as i64)]).unwrap();
+                                StTy::Str(_) | StTy::Dyn(_) => {
+                                    let n = cx.str_len(ty);
+                                    let l = cx.call("rt_trim_len", &[v, n]).unwrap();
                                     cx.push_num(cx.imul(l, cx.c(100)));
                                     cx.br(next);
                                 }
-                                StTy::Num => {
+                                StTy::Num | StTy::Int => {
                                     cx.call("rt_err",
                                         &[cx.iadd(cx.sym("strs"), cx.c(strs[3].0 as i64)),
                                           cx.c(strs[3].1 as i64),
@@ -2551,24 +2881,21 @@ impl Nat {
                         Ins::DisplayTrim(v) => {
                             let sl = &vars[*v];
                             let a = cx.iadd(cx.sym("vars"), cx.c(sl.off as i64));
-                            if sl.alnum {
-                                cx.call("rt_print_trim", &[a, cx.c(sl.len as i64)]);
-                            } else {
-                                let x = cx.ld(a, 0);
-                                display_num(&cx, x, sl);
-                            }
+                            // the hidden item is always alphanumeric
+                            cx.call("rt_print_trim", &[a, cx.c(sl.len as i64)]);
                             cx.br(next);
                         }
                         Ins::Numval => {
                             let (v, ty) = cx.pop();
                             match ty {
-                                StTy::Str(n) => {
+                                StTy::Str(_) | StTy::Dyn(_) => {
+                                    let n = cx.str_len(ty);
                                     let x = cx.call("rt_parse_num",
-                                        &[v, cx.c(n as i64)]).unwrap();
+                                        &[v, n]).unwrap();
                                     cx.push_num(x);
                                     cx.br(next);
                                 }
-                                StTy::Num => {
+                                StTy::Num | StTy::Int => {
                                     cx.push_num(v);
                                     cx.br(next);
                                 }
@@ -2577,12 +2904,12 @@ impl Nat {
                         Ins::FnInt => {
                             let (a, ty) = cx.pop();
                             match ty {
-                                StTy::Num => {
+                                StTy::Num | StTy::Int => {
                                     let q = cx.imul(cx.sdiv(a, cx.c(100)), cx.c(100));
                                     cx.push_num(q);
                                     cx.br(next);
                                 }
-                                StTy::Str(_) => {
+                                StTy::Str(_) | StTy::Dyn(_) => {
                                     cx.call("rt_err",
                                         &[cx.iadd(cx.sym("strs"), cx.c(strs[3].0 as i64)),
                                           cx.c(strs[3].1 as i64),
@@ -2613,11 +2940,12 @@ impl Nat {
                             cx.st(cx.sym("sp"), 0, cx.iadd(sp, cx.c(1)));
                             cx.br(tgt[*t]);
                         }
-                        Ins::CallUnit { target, .. } => {
+                        Ins::CallUnit { target, binds } => {
                             // copy args in, push a unit frame (ret, bind site)
                             let soff = bind_site[&i];
-                            let base = cx.iadd(cx.sym("callbinds"), cx.c(soff));
-                            cx.call("rt_bind_copy", &[base, cx.c(0)]);
+                            for b in binds {
+                                copy_slot(&cx, &vars, b.src, b.dst);
+                            }
                             let sp = cx.ld(cx.sym("sp"), 0);
                             let addr = cx.iadd(cx.sym("callstack"),
                                                cx.imul(sp, cx.c(16)));
@@ -2645,9 +2973,24 @@ impl Nat {
                             cx.brif(cx.icmp(IntCC::SignedGreaterThanOrEqual,
                                             site, cx.c(0)), cb, plain);
                             cx.at(cb);
-                            let cbase = cx.iadd(cx.sym("callbinds"), site);
-                            cx.call("rt_bind_copy", &[cbase, cx.c(1)]);
-                            cx.br(plain);
+                            // one case per CALL site: its BY REFERENCE
+                            // arguments copy back, converted to the
+                            // caller's fields
+                            let mut sw = Switch::new();
+                            let mut cases = Vec::new();
+                            for (soff, binds) in &unit_sites {
+                                let blk = cx.blk();
+                                sw.set_entry(*soff as u128, blk);
+                                cases.push((blk, binds));
+                            }
+                            sw.emit(&mut cx.fb.borrow_mut(), site, plain);
+                            for (blk, binds) in cases {
+                                cx.at(blk);
+                                for b in binds.iter().filter(|b| b.writeback) {
+                                    copy_slot(&cx, &vars, b.dst, b.src);
+                                }
+                                cx.br(plain);
+                            }
                             cx.at(plain);
                             cx.ret_dispatch(saved, &ret_table, bh[exit]);
                         }
@@ -2659,7 +3002,7 @@ impl Nat {
                                 cx.call("rt_print_bytes",
                                         &[a, cx.c(sl.len as i64)]);
                             } else {
-                                let x = cx.ld(a, 0);
+                                let x = ld_num(&cx, sl, a);
                                 display_num(&cx, x, sl);
                             }
                             cx.br(next);
@@ -2671,8 +3014,7 @@ impl Nat {
                             let bound = if *dep == usize::MAX {
                                    cx.c(*count as i64)
                                } else {
-                                   let dv = cx.ld(cx.sym("vars"), vars[*dep].off as i32);
-                                   cx.sdiv(dv, cx.c(100))
+                                   cx.sdiv(ld_var(&cx, &vars, *dep), cx.c(100))
                                };
                                let hi = cx.icmp(IntCC::SignedGreaterThan, sub, bound);
                             let bad = cx.bor(lo, hi);
@@ -2689,7 +3031,7 @@ impl Nat {
                             cx.retn(cx.c(1));
                             cx.at(okb);
                             let sl = &vars[*base];
-                            let stride = (vars[*base + 1].off - sl.off) as i64;
+                            let stride = elem_stride(&vars, *base, *count);
                             let a = cx.iadd(cx.iadd(cx.sym("vars"), cx.c(sl.off as i64)),
                                             cx.imul(cx.isub(sub, cx.c(1)), cx.c(stride)));
                             if sl.alnum {
@@ -2697,7 +3039,7 @@ impl Nat {
                                 cx.call("rt_print_bytes",
                                         &[a, cx.c(sl.len as i64)]);
                             } else {
-                                let x = cx.ld(a, 0);
+                                let x = ld_num(&cx, sl, a);
                                 display_num(&cx, x, sl);
                             }
                             cx.br(next);
@@ -2715,6 +3057,87 @@ impl Nat {
                         Ins::Newline => {
                             cx.call("rt_putc", &[cx.c(10)]);
                             cx.call("rt_flush", &[]);
+                            cx.br(next);
+                        }
+                        Ins::LoadRef { base, count, dep, sub, len } => {
+                            let line = comp.lines.get(i).copied().unwrap_or(0) as i64;
+                            // a literal length (the PushNum just before, in
+                            // the same block) gives the slice a static length,
+                            // so compares and moves of it can be inlined
+                            let klen = match comp.ins.get(i.wrapping_sub(1)) {
+                                Some(Ins::PushNum(k)) if *len && i > 0 && !forced[i]
+                                    && *k > 0 && k % 100 == 0 => Some((k / 100) as usize),
+                                _ => None,
+                            };
+                            let (a, n) = refmod_at(cx, &vars, &strs, *base, *count, *dep,
+                                                   *sub, *len, line);
+                            match klen {
+                                Some(k) => cx.push_str(a, k),
+                                None => cx.push_dyn(a, n),
+                            }
+                            cx.br(next);
+                        }
+                        Ins::StoreRef { base, count, dep, sub, len } => {
+                            let line = comp.lines.get(i).copied().unwrap_or(0) as i64;
+                            let (a, n) = refmod_at(cx, &vars, &strs, *base, *count, *dep,
+                                                   *sub, *len, line);
+                            let (val, sty) = cx.pop();
+                            // a number goes in as its digits, as on the VM
+                            let (src, slen) = match sty {
+                                StTy::Num | StTy::Int => {
+                                    let w = cx.call("rt_format_num",
+                                        &[cx.sym("tmpbuf"), val, cx.c(0), cx.c(0), cx.c(200)]).unwrap();
+                                    (cx.sym("tmpbuf"), w)
+                                }
+                                _ => (val, cx.str_len(sty)),
+                            };
+                            let m = cx.sel(cx.icmp(IntCC::SignedLessThan, slen, n), slen, n);
+                            cx.call("rt_copy", &[a, src, m]);
+                            cx.call("rt_pad", &[cx.iadd(a, m), cx.isub(n, m)]);
+                            cx.br(next);
+                        }
+                        Ins::DisplayPop => {
+                            let (val, sty) = cx.pop();
+                            match sty {
+                                StTy::Num | StTy::Int => {
+                                    let w = cx.call("rt_format_num",
+                                        &[cx.sym("tmpbuf"), val, cx.c(0), cx.c(0), cx.c(200)]).unwrap();
+                                    cx.call("rt_print_bytes", &[cx.sym("tmpbuf"), w]);
+                                }
+                                _ => {
+                                    let n = cx.str_len(sty);
+                                    cx.call("rt_print_bytes", &[val, n]);
+                                }
+                            }
+                            cx.br(next);
+                        }
+                        Ins::PushAddr { base, count, dep, sub, refmod, len } => {
+                            let line = comp.lines.get(i).copied().unwrap_or(0) as i64;
+                            let a = if *refmod {
+                                refmod_at(cx, &vars, &strs, *base, *count, *dep, *sub, *len, line).0
+                            } else {
+                                elem_at(cx, &vars, &strs, *base, *count, *dep, *sub, line)
+                            };
+                            cx.push_num(a);
+                            cx.br(next);
+                        }
+                        Ins::CCall { name, nargs, refs, wide } => {
+                            let mut args = Vec::new();
+                            for k in (0..*nargs).rev() {
+                                args.push(if refs & (1 << k) != 0 {
+                                    cx.pop_raw().0
+                                } else {
+                                    cx.pop_int()
+                                });
+                            }
+                            args.reverse();
+                            // the C function's output may interleave with ours
+                            // (and a fork must not copy pending output)
+                            cx.call("rt_flush", &[]);
+                            let fname = format!("c:{}", comp.strs[*name]);
+                            let r = cx.call(&fname, &args).unwrap();
+                            let r = if *wide { r } else { cx.sext(cx.ireduce(I32, r)) };
+                            cx.push_int(r);
                             cx.br(next);
                         }
                         Ins::Halt => {
@@ -2744,8 +3167,7 @@ impl Nat {
                                 let eq = cx.icmp(IntCC::Equal, r, cx.c(0));
                                 cx.push_num(cx.sel(eq, cx.c(1), cx.c(0)));
                             } else {
-                                let sl = &vars[d.parent];
-                                let x = cx.ld(cx.sym("vars"), sl.off as i32);
+                                let x = ld_var(&cx, &vars, d.parent);
                                 let ge = cx.icmp(
                                     IntCC::SignedGreaterThanOrEqual,
                                     x, cx.c(d.lo));
@@ -2909,67 +3331,9 @@ impl Nat {
                             cx.push_num(res);
                             cx.br(next);
                         }
-                        Ins::AliasCopy { src, dst } => {
-                            // keep a REDEFINES partner slot in sync, converting
-                            // between numeric and alphanumeric views
-                            let sd = &vars[*src];
-                            let dd = &vars[*dst];
-                            let sa = cx.iadd(cx.sym("vars"), cx.c(sd.off as i64));
-                            let da = cx.iadd(cx.sym("vars"), cx.c(dd.off as i64));
-                            if sd.alnum {
-                                if dd.alnum {
-                                    let m = sd.len.min(dd.len);
-                                    if m > 0 {
-                                        cx.call("rt_copy", &[da, sa, cx.c(m as i64)]);
-                                    }
-                                    if dd.len > m {
-                                        cx.call("rt_pad", &[cx.iadd(da, cx.c(m as i64)),
-                                                          cx.c((dd.len - m) as i64)]);
-                                    }
-                                } else {
-                                    let x = cx.call("rt_parse_num",
-                                        &[sa, cx.c(sd.len as i64)]).unwrap();
-                                    cx.st(cx.sym("vars"), dd.off as i32, x);
-                                }
-                            } else {
-                                let v = cx.ld(sa, 0);
-                                if dd.alnum {
-                                    cx.call("rt_format_num",
-                                        &[da, v, cx.c(dd.dec as i64),
-                                          cx.c(dd.int as i64), cx.c(dd.len as i64)]);
-                                } else {
-                                    cx.st(cx.sym("vars"), dd.off as i32, v);
-                                }
-                            }
-                            cx.br(next);
-                        }
-                        Ins::ByteSync { g, stored } => {
-                            // byte-level REDEFINES overlay: the alnum member's
-                            // buffer holds the shared true storage bytes.
-                            // Numeric side stored -> re-encode its value;
-                            // alnum side stored -> strict-decode the buffer.
-                            let grp = &comp.byte_groups[*g];
-                            let ns = &vars[grp.num];
-                            let als = &vars[grp.alnum];
-                            let na = cx.iadd(cx.sym("vars"), cx.c(ns.off as i64));
-                            let aa = cx.iadd(cx.sym("vars"), cx.c(als.off as i64));
-                            let bsd = cx.blk(); let nside = cx.blk(); let aside = cx.blk();
-                            let isnum = cx.icmp(IntCC::Equal,
-                                cx.c(*stored as i64), cx.c(grp.num as i64));
-                            cx.brif(isnum, nside, aside);
-                            cx.at(nside);
-                            let v = cx.ld(na, 0);
-                            cx.call("rt_pack", &[aa, v,
-                                cx.c(grp.ndigits as i64), cx.c(grp.dec as i64),
-                                cx.c(grp.signed as i64), cx.c(grp.comp3 as i64)]);
-                            cx.br(bsd);
-                            cx.at(aside);
-                            let x = cx.call("rt_unpack", &[aa,
-                                cx.c(grp.ndigits as i64), cx.c(grp.dec as i64),
-                                cx.c(grp.comp3 as i64)]).unwrap();
-                            cx.st(cx.sym("vars"), ns.off as i32, x);
-                            cx.br(bsd);
-                            cx.at(bsd);
+                        // REDEFINES partners share their bytes in the VM
+                        // layout, so there is nothing to keep in sync
+                        Ins::AliasCopy { .. } | Ins::ByteSync { .. } => {
                             cx.br(next);
                         }
                         Ins::StrCat { .. } | Ins::StrSplit { .. }
@@ -2986,7 +3350,7 @@ impl Nat {
                 cx.call("rt_flush", &[]);
                 // exit status: RETURN-CODE (the entry point's return value)
                 let rc = match comp.return_code {
-                    Some(r) => cx.sdiv(cx.ld(cx.sym("vars"), vars[r].off as i32), cx.c(100)),
+                    Some(r) => cx.sdiv(ld_var(&cx, &vars, r), cx.c(100)),
                     None => cx.c(0),
                 };
                 cx.retn(rc);

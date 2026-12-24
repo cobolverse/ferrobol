@@ -1,4 +1,4 @@
-use crate::ast::{CmpOp, Item};
+use crate::ast::{CmpOp, Item, Usage};
 use crate::bytecode::{Compiled, Cond88Def, Ins, NO_STATUS, StrDelim, StrSrc, VarDecl};
 use crate::{bytes, emit_bytes, emit_out};
 use std::collections::HashMap;
@@ -30,8 +30,13 @@ pub struct VM<'a> {
     comp: &'a Compiled,
     stack: Vec<Value>,
     callstack: Vec<Frame>,
-    vars: Vec<Value>,
+    /// Working storage, laid out as `VarDecl::off`/`size` say: every
+    /// slot's value lives in its bytes, so group items, tables of records
+    /// and REDEFINES see each other's changes.
+    mem: Vec<u8>,
     files: HashMap<usize, File>, // file-table slot -> open handle
+    /// C functions already looked up, by strs index of their name.
+    cfuns: HashMap<usize, usize>,
     pc: usize,
 }
 
@@ -102,8 +107,11 @@ pub fn parse_number_str(s: &str) -> i64 {
     if neg { -v } else { v }
 }
 
+/// `s` without its trailing spaces, as COBOL compares alphanumerics (the
+/// shorter one is padded with spaces). Only spaces: a trailing tab or line
+/// feed is data, as in the native backend's rt_trim_len.
 pub fn trim_end(s: &str) -> &str {
-    s.trim_end()
+    s.trim_end_matches(' ')
 }
 
 /// Round `a` (scaled by 100) to a multiple of `m` (10 or 100), half away
@@ -173,7 +181,7 @@ pub fn init_values(comp: &Compiled) -> Vec<Value> {
                     }
                 }
                 Item::Hex(b) => Value::Str(b.iter().map(|&c| c as char).collect()),
-                Item::Sub(..) => continue,
+                Item::Sub(..) | Item::RefMod(_) => continue,
             };
             vars[i] = VM::convert(v, d);
         }
@@ -239,11 +247,240 @@ pub fn group_init_bytes(comp: &Compiled, g: usize) -> Vec<u8> {
     out
 }
 
+
+// ============================== Storage ==============================
+
+fn pow10i(e: i32) -> i128 {
+    10i128.pow(e.clamp(0, 30) as u32)
+}
+
+/// A scaled-by-100 value as the integer a binary item with `dec` decimal
+/// places holds, and back.
+fn scaled_to_int(n: i64, dec: i32) -> i128 {
+    if dec <= 2 { n as i128 / pow10i(2 - dec) } else { n as i128 * pow10i(dec - 2) }
+}
+
+fn int_to_scaled(v: i128, dec: i32) -> i64 {
+    let r = if dec <= 2 { v * pow10i(2 - dec) } else { v / pow10i(dec - 2) };
+    r.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+}
+
+/// Encode a scaled value into a numeric field's bytes, in its USAGE.
+/// Binary items keep the low bytes of the two's complement integer, as
+/// a store into a machine word does.
+pub fn encode_num(buf: &mut [u8], n: i64, d: &VarDecl) {
+    match d.usage {
+        Usage::Display | Usage::Packed => {
+            let mut spec = d.spec();
+            spec.comp3 = d.usage == Usage::Packed;
+            // ferrobol keeps a negative value's sign even in an unsigned
+            // field (the native backend does too), so it is stored signed
+            if n < 0 {
+                spec.signed = true;
+            }
+            let b = bytes::encode(n, &spec);
+            let k = b.len().min(buf.len());
+            buf[..k].copy_from_slice(&b[..k]);
+        }
+        Usage::BinBig | Usage::BinNative => {
+            let v = scaled_to_int(n, d.dec_digits) as i64;
+            let le = v.to_le_bytes();
+            let w = buf.len().min(8);
+            for k in 0..w {
+                let byte = le[k];
+                if d.usage == Usage::BinNative {
+                    buf[k] = byte;
+                } else {
+                    buf[w - 1 - k] = byte;
+                }
+            }
+        }
+    }
+}
+
+/// Decode a numeric field's bytes into a scaled-by-100 value.
+pub fn decode_num(buf: &[u8], d: &VarDecl) -> i64 {
+    match d.usage {
+        Usage::Display | Usage::Packed => {
+            let mut spec = d.spec();
+            spec.comp3 = d.usage == Usage::Packed;
+            bytes::decode(buf, &spec)
+        }
+        Usage::BinBig | Usage::BinNative => {
+            let w = buf.len().min(8);
+            let mut le = [0u8; 8];
+            for k in 0..w {
+                le[k] = if d.usage == Usage::BinNative { buf[k] } else { buf[w - 1 - k] };
+            }
+            let mut v = u64::from_le_bytes(le) as i128;
+            if d.signed && w > 0 && le[w - 1] & 0x80 != 0 {
+                v -= 1i128 << (8 * w);
+            }
+            int_to_scaled(v, d.dec_digits)
+        }
+    }
+}
+
+/// Initial storage: every elementary item at its default (spaces, or
+/// zero in its USAGE), then the VALUE clauses in declaration order, so a
+/// later VALUE over the same bytes wins. Items under a REDEFINES take no
+/// default of their own: their bytes are the redefined item's.
+pub fn init_mem(comp: &Compiled) -> Vec<u8> {
+    let mut mem = vec![b' '; comp.mem_size];
+    for d in &comp.vars {
+        if d.group || d.redef {
+            continue;
+        }
+        let buf = &mut mem[d.off..d.off + d.size];
+        if d.alnum {
+            buf.fill(b' ');
+        } else {
+            encode_num(buf, 0, d);
+        }
+    }
+    for i in 0..comp.vars.len() {
+        let d = &comp.vars[i];
+        let Some(init) = &d.init else { continue };
+        let v = match init {
+            Item::Num(n) => Value::Num(*n),
+            Item::Str(s) => Value::Str(s.clone()),
+            Item::Hex(b) => {
+                // a hex VALUE is the field's bytes
+                let k = b.len().min(d.size);
+                mem[d.off..d.off + k].copy_from_slice(&b[..k]);
+                continue;
+            }
+            Item::Var(src) => match comp.vars.iter().position(|x| x.name == *src) {
+                Some(j) => {
+                    let s = &comp.vars[j];
+                    let b = &mem[s.off..s.off + s.size];
+                    if s.alnum {
+                        Value::Str(b.iter().map(|&c| c as char).collect())
+                    } else {
+                        Value::Num(decode_num(b, s))
+                    }
+                }
+                None => continue,
+            },
+            Item::Sub(..) | Item::RefMod(_) => continue,
+        };
+        let v = VM::convert(v, d);
+        let mut tmp = VM::scratch(comp);
+        tmp.mem = std::mem::take(&mut mem);
+        tmp.put(i, v);
+        mem = tmp.mem;
+    }
+    mem
+}
+
 impl<'a> VM<'a> {
     pub fn new(comp: &'a Compiled) -> Self {
-        let vars = init_values(comp);
-        VM { comp, stack: Vec::new(), callstack: Vec::new(), vars,
-             files: HashMap::new(), pc: 0 }
+        let mem = init_mem(comp);
+        VM { comp, stack: Vec::new(), callstack: Vec::new(), mem,
+             files: HashMap::new(), cfuns: HashMap::new(), pc: 0 }
+    }
+
+    /// A VM with no storage, for writing initial values.
+    fn scratch(comp: &'a Compiled) -> Self {
+        VM { comp, stack: Vec::new(), callstack: Vec::new(), mem: Vec::new(),
+             files: HashMap::new(), cfuns: HashMap::new(), pc: 0 }
+    }
+
+    /// The slot a possibly subscripted item names: with `sub` the table
+    /// subscript is popped and bounds-checked.
+    fn sub_slot(&mut self, base: usize, count: usize, dep: usize, sub: bool)
+        -> Result<usize, String> {
+        let num = |v: Option<Value>| -> Result<i64, String> {
+            match v {
+                Some(Value::Num(n)) => Ok(n / 100),
+                Some(Value::Str(_)) => Err("a subscript must be numeric".into()),
+                None => Err("stack underflow".into()),
+            }
+        };
+        Ok(if sub {
+            let s = num(self.stack.pop())?;
+            let bound = if dep == usize::MAX {
+                count as i64
+            } else {
+                match self.get(dep) {
+                    Value::Num(v) => v / 100,
+                    _ => return Err("DEPENDING ON variable must be numeric".into()),
+                }
+            };
+            if s < 1 || s > bound {
+                return Err(format!("subscript {} out of range 1..{}", s, bound));
+            }
+            base + (s - 1) as usize
+        } else {
+            base
+        })
+    }
+
+    /// Where the bytes of a reference modification are: (offset, length),
+    /// from the operands LoadRef/StoreRef pop.
+    fn ref_bytes(&mut self, base: usize, count: usize, dep: usize, sub: bool, has_len: bool)
+        -> Result<(usize, usize), String> {
+        let num = |v: Option<Value>| -> Result<i64, String> {
+            match v {
+                Some(Value::Num(n)) => Ok(n / 100),
+                Some(Value::Str(_)) => Err("reference modification must be numeric".into()),
+                None => Err("stack underflow".into()),
+            }
+        };
+        let len = if has_len { Some(num(self.stack.pop())?) } else { None };
+        let start = num(self.stack.pop())?;
+        let slot = self.sub_slot(base, count, dep, sub)?;
+        let d = &self.comp.vars[slot];
+        let size = d.size as i64;
+        let len = len.unwrap_or(size - start + 1);
+        if start < 1 || len < 1 || start + len - 1 > size {
+            return Err(format!(
+                "reference modification ({}:{}) out of range of {} ({} bytes)",
+                start, len, d.name, size));
+        }
+        Ok((d.off + (start - 1) as usize, len as usize))
+    }
+
+    /// The value of slot `i`, read from its storage bytes.
+    fn get(&self, i: usize) -> Value {
+        let d = &self.comp.vars[i];
+        let b = &self.mem[d.off..d.off + d.size];
+        if d.alnum {
+            Value::Str(b.iter().map(|&c| c as char).collect())
+        } else {
+            Value::Num(decode_num(b, d))
+        }
+    }
+
+    /// Store `v` in slot `i`'s bytes: text space-padded or cut to the
+    /// field, a number in the field's USAGE.
+    fn put(&mut self, i: usize, v: Value) {
+        let d = &self.comp.vars[i];
+        let (off, size) = (d.off, d.size);
+        if d.alnum {
+            let s = match v {
+                Value::Str(s) => s,
+                Value::Num(n) => format_num(n, d.dec_digits, d.int_digits),
+            };
+            let mut k = 0;
+            for c in s.chars() {
+                if k >= size {
+                    break;
+                }
+                self.mem[off + k] = c as u32 as u8;
+                k += 1;
+            }
+            for b in &mut self.mem[off + k..off + size] {
+                *b = b' ';
+            }
+        } else {
+            let n = match v {
+                Value::Num(n) => n,
+                Value::Str(s) => parse_number_str(&s),
+            };
+            let d = d.clone();
+            encode_num(&mut self.mem[off..off + size], n, &d);
+        }
     }
 
     pub fn convert(v: Value, d: &VarDecl) -> Value {
@@ -276,7 +513,7 @@ impl<'a> VM<'a> {
             StrSrc::Lit(i) => Ok(self.comp.strs[*i].chars().collect()),
             StrSrc::Var(i) => {
                 let d = &self.comp.vars[*i];
-                match &self.vars[*i] {
+                match &self.get(*i) {
                     Value::Str(x) => Ok(x.chars().collect()),
                     Value::Num(n) => Ok(format_num(*n, d.dec_digits, d.int_digits).chars().collect()),
                 }
@@ -287,7 +524,7 @@ impl<'a> VM<'a> {
     /// Store a two-char I/O status code in an FD's STATUS area, if any.
     fn set_status(&mut self, st: usize, code: &str) {
         if st != NO_STATUS {
-            self.vars[st] = Value::Str(code.to_string());
+            self.put(st, Value::Str(code.to_string()));
         }
     }
 
@@ -295,17 +532,17 @@ impl<'a> VM<'a> {
         if d.any {
             return Ok(true);
         }
-        let pv = &self.vars[d.parent];
+        let pv = &self.get(d.parent);
         if let Some(si) = d.sval {
             let target = &self.comp.strs[si];
             let got = match pv {
-                Value::Str(s) => s.trim_end().to_string(),
+                Value::Str(s) => trim_end(s).to_string(),
                 Value::Num(n) => {
                     let vd = &self.comp.vars[d.parent];
                     format_num(*n, vd.dec_digits, vd.int_digits)
                 }
             };
-            Ok(got.trim_end() == target.trim_end())
+            Ok(trim_end(&got) == trim_end(target))
         } else {
             match pv {
                 Value::Num(n) => Ok(*n >= d.lo && *n <= d.hi),
@@ -347,7 +584,7 @@ impl<'a> VM<'a> {
                 w += 1;
             }
         }
-        self.vars[dst] = Value::Str(out.into_iter().collect());
+        self.put(dst, Value::Str(out.into_iter().collect()));
         Ok(())
     }
 
@@ -365,7 +602,7 @@ impl<'a> VM<'a> {
         for (dest, dspec) in dests {
             if off >= n {
                 let dlen = self.comp.vars[*dest].len.max(0) as usize;
-                self.vars[*dest] = Value::Str(" ".repeat(dlen));
+                self.put(*dest, Value::Str(" ".repeat(dlen)));
                 continue;
             }
             let d = dspec.as_ref().unwrap_or(default_delim);
@@ -388,12 +625,12 @@ impl<'a> VM<'a> {
                 }
             };
             let s: String = chars[seg].iter().collect();
-            self.vars[*dest] = VM::convert(Value::Str(s), &self.comp.vars[*dest]);
+            self.put(*dest, VM::convert(Value::Str(s), &self.comp.vars[*dest]));
             off = next;
             count += 1;
         }
         if let Some(t) = tally {
-            self.vars[t] = Value::Num(count * 100);
+            self.put(t, Value::Num(count * 100));
         }
         Ok(())
     }
@@ -402,7 +639,7 @@ impl<'a> VM<'a> {
         let chars = self.src_chars(target)?;
         let hay = self.src_chars(&StrSrc::Var(v))?;
         if chars.is_empty() {
-            self.vars[tally] = Value::Num(0);
+            self.put(tally, Value::Num(0));
             return Ok(());
         }
         let n = hay.len();
@@ -443,7 +680,7 @@ impl<'a> VM<'a> {
                 c
             }
         };
-        self.vars[tally] = Value::Num(cnt * 100);
+        self.put(tally, Value::Num(cnt * 100));
         Ok(())
     }
 
@@ -495,13 +732,13 @@ impl<'a> VM<'a> {
                 out
             }
         };
-        self.vars[v] = VM::convert(Value::Str(result.into_iter().collect()), &self.comp.vars[v]);
+        self.put(v, VM::convert(Value::Str(result.into_iter().collect()), &self.comp.vars[v]));
         Ok(())
     }
 
     /// The process exit status the run asks for: RETURN-CODE's value.
     pub fn exit_code(&self) -> i32 {
-        match self.comp.return_code.map(|i| &self.vars[i]) {
+        match self.comp.return_code.map(|i| self.get(i)).as_ref() {
             Some(Value::Num(n)) => (n / 100) as i32,
             _ => 0,
         }
@@ -531,11 +768,11 @@ impl<'a> VM<'a> {
             match ins {
                 Ins::PushNum(n) => self.stack.push(Value::Num(n)),
                 Ins::PushStr(i) => self.stack.push(Value::Str(self.comp.strs[i].clone())),
-                Ins::LoadVar(i) => self.stack.push(self.vars[i].clone()),
+                Ins::LoadVar(i) => self.stack.push(self.get(i)),
                 Ins::StoreVar(i) => {
                     let v = self.stack.pop().ok_or("stack underflow")?;
                     let d = &self.comp.vars[i];
-                    self.vars[i] = fit_value(VM::convert(v, d), d);
+                    self.put(i, fit_value(VM::convert(v, d), d));
                 }
                 Ins::LoadVarS(base, count, dep) => {
                     let v = self.stack.pop().ok_or("stack underflow")?;
@@ -546,15 +783,15 @@ impl<'a> VM<'a> {
                     let bound = if dep == usize::MAX {
                         count as i64
                     } else {
-                        let Value::Num(v) = &self.vars[dep] else {
+                        let Value::Num(v) = self.get(dep) else {
                             return Err("DEPENDING ON variable must be numeric".into())
                         };
-                        *v / 100
+                        v / 100
                     };
                     if sub < 1 || sub > bound {
                         return Err(format!("subscript {} out of range 1..{}", sub, bound));
                     }
-                    self.stack.push(self.vars[base + (sub - 1) as usize].clone());
+                    self.stack.push(self.get(base + (sub - 1) as usize));
                 }
                 Ins::StoreVarS(base, count, dep) => {
                     // stack order: [value, index] — index pushed last, so pop it first
@@ -567,44 +804,18 @@ impl<'a> VM<'a> {
                     let bound = if dep == usize::MAX {
                         count as i64
                     } else {
-                        let Value::Num(v) = &self.vars[dep] else {
+                        let Value::Num(v) = self.get(dep) else {
                             return Err("DEPENDING ON variable must be numeric".into())
                         };
-                        *v / 100
+                        v / 100
                     };
                     if sub < 1 || sub > bound {
                         return Err(format!("subscript {} out of range 1..{}", sub, bound));
                     }
                     let idx = base + (sub - 1) as usize;
                     let d = &self.comp.vars[idx];
-                    self.vars[idx] = fit_value(VM::convert(v, d), d);
-                    // per-element REDEFINES sync: the partner element
-                    // mirrors the stored value in its own type. For a
-                    // byte-group member the alnum side holds the true
-                    // storage bytes (zoned/packed), so encode/decode;
-                    // otherwise convert like the named-store alias path.
-                    if let Some(lk) = self.comp.vars[idx].link {
-                        let sd = self.comp.vars[idx].clone();
-                        let pd = self.comp.vars[lk].clone();
-                        let src = self.vars[idx].clone();
-                        if let Some(g) = sd.bgroup.or(pd.bgroup) {
-                            if pd.alnum {
-                                if let Value::Num(n) = &src {
-                                    let mut s: String = bytes::encode(*n, &sd.spec())
-                                        .iter().map(|&b| b as char).collect();
-                                    let w = pd.len.max(0) as usize;
-                                    s.truncate(w);
-                                    while s.chars().count() < w { s.push(' '); }
-                                    self.vars[lk] = Value::Str(s);
-                                }
-                            } else if let Value::Str(s) = &src {
-                                let bs: Vec<u8> = s.chars().map(|c| c as u8).collect();
-                                self.vars[lk] = Value::Num(bytes::decode(&bs, &pd.spec()));
-                            }
-                        } else {
-                            self.vars[lk] = VM::convert(src, &pd);
-                        }
-                    }
+                    self.put(idx, fit_value(VM::convert(v, d), d));
+                    // a REDEFINES partner shares these bytes: nothing to sync
                 }
                 Ins::Add | Ins::Sub | Ins::Mul | Ins::Div => {
                     let b = self.stack.pop().ok_or("stack underflow")?;
@@ -632,7 +843,7 @@ impl<'a> VM<'a> {
                     let a = self.stack.pop().ok_or("stack underflow")?;
                     let r = match (&a, &b) {
                         (Value::Num(x), Value::Num(y)) => cmp_num(*x, *y, op),
-                        (Value::Str(x), Value::Str(y)) => cmp_str(trim_end(x), trim_end(y), op),
+                        (Value::Str(x), Value::Str(y)) => cmp_padded(x, y, op),
                         _ => return Err("type mismatch in comparison".into()),
                     };
                     self.stack.push(Value::Num(if r { 1 } else { 0 }));
@@ -673,7 +884,7 @@ impl<'a> VM<'a> {
                 }
                 Ins::StrFn { v, f } => {
                     let len = self.comp.vars[v].len.max(0) as usize;
-                    let cur = match &self.vars[v] {
+                    let cur = match &self.get(v) {
                         Value::Str(x) => x.clone(),
                         Value::Num(_) => return Err("type mismatch in function".into()),
                     };
@@ -686,11 +897,11 @@ impl<'a> VM<'a> {
                         1 => cur.chars().map(|c| c.to_ascii_uppercase()).collect(),
                         _ => cur.chars().map(|c| c.to_ascii_lowercase()).collect(),
                     };
-                    self.vars[v] = Value::Str(out);
+                    self.put(v, Value::Str(out));
                 }
                 Ins::DisplayTrim(i) => {
                     let d = &self.comp.vars[i];
-                    let t = display_text(&self.vars[i], d);
+                    let t = display_text(&self.get(i), d);
                     emit_out(t.trim_end_matches(' '));
                 }
                 Ins::FnLen => {
@@ -747,8 +958,8 @@ impl<'a> VM<'a> {
                     // copy-in: caller field -> callee LINKAGE field, with
                     // the callee's declaration driving any conversion
                     for b in &binds {
-                        let v = self.vars[b.src].clone();
-                        self.vars[b.dst] = VM::convert(v, &self.comp.vars[b.dst]);
+                        let v = self.get(b.src);
+                        self.put(b.dst, VM::convert(v, &self.comp.vars[b.dst]));
                     }
                     let fb: Vec<(usize, usize, bool)> = binds
                         .iter().map(|b| (b.src, b.dst, b.writeback)).collect();
@@ -762,9 +973,8 @@ impl<'a> VM<'a> {
                             // BY REFERENCE args copy back into the caller
                             for &(caller, callee, wb) in &binds {
                                 if wb {
-                                    let v = self.vars[callee].clone();
-                                    self.vars[caller] =
-                                        VM::convert(v, &self.comp.vars[caller]);
+                                    let v = self.get(callee);
+                                    self.put(caller, VM::convert(v, &self.comp.vars[caller]));
                                 }
                             }
                             self.pc = ret;
@@ -774,7 +984,7 @@ impl<'a> VM<'a> {
                 }
                 Ins::DisplayVar(i) => {
                     let d = &self.comp.vars[i];
-                    emit_out(&display_text(&self.vars[i], d));
+                    emit_out(&display_text(&self.get(i), d));
                 }
                 Ins::DisplayVarS(base, count, dep) => {
                     let iv = self.stack.pop().ok_or("stack underflow")?;
@@ -785,17 +995,17 @@ impl<'a> VM<'a> {
                     let bound = if dep == usize::MAX {
                         count as i64
                     } else {
-                        let Value::Num(v) = &self.vars[dep] else {
+                        let Value::Num(v) = self.get(dep) else {
                             return Err("DEPENDING ON variable must be numeric".into())
                         };
-                        *v / 100
+                        v / 100
                     };
                     if sub < 1 || sub > bound {
                         return Err(format!("subscript {} out of range 1..{}", sub, bound));
                     }
                     let idx = base + (sub - 1) as usize;
                     let d = &self.comp.vars[idx];
-                    emit_out(&display_text(&self.vars[idx], d));
+                    emit_out(&display_text(&self.get(idx), d));
                 }
                 Ins::DisplayStr(i) => match self.comp.hexstrs.get(&i) {
                     Some(raw) => emit_bytes(raw),
@@ -848,11 +1058,10 @@ impl<'a> VM<'a> {
                     }
                 }
                 Ins::WriteRec { fidx, rec, len, st } => {
+                    let rd = &self.comp.vars[rec];
+                    let raw = self.mem[rd.off..rd.off + rd.size].to_vec();
                     if let Some(h) = self.files.get_mut(&fidx) {
-                        let mut buf = match &self.vars[rec] {
-                            Value::Str(s) => s.as_bytes().to_vec(),
-                            Value::Num(n) => format_num(*n, 0, 0).into_bytes(),
-                        };
+                        let mut buf = raw;
                         buf.resize(len, b' ');
                         buf.truncate(len);
                         match h.write_all(&buf) {
@@ -877,8 +1086,7 @@ impl<'a> VM<'a> {
                             Ok(n) => {
                                 buf.truncate(n);
                                 buf.resize(len, b' ');
-                                self.vars[rec] =
-                                    Value::Str(String::from_utf8_lossy(&buf).into_owned());
+                                self.put(rec, Value::Str(String::from_utf8_lossy(&buf).into_owned()));
                                 ok = true;
                                 self.set_status(st, "00");
                             }
@@ -902,36 +1110,85 @@ impl<'a> VM<'a> {
                         }
                     }
                 }
-                Ins::AliasCopy { src, dst } => {
-                    let v = self.vars[src].clone();
-                    self.vars[dst] = VM::convert(v, &self.comp.vars[dst]);
+                // REDEFINES partners share storage bytes in the VM, so a
+                // store is already visible through both names
+                Ins::AliasCopy { .. } | Ins::ByteSync { .. } => {}
+                Ins::LoadRef { base, count, dep, sub, len } => {
+                    let (off, n) = self.ref_bytes(base, count, dep, sub, len)?;
+                    let t: String = self.mem[off..off + n].iter().map(|&c| c as char).collect();
+                    self.stack.push(Value::Str(t));
                 }
-                Ins::ByteSync { g, stored } => {
-                    let grp = self.comp.byte_groups[g].clone();
-                    if stored == grp.num {
-                        // numeric member written: re-encode its value into the
-                        // shared buffer, preserving any trailing bytes
-                        let n = match self.vars[grp.num].clone() {
-                            Value::Num(x) => x, _ => 0
+                Ins::StoreRef { base, count, dep, sub, len } => {
+                    let (off, n) = self.ref_bytes(base, count, dep, sub, len)?;
+                    let v = self.stack.pop().ok_or("stack underflow")?;
+                    let t = match v {
+                        Value::Str(t) => t,
+                        Value::Num(x) => format_num(x, 0, 0),
+                    };
+                    let mut k = 0;
+                    for c in t.chars().take(n) {
+                        self.mem[off + k] = c as u32 as u8;
+                        k += 1;
+                    }
+                    for b in &mut self.mem[off + k..off + n] {
+                        *b = b' ';
+                    }
+                }
+                Ins::PushAddr { base, count, dep, sub, refmod, len } => {
+                    let off = if refmod {
+                        self.ref_bytes(base, count, dep, sub, len)?.0
+                    } else {
+                        let slot = self.sub_slot(base, count, dep, sub)?;
+                        self.comp.vars[slot].off
+                    };
+                    let addr = self.mem.as_mut_ptr() as usize + off;
+                    self.stack.push(Value::Num(addr as i64));
+                }
+                Ins::CCall { name, nargs, refs, wide } => {
+                    let mut a = [0i64; 8];
+                    for k in (0..nargs).rev() {
+                        a[k] = match self.stack.pop() {
+                            Some(Value::Num(n)) => {
+                                if refs & (1 << k) != 0 { n } else { n / 100 }
+                            }
+                            Some(Value::Str(_)) => {
+                                return Err(format!(
+                                    "CALL '{}': argument {} must be numeric",
+                                    self.comp.strs[name], k + 1));
+                            }
+                            None => return Err("stack underflow".into()),
                         };
-                        let raw = bytes::encode(n, &grp.spec());
-                        let mut chars: Vec<char> = match &self.vars[grp.alnum] {
-                            Value::Str(s) => s.chars().collect(),
-                            _ => Vec::new(),
-                        };
-                        for (k, b) in raw.iter().enumerate() {
-                            if k < chars.len() {
-                                chars[k] = *b as char;
+                    }
+                    let f = match self.cfuns.get(&name) {
+                        Some(&f) => f,
+                        None => {
+                            let f = cfun::lookup(&self.comp.strs[name])?;
+                            self.cfuns.insert(name, f);
+                            f
+                        }
+                    };
+                    // a fork() must not copy half-written output
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        use std::io::Write;
+                        let _ = std::io::stdout().flush();
+                    }
+                    let r = unsafe { cfun::call(f, nargs, &a) };
+                    let r = if wide { r } else { r as i32 as i64 };
+                    self.stack.push(Value::Num(r.saturating_mul(100)));
+                }
+                Ins::DisplayPop => {
+                    let v = self.stack.pop().ok_or("stack underflow")?;
+                    match v {
+                        Value::Str(t) => {
+                            let b: Vec<u8> = t.chars().map(|c| c as u32 as u8).collect();
+                            if b.is_ascii() {
+                                emit_out(&t);
+                            } else {
+                                emit_bytes(&b);
                             }
                         }
-                        self.vars[grp.alnum] = Value::Str(chars.into_iter().collect());
-                    } else {
-                        // alnum member written: strict-decode the buffer bytes
-                        let bs: Vec<u8> = match &self.vars[grp.alnum] {
-                            Value::Str(s) => s.chars().map(|c| c as u8).collect(),
-                            _ => Vec::new(),
-                        };
-                        self.vars[grp.num] = Value::Num(bytes::decode(&bs, &grp.spec()));
+                        Value::Num(x) => emit_out(&format_num(x, 0, 0)),
                     }
                 }
                 Ins::Halt => return Ok(()),
@@ -949,6 +1206,33 @@ pub fn cmp_num(a: i64, b: i64, op: CmpOp) -> bool {
         CmpOp::Le => a <= b,
         CmpOp::Gt => a > b,
         CmpOp::Ge => a >= b,
+    }
+}
+
+/// Compare two alphanumerics as COBOL does: the shorter is taken as
+/// padded with spaces, and characters compare by their byte values.
+pub fn cmp_padded(a: &str, b: &str, op: CmpOp) -> bool {
+    use std::cmp::Ordering;
+    let mut x = a.chars();
+    let mut y = b.chars();
+    let ord = loop {
+        match (x.next(), y.next()) {
+            (None, None) => break Ordering::Equal,
+            (p, q) => {
+                let (p, q) = (p.unwrap_or(' '), q.unwrap_or(' '));
+                if p != q {
+                    break p.cmp(&q);
+                }
+            }
+        }
+    };
+    match op {
+        CmpOp::Eq => ord == Ordering::Equal,
+        CmpOp::Ne => ord != Ordering::Equal,
+        CmpOp::Lt => ord == Ordering::Less,
+        CmpOp::Le => ord != Ordering::Greater,
+        CmpOp::Gt => ord == Ordering::Greater,
+        CmpOp::Ge => ord != Ordering::Less,
     }
 }
 
@@ -975,4 +1259,62 @@ fn find_sub(hay: &[char], needle: &[char]) -> Option<usize> {
         }
     }
     None
+}
+
+
+/// Calls of C functions: look a symbol up in the running process, and call
+/// it with 64-bit integer arguments, as the SysV x86-64 ABI passes them.
+mod cfun {
+    #[cfg(unix)]
+    pub fn lookup(name: &str) -> Result<usize, String> {
+        use std::ffi::CString;
+        unsafe extern "C" {
+            fn dlsym(handle: *mut u8, symbol: *const std::os::raw::c_char) -> *mut u8;
+        }
+        let c = CString::new(name).map_err(|_| format!("CALL '{}': bad name", name))?;
+        // RTLD_DEFAULT: search the program and the libraries it loaded
+        let p = unsafe { dlsym(std::ptr::null_mut(), c.as_ptr()) };
+        if p.is_null() {
+            Err(format!("CALL '{}': no such program in this file, and no C function of that name", name))
+        } else {
+            Ok(p as usize)
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub fn lookup(name: &str) -> Result<usize, String> {
+        Err(format!(
+            "CALL '{}': no such program in this file (calls of C functions work on Linux only)",
+            name
+        ))
+    }
+
+    /// # Safety
+    /// `f` must be a C function taking `nargs` integer or pointer
+    /// arguments, and every pointer among `a` must be valid for it.
+    pub unsafe fn call(f: usize, nargs: usize, a: &[i64; 8]) -> i64 {
+        type F0 = extern "C" fn() -> i64;
+        type F1 = extern "C" fn(i64) -> i64;
+        type F2 = extern "C" fn(i64, i64) -> i64;
+        type F3 = extern "C" fn(i64, i64, i64) -> i64;
+        type F4 = extern "C" fn(i64, i64, i64, i64) -> i64;
+        type F5 = extern "C" fn(i64, i64, i64, i64, i64) -> i64;
+        type F6 = extern "C" fn(i64, i64, i64, i64, i64, i64) -> i64;
+        type F7 = extern "C" fn(i64, i64, i64, i64, i64, i64, i64) -> i64;
+        type F8 = extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64) -> i64;
+        let p = f as *const ();
+        unsafe {
+            match nargs {
+                0 => std::mem::transmute::<*const (), F0>(p)(),
+                1 => std::mem::transmute::<*const (), F1>(p)(a[0]),
+                2 => std::mem::transmute::<*const (), F2>(p)(a[0], a[1]),
+                3 => std::mem::transmute::<*const (), F3>(p)(a[0], a[1], a[2]),
+                4 => std::mem::transmute::<*const (), F4>(p)(a[0], a[1], a[2], a[3]),
+                5 => std::mem::transmute::<*const (), F5>(p)(a[0], a[1], a[2], a[3], a[4]),
+                6 => std::mem::transmute::<*const (), F6>(p)(a[0], a[1], a[2], a[3], a[4], a[5]),
+                7 => std::mem::transmute::<*const (), F7>(p)(a[0], a[1], a[2], a[3], a[4], a[5], a[6]),
+                _ => std::mem::transmute::<*const (), F8>(p)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]),
+            }
+        }
+    }
 }

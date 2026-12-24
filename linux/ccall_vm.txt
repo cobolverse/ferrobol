@@ -1,0 +1,11 @@
+compiled CCALL (14 data items, 1 paragraphs, 77 instructions)
+inet_pton +0000000001
+octet 1 192
+octet 2 168
+octet 3 010
+octet 4 200
+inet_ntop [192.168.10.7]
+abs +0000000042
+labs +009000000000
+memset [abc---ghij]
+toupper +000000065

@@ -1,0 +1,6 @@
+compiled TRAILWS (5 data items, 1 paragraphs, 40 instructions)
+space <> LF
+space <> TAB
+padded equal
+LF word <> word
+space = SPACE

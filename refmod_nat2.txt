@@ -1,0 +1,10 @@
+compiled REFMOD (8 data items, 1 paragraphs, 105 instructions)
+BREW|/pot-|3 HTTP/1.1
+[/pot-       ]
+[/poabc    XY]
+[/12abc    XY]
+1......2......3...
+[2]
+slash at 06
+not POST
+pot 3

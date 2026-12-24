@@ -69,7 +69,63 @@
   to the alnum member. Same-kind pairs keep converting value-copy sync.
   Test bytere.cbl; redef.cbl references regenerated (true-byte output).
 
+- Byte storage on the VM: vars are now offsets into one `mem: Vec<u8>`
+  laid out like GnuCOBOL (groups = their children's bytes, OCCURS groups
+  = tables of records, REDEFINES shares and may extend storage, BINARY
+  big-endian, COMP-5/BINARY-xxx native little-endian). Reference
+  modification (`X(s:l)`, `X(s:)`, `T(I)(s:l)`) on reads, conditions,
+  DISPLAY and MOVE targets (Ins::LoadRef/StoreRef/DisplayPop). AliasCopy
+  and ByteSync are no-ops on the VM since the bytes are shared. Native
+  refuses these programs (Compiled.native_blocker); run_tests.sh checks
+  that a NAME.vmonly program is refused. Tests records.cbl, refmod.cbl
+  (output matches cobol2rust).
+
+- SET cond TO TRUE (Stmt::SetTrue: store the 88's first value into its
+  parent), INSPECT ... CONVERTING (desugared to one REPLACING ALL per
+  character, refused when a TO character is a later FROM character), and
+  arithmetic on either side of a comparison (Cond::CmpExpr). Test
+  condset.cbl, output matches cobol2rust.
+
+- CALL of C functions on the VM (Linux): an unknown CALL name is looked
+  up with dlsym(RTLD_DEFAULT); Ins::PushAddr pushes an item's (or a
+  slice's) address, Ins::CCall pops up to 8 i64 arguments and pushes the
+  result (C int unless the RETURNING item is 8 bytes / >9 digits).
+  stdout is flushed before each call so fork() copies no pending output.
+  Native refuses these programs. linux/ccall.cbl (matches cobol2rust
+  --static-call), scripts/run_linux_tests.sh, CI job linux-vm.
+- Fixed: VM string compares trimmed every trailing whitespace character
+  (Rust trim_end), so " " = X"0A" was true; now only spaces, as native's
+  rt_trim_len does. Test trailws.cbl.
+- Linux native target: on a Linux host the object is ELF, linked by cc
+  (-no-pie) against the C library; GetStdHandle/WriteFile/CreateFileA/
+  ReadFile/CloseHandle/ExitProcess are local WindowsFastcall shims over
+  write/read/open+creat/close/exit, and `main` calls cobol_main. Output
+  names stay .obj/.exe (a bare name can collide, e.g. neg vs neg/).
+  run_tests.sh picks target/release/ferrobol on Linux; CI job `linux`.
+
+- Native backend on the byte array: VarSlot takes VarDecl::off/size/
+  usage, __vars starts as vm::init_mem, numerics load/store through
+  ld_num/st_num (binary inline with bswap for big-endian; zoned/packed
+  via rt_unpack/rt_pack), tables use the record stride. Reference
+  modification pushes StTy::Dyn (run-time length). AliasCopy/ByteSync are
+  no-ops, CALL binds convert inline (copy_slot) per call site, and C
+  calls are SysV imports with i64 arguments. Fixed rt_unpack's overpunch
+  ('A' is 1, not 0). The coffee pot runs native: 437/437, answers match.
+  NAME.vmonly is no longer used by any test.
+
+- Native speed (coffee pot, one CPU, pipelined: 126k -> 380k responses/s):
+  Cranelift opt_level=speed; one-byte compares inline, and a slice with a
+  literal length gets a static length (LoadRef after PushNum); binary items
+  with no decimals load as unscaled whole numbers (StTy::Int) that
+  Add/Sub/Mul, Cmp, jumps, subscripts, slices, C-call arguments and stores
+  use without the x100 scaling (pop() still scales for everything else).
+  FERROBOL_SRCMAP=file writes cobol_main's code ranges per bytecode
+  instruction, to map a profiler's addresses back (see working notes).
+
 ## Next ideas (pick one)
+- OCCURS DEPENDING ON inside a table of records.
+- BINARY-DOUBLE displays 16 digits (the scaled-i64 model's limit);
+  GnuCOBOL shows 20.
 - REDEFINES on OCCURS tables (needs per-element alias propagation).
 - SET with multiple targets (`SET a, b TO n`) and POINTER usage.
 - Chained byte-level REDEFINES (A REDEFINES B REDEFINES C) — pairs are

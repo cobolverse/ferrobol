@@ -1,0 +1,8 @@
+compiled EXTGROUP (29 data items, 2 paragraphs, 2 programs, 69 instructions)
+GOT [one42] 3
+untouched
+TOTAL -00087
+NAME [gadget] 250
+[CD]
+[cd]
+two42

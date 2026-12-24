@@ -46,6 +46,9 @@ struct Ctx {
     /// Hidden data items the statements need (a CALL literal argument's
     /// storage), appended to the program's data after its procedure.
     hidden: Vec<DataItem>,
+    /// PROGRAM-IDs of the source file's units: a CALL of any other name is
+    /// a call of a C function.
+    units: Vec<String>,
     /// Counter for unique hidden item names.
     hidden_seq: usize,
 }
@@ -69,6 +72,10 @@ thread_local! {
 
 fn cur_pos() -> Pos {
     CTX.with(|c| c.borrow().pos)
+}
+
+fn is_unit(name: &str) -> bool {
+    CTX.with(|c| c.borrow().units.iter().any(|u| u.eq_ignore_ascii_case(name)))
 }
 
 fn alnum_len(name: &str) -> Option<usize> {
@@ -116,6 +123,13 @@ fn parse_with(text: &str, path: &str, loader: &mut dyn CopyLoader) -> R<Vec<Prog
     if !errors.is_empty() {
         return Err(errors.join("\n"));
     }
+    fn names(p: &cf::Program, out: &mut Vec<String>) {
+        out.push(p.name.clone());
+        p.nested.iter().for_each(|n| names(n, out));
+    }
+    let mut units = Vec::new();
+    parsed.unit.programs.iter().for_each(|p| names(p, &mut units));
+    CTX.with(|c| c.borrow_mut().units = units);
     let mut out = Vec::new();
     for p in &parsed.unit.programs {
         lower_unit(p, &mut out)?;
@@ -181,6 +195,7 @@ fn lower_program(p: &cf::Program) -> R<Program> {
     };
     segments.sort_by_key(|(p, _)| key(p));
     let mut data: Vec<DataItem> = segments.into_iter().flat_map(|(_, v)| v).collect();
+    assign_group_sizes(&mut data);
     // INDEXED BY names are plain numeric items (SET lowers to MOVE/ADD/SUBTRACT)
     for name in index_names {
         data.push(plain_item(&name, 1, false, 9, 0, None));
@@ -261,6 +276,9 @@ fn plain_item(
         redefines: None,
         comp3: false,
         signed: false,
+        usage: Usage::Display,
+        bin_bytes: 0,
+        group: false,
         external: false,
     }
 }
@@ -357,6 +375,20 @@ fn lower_data(
             }
         }
     }
+    let usage = match &it.usage {
+        None | Some(cf::Usage::Display) | Some(cf::Usage::Index) => Usage::Display,
+        Some(cf::Usage::Binary) => Usage::BinBig,
+        Some(cf::Usage::NativeBinary { .. }) | Some(cf::Usage::FixedBinary { .. }) => {
+            Usage::BinNative
+        }
+        Some(cf::Usage::Packed) | Some(cf::Usage::PackedUnsigned) => Usage::Packed,
+        Some(u) => {
+            return err(
+                it.pos,
+                format!("USAGE {:?} of {} is not supported", u, name),
+            );
+        }
+    };
     let comp3 = match &it.usage {
         None | Some(cf::Usage::Display) | Some(cf::Usage::Index) => false,
         Some(cf::Usage::Binary)
@@ -373,16 +405,17 @@ fn lower_data(
 
     // BINARY-CHAR/SHORT/LONG/DOUBLE carry their size in the USAGE, not a PICTURE
     let mut sized_by_usage = false;
+    let mut bin_bytes = 0;
     if let (None, Some(cf::Usage::FixedBinary { word, signed: sg })) = (&it.picture, &it.usage) {
         // digits: enough for the type's range (2^63-1 has 19, 2^64-1 has
         // 20). Values are i64 scaled by 100, so a 64-bit item holds up to
         // about 9.2e16 here (README, Limits).
-        int_digits = match (word.as_str(), *sg) {
-            ("BINARY-CHAR", _) => 3,
-            ("BINARY-SHORT" | "SIGNED-SHORT" | "UNSIGNED-SHORT", _) => 5,
-            ("BINARY-LONG" | "SIGNED-INT" | "UNSIGNED-INT", _) => 10,
-            ("BINARY-DOUBLE" | "BINARY-C-LONG" | "SIGNED-LONG", true) => 19,
-            ("BINARY-DOUBLE" | "BINARY-C-LONG" | "UNSIGNED-LONG", _) => 20,
+        (int_digits, bin_bytes) = match (word.as_str(), *sg) {
+            ("BINARY-CHAR", _) => (3, 1),
+            ("BINARY-SHORT" | "SIGNED-SHORT" | "UNSIGNED-SHORT", _) => (5, 2),
+            ("BINARY-LONG" | "SIGNED-INT" | "UNSIGNED-INT", _) => (10, 4),
+            ("BINARY-DOUBLE" | "BINARY-C-LONG" | "SIGNED-LONG", true) => (19, 8),
+            ("BINARY-DOUBLE" | "BINARY-C-LONG" | "UNSIGNED-LONG", _) => (20, 8),
             (w, _) => return err(it.pos, format!("USAGE {} of {} is not supported", w, name)),
         };
         signed = *sg;
@@ -393,8 +426,16 @@ fn lower_data(
         None => None,
         Some(v) => data_value(v, alnum, len_hint, it.pos)?,
     };
-    if it.picture.is_none() && !sized_by_usage {
-        // no PICTURE (a group, or an item described by its VALUE)
+    // a group: no PICTURE, no USAGE that sizes it, subordinate items; its
+    // storage is theirs (sized when the data is laid out)
+    let group = it.picture.is_none()
+        && !sized_by_usage
+        && it.children.iter().any(|c| c.level != 88);
+    if group {
+        alnum = true;
+        int_digits = 0;
+    } else if it.picture.is_none() && !sized_by_usage {
+        // no PICTURE (an item described by its VALUE)
         match &value {
             Some(Item::Str(s)) => {
                 alnum = true;
@@ -445,6 +486,9 @@ fn lower_data(
     d.redefines = it.redefines.clone();
     d.comp3 = comp3;
     d.signed = signed;
+    d.usage = usage;
+    d.bin_bytes = bin_bytes;
+    d.group = group;
     d.external = in_external || it.external;
     if it.external && it.external_name.is_some() {
         return err(it.pos, format!("EXTERNAL AS on {} is not supported", name));
@@ -718,6 +762,15 @@ fn ident_ref(id: &cf::Ident) -> R<(String, Option<Vec<Expr>>)> {
     if !id.qualifiers.is_empty() || id.refmod.is_some() {
         plain_name(id)?;
     }
+    ident_subs(id)
+}
+
+/// The name and subscripts of a reference, its reference modification
+/// left to the caller.
+fn ident_subs(id: &cf::Ident) -> R<(String, Option<Vec<Expr>>)> {
+    if !id.qualifiers.is_empty() {
+        plain_name(id)?;
+    }
     if id.subscripts.is_empty() {
         return Ok((id.name.clone(), None));
     }
@@ -731,7 +784,22 @@ fn ident_ref(id: &cf::Ident) -> R<(String, Option<Vec<Expr>>)> {
     Ok((id.name.clone(), Some(v)))
 }
 
+/// (start, length) of a reference modification, lowered.
+fn refmod_parts(r: &cf::RefMod) -> R<(Expr, Option<Expr>)> {
+    let start = lower_expr(&r.start)?;
+    let len = match &r.length {
+        Some(l) => Some(lower_expr(l)?),
+        None => None,
+    };
+    Ok((start, len))
+}
+
 fn ident_item(id: &cf::Ident) -> R<Item> {
+    if let Some(r) = &id.refmod {
+        let (name, subs) = ident_subs(id)?;
+        let (start, len) = refmod_parts(r)?;
+        return Ok(Item::RefMod(RefMod { name, subs, start, len }));
+    }
     Ok(match ident_ref(id)? {
         (n, None) => Item::Var(n),
         (n, Some(s)) => Item::Sub(n, s),
@@ -766,7 +834,15 @@ fn figurative(fig: cf::Figurative, n: usize, pos: Pos) -> R<Item> {
 /// The length a figurative constant takes next to this operand.
 fn fig_len_for(op: &cf::Operand) -> Option<usize> {
     match op {
-        cf::Operand::Ident { ident } => alnum_len(&ident.name),
+        // a slice is as long as its literal length, not its whole item
+        cf::Operand::Ident { ident } => match &ident.refmod {
+            Some(r) => match r.length.as_deref() {
+                Some(cf::Expr::Operand { operand: cf::Operand::Literal { lit } })
+                    if lit.kind == cf::LitKind::Numeric => lit.value.parse().ok(),
+                _ => None,
+            },
+            None => alnum_len(&ident.name),
+        },
         _ => None,
     }
 }
@@ -952,6 +1028,24 @@ fn fn_item(call: &cf::FunctionCall, pos: Pos) -> R<Item> {
             Some(n) => (n, hidden_rtrim(v)),
             None => (20, false),
         },
+        Item::RefMod(r) => {
+            let whole = alnum_len(&r.name).unwrap_or(20);
+            let n = match (&r.start, &r.len) {
+                (_, Some(Expr::Num(n))) => Some((n / 100).max(1) as usize),
+                (Expr::Num(s), None) => Some(whole.saturating_sub((s / 100).max(1) as usize - 1)),
+                _ => None,
+            };
+            match n {
+                Some(n) => (n, false),
+                // only a trimmed result can hide the unused end of its item
+                None if rtrim => (whole, false),
+                None => {
+                    return err(pos, format!(
+                        "FUNCTION {} of a reference modification whose length isn't a literal \
+                         is not supported", name));
+                }
+            }
+        }
     };
     let len = len.max(1);
     let mut d = plain_item("FN", 1, true, len as i32, 0, None);
@@ -962,6 +1056,7 @@ fn fn_item(call: &cf::FunctionCall, pos: Pos) -> R<Item> {
         src: arg,
         dst: var.clone(),
         sub: None,
+        refmod: None,
     });
     if let Some(f) = kind {
         push_pre(Stmt::StrFn { var: var.clone(), f });
@@ -1026,11 +1121,25 @@ fn cmp_op(op: cf::RelOp) -> CmpOp {
 /// The two sides of a comparison; a figurative constant takes the length of
 /// the other side.
 fn relation(left: &cf::Expr, op: CmpOp, right: &cf::Expr, pos: Pos) -> R<Cond> {
-    let len_of = |e: &cf::Expr| expr_operand(e).and_then(fig_len_for).unwrap_or(10);
+    let arith = |e: &cf::Expr| matches!(e, cf::Expr::Binary { .. });
+    if arith(left) || arith(right) {
+        return Ok(Cond::CmpExpr {
+            lhs: lower_expr(left)?,
+            op,
+            rhs: lower_expr(right)?,
+        });
+    }
+    // SPACE compares as one space: the other side is padded with spaces
+    // anyway, and a field-long run of spaces would cost a compare per byte
+    let is_space = |e: &cf::Expr| matches!(expr_operand(e),
+        Some(cf::Operand::Figurative { fig: cf::Figurative::Space }));
+    let len_of = |e: &cf::Expr, fig: &cf::Expr| if is_space(fig) { 1 } else {
+        expr_operand(e).and_then(fig_len_for).unwrap_or(10)
+    };
     Ok(Cond::Cmp {
-        lhs: cond_item_len(left, pos, len_of(right))?,
+        lhs: cond_item_len(left, pos, len_of(right, left))?,
         op,
-        rhs: cond_item_len(right, pos, len_of(left))?,
+        rhs: cond_item_len(right, pos, len_of(left, right))?,
     })
 }
 
@@ -1229,8 +1338,12 @@ fn lower_stmt_one(st: &cf::Statement) -> R<Vec<Stmt>> {
                     }
                     _ => item_len(from, pos, n.unwrap_or(10))?,
                 };
-                let (dst, sub) = ident_ref(t)?;
-                out.push(Stmt::Move { src, dst, sub });
+                let (dst, sub) = ident_subs(t)?;
+                let refmod = match &t.refmod {
+                    Some(r) => Some(refmod_parts(r)?),
+                    None => None,
+                };
+                out.push(Stmt::Move { src, dst, sub, refmod });
             }
             Ok(out)
         }
@@ -1405,23 +1518,66 @@ fn lower_stmt_one(st: &cf::Statement) -> R<Vec<Stmt>> {
                 _ => return err(pos, "CALL needs a program name"),
             };
             let mut args = Vec::new();
+            let mut cargs = Vec::new();
+            let mut unit_err = None;
             for a in using {
                 let pass = match a.mode {
                     cf::PassMode::Reference => Pass::Ref,
                     cf::PassMode::Content | cf::PassMode::Value => Pass::Content,
                 };
-                match &a.value {
-                    Some(cf::Operand::Ident { ident }) => {
-                        args.push((plain_name(ident)?.to_string(), pass))
+                let it = match &a.value {
+                    Some(v) => Some(item(v, pos)?),
+                    None => None,
+                };
+                cargs.push(match (a.mode, &it) {
+                    (cf::PassMode::Value, Some(Item::Num(n))) => CArg::Value(Expr::Num(*n)),
+                    (cf::PassMode::Value, Some(Item::Var(v))) => CArg::Value(Expr::Var(v.clone())),
+                    (cf::PassMode::Value, Some(Item::Sub(n, ix))) => CArg::Value(Expr::Subscript {
+                        name: n.clone(),
+                        indexes: ix.clone(),
+                    }),
+                    (cf::PassMode::Value, _) => {
+                        CArg::Bad("BY VALUE takes a number or a numeric item".into())
                     }
-                    // a literal is passed from hidden storage holding its
-                    // value, always BY CONTENT: the callee can't change it
-                    Some(cf::Operand::Literal { lit }) => {
+                    (cf::PassMode::Reference, Some(Item::Var(v))) => CArg::Ref {
+                        name: v.clone(),
+                        subs: None,
+                        refmod: None,
+                    },
+                    (cf::PassMode::Reference, Some(Item::Sub(n, ix))) => CArg::Ref {
+                        name: n.clone(),
+                        subs: Some(ix.clone()),
+                        refmod: None,
+                    },
+                    (cf::PassMode::Reference, Some(Item::RefMod(r))) => CArg::Ref {
+                        name: r.name.clone(),
+                        subs: r.subs.clone(),
+                        refmod: Some((r.start.clone(), r.len.clone())),
+                    },
+                    (cf::PassMode::Reference, _) => CArg::Bad("BY REFERENCE takes a data item".into()),
+                    (cf::PassMode::Content, _) => {
+                        CArg::Bad("BY CONTENT is not supported for a C function".into())
+                    }
+                });
+                match &a.value {
+                    Some(cf::Operand::Ident { ident }) if ident.refmod.is_none() => {
+                        match plain_name(ident) {
+                            Ok(n) => args.push((n.to_string(), pass)),
+                            Err(_) => {
+                                unit_err.get_or_insert("CALL ... USING takes data names and literals only".to_string());
+                            }
+                        }
+                    }
+                    // a literal is passed to a program unit from hidden
+                    // storage holding its value, always BY CONTENT: the
+                    // callee can't change it
+                    Some(cf::Operand::Literal { lit }) if is_unit(&name) => {
                         args.push((literal_arg(lit, pos)?, Pass::Content))
                     }
                     None => return err(pos, "CALL ... USING OMITTED is not supported"),
                     _ => {
-                        return err(pos, "CALL ... USING takes data names and literals only");
+                        unit_err.get_or_insert(
+                            "CALL ... USING takes data names and literals only".to_string());
                     }
                 }
             }
@@ -1433,6 +1589,8 @@ fn lower_stmt_one(st: &cf::Statement) -> R<Vec<Stmt>> {
                 name,
                 args,
                 returning,
+                cargs,
+                unit_err,
             })
         }
         cf::Stmt::Stop { kind } => match kind {
@@ -1542,13 +1700,16 @@ fn lower_stmt_one(st: &cf::Statement) -> R<Vec<Stmt>> {
             replacing,
             converting,
         } => {
-            if converting.is_some() {
-                return err(pos, "INSPECT ... CONVERTING is not supported");
-            }
             let v = match target {
                 cf::Operand::Ident { ident } => plain_name(ident)?.to_string(),
                 _ => return err(pos, "INSPECT needs a data name"),
             };
+            if let Some(c) = converting {
+                if !tallying.is_empty() || !replacing.is_empty() {
+                    return err(pos, "INSPECT ... CONVERTING can't be combined with TALLYING or REPLACING");
+                }
+                return lower_converting(pos, v, c);
+            }
             let tally = match tallying.as_slice() {
                 [] => None,
                 [t] => {
@@ -1664,6 +1825,7 @@ fn lower_stmt_one(st: &cf::Statement) -> R<Vec<Stmt>> {
                     src,
                     dst: record.clone(),
                     sub: None,
+                    refmod: None,
                 });
             }
             out.push(Stmt::Write { record });
@@ -1823,10 +1985,59 @@ fn inspect_mode(m: cf::InspectMode, pos: Pos) -> R<InspectMode> {
 }
 
 /// SET desugars to MOVE / ADD / SUBTRACT on a numeric item.
+/// `INSPECT v CONVERTING "from" TO "to"`, both alphanumeric literals of
+/// equal length, becomes one `REPLACING ALL` per character. Replacing in
+/// order k = 0, 1, ... gives the simultaneous conversion COBOL defines as
+/// long as no character written at step k is a `from` character of a later
+/// step; anything else is refused. A repeated `from` character keeps its
+/// first `to`, as in COBOL.
+fn lower_converting(pos: Pos, v: String, c: &cf::Converting) -> R<Vec<Stmt>> {
+    if !c.bounds.is_empty() {
+        return err(pos, "INSPECT ... CONVERTING ... BEFORE/AFTER is not supported");
+    }
+    let lit = |o: &cf::Operand| -> R<Vec<char>> {
+        match o {
+            cf::Operand::Literal { lit } if lit.kind == cf::LitKind::Alphanumeric => {
+                Ok(lit.value.chars().collect())
+            }
+            _ => err(pos, "INSPECT CONVERTING takes alphanumeric literals"),
+        }
+    };
+    let from = lit(&c.from)?;
+    let to = lit(&c.to)?;
+    if from.len() != to.len() {
+        return err(pos, "INSPECT CONVERTING needs literals of the same length");
+    }
+    let mut pairs: Vec<(char, char)> = Vec::new();
+    for (f, t) in from.iter().zip(to.iter()) {
+        if *f != *t && !pairs.iter().any(|(pf, _)| pf == f) {
+            pairs.push((*f, *t));
+        }
+    }
+    for (k, (_, t)) in pairs.iter().enumerate() {
+        if pairs[k + 1..].iter().any(|(f, _)| f == t) {
+            return err(pos, "INSPECT CONVERTING whose TO characters are also later FROM characters is not supported");
+        }
+    }
+    Ok(pairs
+        .into_iter()
+        .map(|(f, t)| Stmt::Inspect {
+            v: v.clone(),
+            tally: None,
+            replace: Some(InspectReplace {
+                mode: InspectMode::All,
+                from: f.to_string(),
+                to: t.to_string(),
+            }),
+        })
+        .collect())
+}
+
 fn lower_set(pos: Pos, var: String, action: &cf::SetAction) -> R<Stmt> {
     match action {
         cf::SetAction::To { value } => match item(value, pos)? {
             src @ (Item::Num(_) | Item::Var(_)) => Ok(Stmt::Move {
+                refmod: None,
                 src,
                 dst: var,
                 sub: None,
@@ -1837,6 +2048,10 @@ fn lower_set(pos: Pos, var: String, action: &cf::SetAction) -> R<Stmt> {
                     "SET target '{}' is numeric; a hex literal is not valid here",
                     var
                 ),
+            ),
+            Item::RefMod(_) => err(
+                pos,
+                format!("SET {} TO a reference-modified item is not supported", var),
             ),
             Item::Str(s) => err(
                 pos,
@@ -1881,7 +2096,8 @@ fn lower_set(pos: Pos, var: String, action: &cf::SetAction) -> R<Stmt> {
                 }
             })
         }
-        _ => err(pos, "only SET ... TO, UP BY and DOWN BY are supported"),
+        cf::SetAction::ToTrue => Ok(Stmt::SetTrue(var)),
+        _ => err(pos, "only SET ... TO, TO TRUE, UP BY and DOWN BY are supported"),
     }
 }
 

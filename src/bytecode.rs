@@ -77,6 +77,25 @@ pub enum Ins {
     /// written: when it is the numeric member, re-encode its value into the
     /// buffer; when it is the alnum member, decode the buffer into it.
     ByteSync { g: usize, stored: usize },
+    /// Reference modification: the bytes `start..start+len-1` (1-based) of
+    /// a slot. The stack holds, pushed in this order, the table subscript
+    /// when `sub`, the start, and the length when `len` (else to the end).
+    /// LoadRef pushes the bytes as text; StoreRef pops the value below
+    /// them and writes it as text, space-padded or cut to the length.
+    LoadRef { base: usize, count: usize, dep: usize, sub: bool, len: bool },
+    StoreRef { base: usize, count: usize, dep: usize, sub: bool, len: bool },
+    /// Pop a value and DISPLAY it (no newline).
+    DisplayPop,
+    /// Push the address of a slot's bytes, as a raw (unscaled) Num. With
+    /// `refmod` the stack holds what LoadRef takes and the address is that
+    /// of the slice; else with `sub` it holds the table subscript.
+    PushAddr { base: usize, count: usize, dep: usize, sub: bool, refmod: bool, len: bool },
+    /// Call the C function named by strs index `name` with `nargs` 64-bit
+    /// arguments popped off the stack (pushed first to last). Bit k of
+    /// `refs` set: argument k is a raw address from PushAddr; else it is a
+    /// scaled Num whose integer part is passed. Pushes the result as a Num;
+    /// unless `wide` the result is the low 32 bits, sign-extended (an int).
+    CCall { name: usize, nargs: usize, refs: u64, wide: bool },
     /// Rewrite alphanumeric slot `v` in place for an intrinsic function's
     /// result (`StrFnKind::code`): 0 = drop leading spaces and pad on the
     /// right (TRIM), 1 = upper case, 2 = lower case (ASCII letters).
@@ -161,6 +180,21 @@ pub struct VarDecl {
     /// Byte-group index (into `Compiled::byte_groups`) when this slot is a
     /// member of a mixed numeric/alphanumeric REDEFINES overlay.
     pub bgroup: Option<usize>,
+    /// Where the slot's bytes are in the VM's storage, and how many.
+    pub off: usize,
+    pub size: usize,
+    /// How a numeric slot's value is laid out in those bytes.
+    pub usage: Usage,
+    /// Storage bytes a binary USAGE fixes (0: from the digits).
+    pub bin_bytes: i32,
+    /// A group item: an alphanumeric view of its subordinate items' bytes.
+    pub group: bool,
+    /// An element of a table whose OCCURS is on a group above it (a table
+    /// of records).
+    pub in_record_table: bool,
+    /// The item, or a group above it, REDEFINES another: its bytes are
+    /// that item's, so it takes no initial value of its own.
+    pub redef: bool,
     /// A hidden FUNCTION TRIM result: DISPLAY, STRING and LENGTH see it
     /// without its trailing spaces.
     pub rtrim: bool,
@@ -197,6 +231,31 @@ impl VarDecl {
         crate::bytes::NumSpec { ndigits: self.int_digits + self.dec_digits,
                                 dec: self.dec_digits, signed: self.signed, comp3: self.comp3 }
     }
+
+    /// A slot that no storage layout has placed (hidden counters): its own
+    /// bytes at the end of storage, sized by `CG::add_hidden_var`.
+    pub fn hidden(name: String, int_digits: i32) -> VarDecl {
+        VarDecl {
+            name,
+            alnum: false,
+            int_digits,
+            dec_digits: 0,
+            len: int_digits + 2,
+            init: None,
+            link: None,
+            signed: false,
+            comp3: false,
+            bgroup: None,
+            off: 0,
+            size: int_digits.max(1) as usize,
+            usage: Usage::Display,
+            bin_bytes: 0,
+            group: false,
+            in_record_table: false,
+            redef: false,
+            rtrim: false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -215,6 +274,12 @@ pub struct Compiled {
     /// strs-pool indices holding true raw bytes (hex literals X'..'): the VM
     /// travels them as chars-as-bytes; native stores them raw in the pool.
     pub hexstrs: HashMap<usize, Vec<u8>>,
+    /// Bytes of storage every slot's `off`/`size` falls within (the VM's).
+    pub mem_size: usize,
+    /// Why the native backend can't compile this program yet, if it can't:
+    /// it keeps one value per slot, so group items and tables of records,
+    /// which share bytes, run on the VM only.
+    pub native_blocker: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -232,6 +297,8 @@ struct CG {
     /// in any other unit it returns to the caller
     in_entry: bool,
     var_index: HashMap<String, usize>,
+    /// Bytes of storage laid out so far (hidden slots go after the data).
+    mem_size: usize,
     groups: HashMap<String, (usize, usize, usize, Vec<usize>)>, // OCCURS name -> (base var id, total count, dep var, dims)
     cond_index: HashMap<String, usize>,
     cond88_defs: Vec<Cond88Def>,
@@ -398,8 +465,91 @@ impl CG {
                 let (base, count, dep) = self.gen_subscript(name, indexes)?;
                 self.emit(Ins::LoadVarS(base, count, dep));
             }
+            Item::RefMod(r) => {
+                let (base, count, dep, sub, len) =
+                    self.gen_refmod(&r.name, &r.subs, &r.start, &r.len)?;
+                self.emit(Ins::LoadRef { base, count, dep, sub, len });
+            }
         }
         Ok(())
+    }
+
+    /// Push what LoadRef/StoreRef take: the subscript (when the item is
+    /// subscripted), the start and the length (when given).
+    /// A CALL of a C function: push every argument, call, and store the
+    /// result in the RETURNING item, or in RETURN-CODE without one.
+    fn gen_ccall(
+        &mut self,
+        name: &str,
+        cargs: &[CArg],
+        returning: &Option<String>,
+    ) -> Result<(), String> {
+        if cargs.len() > 8 {
+            return Err(format!("CALL '{}': a C function takes at most 8 arguments here", name));
+        }
+        let mut refs = 0u64;
+        for (k, a) in cargs.iter().enumerate() {
+            match a {
+                CArg::Value(e) => self.gen_expr(e)?,
+                CArg::Ref { name: n, subs, refmod } => {
+                    refs |= 1 << k;
+                    match refmod {
+                        Some((start, len)) => {
+                            let (base, count, dep, sub, len) = self.gen_refmod(n, subs, start, len)?;
+                            self.emit(Ins::PushAddr { base, count, dep, sub, refmod: true, len });
+                        }
+                        None => match subs {
+                            Some(idxs) => {
+                                let (base, count, dep) = self.gen_subscript(n, idxs)?;
+                                self.emit(Ins::PushAddr { base, count, dep, sub: true, refmod: false, len: false });
+                            }
+                            None => {
+                                let base = self.var_id(n)?;
+                                self.emit(Ins::PushAddr { base, count: 1, dep: usize::MAX, sub: false, refmod: false, len: false });
+                            }
+                        },
+                    }
+                }
+                CArg::Bad(e) => return Err(format!("CALL '{}': argument {}: {}", name, k + 1, e)),
+            }
+        }
+        let dst = match returning {
+            Some(r) => self.var_id(r)?,
+            None => self.var_id("RETURN-CODE")?,
+        };
+        let d = &self.var_decls[dst];
+        if d.alnum {
+            return Err(format!("CALL '{}': RETURNING item {} must be numeric", name, d.name));
+        }
+        // an 8-byte binary item, or one with more than 9 digits, takes all
+        // 64 bits of the result; anything else takes the C int
+        let wide = returning.is_some() && (d.int_digits > 9 || (d.bin_bytes == 8));
+        let idx = self.strs.len();
+        self.strs.push(name.to_string());
+        self.emit(Ins::CCall { name: idx, nargs: cargs.len(), refs, wide });
+        self.emit_store(dst, false)?;
+        Ok(())
+    }
+
+    fn gen_refmod(
+        &mut self,
+        name: &str,
+        subs: &Option<Vec<Expr>>,
+        start: &Expr,
+        len: &Option<Expr>,
+    ) -> Result<(usize, usize, usize, bool, bool), String> {
+        let (base, count, dep, sub) = match subs {
+            Some(idxs) => {
+                let (b, c, d) = self.gen_subscript(name, idxs)?;
+                (b, c, d, true)
+            }
+            None => (self.var_id(name)?, 1, usize::MAX, false),
+        };
+        self.gen_expr(start)?;
+        if let Some(l) = len {
+            self.gen_expr(l)?;
+        }
+        Ok((base, count, dep, sub, len.is_some()))
     }
 
     fn gen_expr(&mut self, e: &Expr) -> Result<(), String> {
@@ -530,6 +680,11 @@ impl CG {
                 self.push_item(rhs)?;
                 self.emit(Ins::Cmp(*op));
             }
+            Cond::CmpExpr { lhs, op, rhs } => {
+                self.gen_expr(lhs)?;
+                self.gen_expr(rhs)?;
+                self.emit(Ins::Cmp(*op));
+            }
             Cond::Test { item, not } => self.gen_test(item, *not)?,
             // Negate the 0/1 result: (inner == 0)
             Cond::Not(c) => {
@@ -574,7 +729,7 @@ impl CG {
             Item::Hex(b) => {
                 self.emit(Ins::PushNum(if b.iter().any(|&c| c != b' ') { 1 } else { 0 }))
             }
-            Item::Sub(..) => {
+            Item::Sub(..) | Item::RefMod(_) => {
                 return Err("subscripted item is not valid in a condition".into())
             }
         }
@@ -614,6 +769,9 @@ impl CG {
             Item::Hex(_) => Ok(StrSrc::Lit(self.const_lit(it))),
             Item::Num(_) | Item::Sub(..) => {
                 Err("STRING/UNSTRING source must be alphanumeric".into())
+            }
+            Item::RefMod(_) => {
+                Err("a reference-modified STRING/UNSTRING source is not supported".into())
             }
         }
     }
@@ -657,8 +815,10 @@ impl CG {
         }
     }
 
-    fn add_hidden_var(&mut self, decl: VarDecl) -> usize {
+    fn add_hidden_var(&mut self, mut decl: VarDecl) -> usize {
         let id = self.var_decls.len();
+        decl.off = self.mem_size;
+        self.mem_size += decl.size;
         self.var_index.insert(decl.name.clone(), id);
         self.var_decls.push(decl);
         id
@@ -733,12 +893,22 @@ impl CG {
                             let (base, count, dep) = self.gen_subscript(name, indexes)?;
                             self.emit(Ins::DisplayVarS(base, count, dep));
                         }
+                        Item::RefMod(_) => {
+                            self.push_item(it)?;
+                            self.emit(Ins::DisplayPop);
+                        }
                     }
                 }
                 self.emit(Ins::Newline);
             }
 
-            Stmt::Move { src, sub, dst } => {
+            Stmt::Move { src, sub, dst, refmod: Some((start, len)) } => {
+                self.push_item(src)?;
+                let (base, count, dep, sub, len) = self.gen_refmod(dst, sub, start, len)?;
+                self.emit(Ins::StoreRef { base, count, dep, sub, len });
+            }
+
+            Stmt::Move { src, sub, dst, refmod: None } => {
                 self.push_item(src)?;
                 match sub {
                     Some(idxs) => {
@@ -805,6 +975,23 @@ impl CG {
                     self.gen_stmts(else_body, &[])?;
                     self.label_defs.insert(lend, (self.cur_par, self.here()));
                 }
+            }
+
+            Stmt::SetTrue(name) => {
+                let idx = self
+                    .cond_index
+                    .get(name)
+                    .copied()
+                    .ok_or_else(|| format!("SET {} TO TRUE: '{}' is not a condition name", name, name))?;
+                let c = self.cond88_defs[idx].clone();
+                if c.any {
+                    return Err(format!("SET {} TO TRUE: the condition has no single value", name));
+                }
+                match c.sval {
+                    Some(si) => self.emit(Ins::PushStr(si)),
+                    None => self.emit(Ins::PushNum(c.lo)),
+                }
+                self.emit_store(c.parent, false)?;
             }
 
             Stmt::Continue | Stmt::Exit => {}
@@ -1097,14 +1284,17 @@ impl CG {
                 }
             }
 
-            Stmt::Call { name, args, returning } => {
-                let tu = self
+            Stmt::Call { name, args, returning, cargs, unit_err } => {
+                let Some(tu) = self
                     .unit_ids
                     .iter()
                     .position(|id| id.eq_ignore_ascii_case(name))
-                    .ok_or_else(|| {
-                        format!("CALL '{}': no such program in this file", name)
-                    })?;
+                else {
+                    return self.gen_ccall(name, cargs, returning);
+                };
+                if let Some(e) = unit_err {
+                    return Err(format!("CALL '{}': {}", name, e));
+                }
                 let callee: Vec<usize> = self.unit_linkage[tu].clone();
                 let mut pairs: Vec<(String, bool)> =
                     args.iter().map(|(a, p)| (a.clone(), matches!(p, Pass::Ref))).collect();
@@ -1165,19 +1355,10 @@ impl CG {
             Stmt::PerformPara(p) => self.jmp_op(Ins::Call, Target::Para(p.clone())),
 
             Stmt::PerformTimes { count, body } => {
-                let ctr = self.add_hidden_var(VarDecl {
-                    name: format!("__ctr{}", self.var_decls.len()),
-                    alnum: false,
-                    int_digits: 9,
-                    dec_digits: 0,
-                    len: 11,
-                    init: None,
-                    link: None,
-                    signed: false,
-                    comp3: false,
-                    bgroup: None,
-                    rtrim: false,
-                });
+                let ctr = self.add_hidden_var(VarDecl::hidden(
+                    format!("__ctr{}", self.var_decls.len()),
+                    9,
+                ));
                 self.emit(Ins::PushNum(0));
                 self.emit(Ins::StoreVar(ctr));
                 let lstart = self.new_label();
@@ -1340,23 +1521,12 @@ pub fn compile(prog: &Program) -> Result<Compiled, String> {
     compile_units(std::slice::from_ref(prog), 0)
 }
 
-/// Compile every program unit in one source file into a single flat
-/// instruction stream. `entry` selects the unit that starts execution
-/// (normally the one whose PROGRAM-ID matches the file name); it is laid
-/// out first, followed by the remaining units in file order. Each non-final
-/// unit ends with a `Halt` barrier so that falling off the end of one unit
-/// can never run into the next unit's code.
-///
-/// Name scopes are per unit: WORKING-STORAGE/LINKAGE items, paragraphs,
-/// OCCURS tables, 88-level condition names and FDs resolve only inside
-/// their own unit, so two units may reuse names freely. `CALL 'name'`
-/// binds positionally to the callee's LINKAGE SECTION parameters.
 /// The argument names (USING, then RETURNING) of every CALL to `callee`
 /// in `body`, nested statements included.
 fn calls_to(body: &[Stmt], callee: &str, out: &mut Vec<Vec<String>>) {
     for s in body {
         match s {
-            Stmt::Call { name, args, returning } if name.eq_ignore_ascii_case(callee) => {
+            Stmt::Call { name, args, returning, .. } if name.eq_ignore_ascii_case(callee) => {
                 let mut v: Vec<String> = args.iter().map(|(a, _)| a.clone()).collect();
                 v.extend(returning.iter().cloned());
                 out.push(v);
@@ -1385,6 +1555,17 @@ fn calls_to(body: &[Stmt], callee: &str, out: &mut Vec<Vec<String>>) {
     }
 }
 
+/// Compile every program unit in one source file into a single flat
+/// instruction stream. `entry` selects the unit that starts execution
+/// (normally the one whose PROGRAM-ID matches the file name); it is laid
+/// out first, followed by the remaining units in file order. Each non-final
+/// unit ends with a `Halt` barrier so that falling off the end of one unit
+/// can never run into the next unit's code.
+///
+/// Name scopes are per unit: WORKING-STORAGE/LINKAGE items, paragraphs,
+/// OCCURS tables, 88-level condition names and FDs resolve only inside
+/// their own unit, so two units may reuse names freely. `CALL 'name'`
+/// binds positionally to the callee's LINKAGE SECTION parameters.
 pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String> {
     if progs.is_empty() {
         return Err("no program unit in source".into());
@@ -1404,18 +1585,76 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
     let mut unit_var: Vec<HashMap<String, usize>> = Vec::new();
     let mut unit_groups: Vec<HashMap<String, (usize, usize, usize, Vec<usize>)>> = Vec::new();
     let mut unit_linkage: Vec<Vec<usize>> = Vec::new();
-    // EXTERNAL items: the first unit to declare one allocates its slots;
-    // every later declaration maps its name onto them. Keyed by name, with
-    // the declaration's shape (checked to match) and its table entry.
-    type Shape = (bool, i32, i32, i32, Vec<i32>, bool, bool);
-    let mut externals: HashMap<String, (usize, Shape, Option<(usize, usize, usize, Vec<usize>)>)> =
+    // Storage is laid out as GnuCOBOL lays it out: each unit's items one
+    // after another, a group's subordinate items inside it, a REDEFINES
+    // over the item it names, a table's elements one stride apart.
+    let mut mem_size = 0usize;
+    // EXTERNAL items: the first unit to declare a record allocates its
+    // slots; every later declaration maps its names onto them. Keyed by the
+    // record's name and the item's place in it, with the declaration's shape
+    // (checked to match) and its table entry.
+    type Shape = (String, bool, i32, i32, i32, Vec<i32>, Usage, i32, bool);
+    let mut externals: HashMap<(String, usize), (usize, Shape, Option<(usize, usize, usize, Vec<usize>)>)> =
         HashMap::new();
     for prog in progs {
         let mut var_index: HashMap<String, usize> = HashMap::new();
         let mut groups: HashMap<String, (usize, usize, usize, Vec<usize>)> = HashMap::new();
-        for d in &prog.data {
-            if d.cond88.is_some() {
-                continue; // 88-level condition names are not variables
+        let parents = layout_parents(&prog.data);
+        // per item: storage offset of its first element, and the (count,
+        // stride) of every OCCURS on it or on a group above it, outermost first
+        let mut base: Vec<usize> = vec![0; prog.data.len()];
+        let mut elems: Vec<Vec<(usize, usize)>> = vec![Vec::new(); prog.data.len()];
+        let mut cursor: Vec<usize> = vec![0; prog.data.len()];
+        let mut by_name: HashMap<&str, usize> = HashMap::new();
+        let mut redef_under: Vec<bool> = vec![false; prog.data.len()];
+        for (k, d) in prog.data.iter().enumerate() {
+            if d.cond88.is_some() || d.level == 88 {
+                continue;
+            }
+            redef_under[k] = d.redefines.is_some()
+                || parents[k].map(|p| redef_under[p]).unwrap_or(false);
+            let size = d.elem_size();
+            let total = size * d.own_count();
+            let redef = d.redefines.as_deref().and_then(|r| by_name.get(r).copied());
+            // a REDEFINES starts where the item it names starts, and may
+            // run past that item's end
+            match parents[k] {
+                None => {
+                    base[k] = match redef {
+                        Some(t) => base[t],
+                        None => mem_size,
+                    };
+                    mem_size = mem_size.max(base[k] + total);
+                }
+                Some(p) => {
+                    base[k] = match redef {
+                        Some(t) => base[t],
+                        None => base[p] + cursor[p],
+                    };
+                    cursor[p] = cursor[p].max(base[k] - base[p] + total);
+                    elems[k] = elems[p].clone();
+                }
+            }
+            // the item's own OCCURS, innermost last
+            let own: Vec<usize> = d.occurs.iter().map(|n| (*n).max(1) as usize).collect();
+            for j in 0..own.len() {
+                let stride: usize = size * own[j + 1..].iter().product::<usize>();
+                elems[k].push((own[j], stride));
+            }
+            by_name.entry(d.name.as_str()).or_insert(k);
+        }
+        for (k, d) in prog.data.iter().enumerate() {
+            if d.cond88.is_some() || d.level == 88 {
+                continue;
+            }
+            let inherited = elems[k].len() > d.occurs.len();
+            if inherited && d.odo.is_some() {
+                return Err(format!(
+                    "'{}': DEPENDING ON inside a table of records is not supported", d.name));
+            }
+            if inherited && parents[k].map(|p| prog.data[p].odo.is_some()).unwrap_or(false) {
+                return Err(format!(
+                    "'{}': a table of records with DEPENDING ON is not supported", d.name));
             }
             let dep = match &d.odo {
                 Some(n) => *var_index
@@ -1423,12 +1662,17 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
                     .ok_or_else(|| format!("DEPENDING ON '{}' is not a defined variable", n))?,
                 None => usize::MAX,
             };
-            let dims: Vec<usize> = d.occurs.iter().map(|n| *n as usize).collect();
+            let dims: Vec<usize> = elems[k].iter().map(|(n, _)| *n).collect();
             let n: usize = if dims.is_empty() { 1 } else { dims.iter().product() };
-            let shape: Shape = (d.alnum, d.int_digits, d.dec_digits, d.len,
-                                d.occurs.clone(), d.comp3, d.signed);
+            let shape: Shape = (d.name.clone(), d.alnum, d.int_digits, d.dec_digits, d.len,
+                                d.occurs.clone(), d.usage, d.bin_bytes, d.signed);
+            let mut rec = k;
+            while let Some(p) = parents[rec] {
+                rec = p;
+            }
+            let ext_key = (prog.data[rec].name.clone(), k - rec);
             if d.external {
-                if let Some((slot, first, table)) = externals.get(&d.name) {
+                if let Some((slot, first, table)) = externals.get(&ext_key) {
                     if *first != shape {
                         return Err(format!(
                             "EXTERNAL '{}' is declared differently in two programs",
@@ -1442,11 +1686,21 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
                 }
             }
             if n > 1 {
-                groups.insert(d.name.clone(), (var_decls.len(), n, dep, dims));
+                groups.insert(d.name.clone(), (var_decls.len(), n, dep, dims.clone()));
             }
-            for k in 0..n {
-                if k == 0 {
+            let size = d.elem_size();
+            for flat in 0..n {
+                if flat == 0 {
                     var_index.insert(d.name.clone(), var_decls.len());
+                }
+                // element offset: the flat index in row-major order, one
+                // stride per dimension
+                let mut off = base[k];
+                let mut rest = flat;
+                for (j, (cnt, stride)) in elems[k].iter().enumerate().rev() {
+                    let _ = j;
+                    off += (rest % cnt) * stride;
+                    rest /= cnt;
                 }
                 var_decls.push(VarDecl {
                     name: d.name.clone(),
@@ -1454,17 +1708,24 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
                     int_digits: d.int_digits,
                     dec_digits: d.dec_digits,
                     len: d.len,
-                    init: if k == 0 { d.value.clone() } else { None },
+                    init: if flat == 0 { d.value.clone() } else { None },
                     link: None,
                     signed: d.signed,
                     comp3: d.comp3,
                     bgroup: None,
+                    off,
+                    size,
+                    usage: d.usage,
+                    bin_bytes: d.bin_bytes,
+                    group: d.group,
+                    in_record_table: inherited,
+                    redef: redef_under[k],
                     rtrim: d.rtrim,
                 });
             }
             if d.external {
                 externals.insert(
-                    d.name.clone(),
+                    ext_key,
                     (var_index[d.name.as_str()], shape, groups.get(&d.name).cloned()),
                 );
             }
@@ -1580,9 +1841,17 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
             }
         }
     }
-    for (slot, (l, _)) in any_len {
-        var_decls[slot].len = l as i32;
-        var_decls[slot].int_digits = l as i32;
+    // storage was laid out before the length was known: give the parameter
+    // its own bytes at the end (sorted, so the layout doesn't vary)
+    let mut any_len: Vec<(usize, usize)> = any_len.into_iter().map(|(s, (l, _))| (s, l)).collect();
+    any_len.sort_unstable();
+    for (slot, l) in any_len {
+        let d = &mut var_decls[slot];
+        d.len = l as i32;
+        d.int_digits = l as i32;
+        d.off = mem_size;
+        d.size = l;
+        mem_size += l;
     }
 
     // ---- byte-level REDEFINES groups ----
@@ -1641,8 +1910,16 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
         signed: true,
         comp3: false,
         bgroup: None,
+        off: mem_size,
+        size: 9,
+        usage: Usage::Display,
+        bin_bytes: 0,
+        group: false,
+        in_record_table: false,
+        redef: false,
         rtrim: false,
     });
+    mem_size += 9;
     for vi in unit_var.iter_mut() {
         vi.entry("RETURN-CODE".to_string()).or_insert(rc_slot);
     }
@@ -1678,6 +1955,7 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
         "division by zero".to_string(),
         "type mismatch in comparison".to_string(),
         "type mismatch in function".to_string(),
+        "reference modification out of range".to_string(),
     ];
     let mut cond88_defs: Vec<Cond88Def> = Vec::new();
     let mut unit_cond: Vec<HashMap<String, usize>> = Vec::new();
@@ -1736,6 +2014,7 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
         unit_linkage: unit_linkage.clone(),
         in_entry: true,
         var_index: HashMap::new(),
+        mem_size,
         groups: HashMap::new(),
         cond_index: HashMap::new(),
         cond88_defs,
@@ -1844,8 +2123,19 @@ pub fn compile_units(progs: &[Program], entry: usize) -> Result<Compiled, String
     // optimization: dead code elimination (unreachable after Jmp/Halt)
     dce(&mut ins, &mut lines);
 
+    let native_blocker = native_blocker(&ins);
     Ok(Compiled { ins, lines, strs: cg.strs, vars: cg.var_decls, cond88: cg.cond88_defs,
-                  byte_groups, hexstrs: cg.hexstrs, return_code })
+                  byte_groups, hexstrs: cg.hexstrs, return_code, mem_size: cg.mem_size,
+                  native_blocker })
+}
+
+fn native_blocker(ins: &[Ins]) -> Option<String> {
+    for i in ins {
+        if !cfg!(target_os = "linux") && matches!(i, Ins::CCall { .. } | Ins::PushAddr { .. }) {
+            return Some("CALL of a C function works on Linux only".to_string());
+        }
+    }
+    None
 }
 
 // Dead-code elimination: keep instructions reachable from pc 0 or any
@@ -1907,6 +2197,19 @@ pub fn disasm(comp: &Compiled) {
             Ins::LoadVarS(b, c, _dep) => println!("LOADS {}[1..{}]", comp.vars[*b].name, c),
             Ins::StoreVarS(b, c, _dep) => println!("STORS {}[1..{}]", comp.vars[*b].name, c),
             Ins::StoreVar(i) => println!("STORE {}", comp.vars[*i].name),
+            Ins::LoadRef { base, sub, len, .. } => println!(
+                "LOADREF {}{}(start{})", comp.vars[*base].name,
+                if *sub { "(sub)" } else { "" }, if *len { ":len" } else { "" }),
+            Ins::StoreRef { base, sub, len, .. } => println!(
+                "STOREREF {}{}(start{})", comp.vars[*base].name,
+                if *sub { "(sub)" } else { "" }, if *len { ":len" } else { "" }),
+            Ins::DisplayPop => println!("DISPLAYPOP"),
+            Ins::PushAddr { base, sub, refmod, .. } => println!(
+                "PUSHADDR {}{}{}", comp.vars[*base].name,
+                if *sub { "(sub)" } else { "" }, if *refmod { "(refmod)" } else { "" }),
+            Ins::CCall { name, nargs, refs, wide } => println!(
+                "CCALL {} args={} refs={:#b}{}", comp.strs[*name], nargs, refs,
+                if *wide { " wide" } else { "" }),
             Ins::Add => println!("ADD"),
             Ins::Sub => println!("SUB"),
             Ins::Mul => println!("MUL"),

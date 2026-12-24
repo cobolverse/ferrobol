@@ -1,0 +1,10 @@
+compiled CONDSET (9 data items, 1 paragraphs, 94 instructions)
+1[RUN ]
+on and running
+0
+ACCEPT-ADDITIONS:
+a.b:c*
+fits
+too long
+both sides
+not more

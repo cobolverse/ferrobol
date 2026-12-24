@@ -39,6 +39,14 @@ code and links it with the Rust toolchain's bundled `lld-link` against
 the self-contained `libkernel32` import library — the resulting `.exe`
 is a standalone PE64 binary that needs no runtime of any kind.
 
+On Linux, `--native` writes an ELF program instead (still named
+`<prog>.exe`, beside `<prog>.obj`): the same machine code, linked by the
+system C compiler (`cc`, or `$CC`) against the C library. The six kernel32
+functions the generated code calls (GetStdHandle, WriteFile, CreateFileA,
+ReadFile, CloseHandle, ExitProcess) become small local functions over
+`write`, `read`, `open`/`creat`, `close` and `exit`, and a `main` runs the
+program. `scripts/run_tests.sh` runs both backends on Linux as on Windows.
+
 ## Browser playground
 
 The library also compiles to `wasm32-unknown-unknown` and runs entirely
@@ -95,6 +103,21 @@ A data item declared `EXTERNAL` (or inside an `EXTERNAL` record) is one
 storage shared by every program unit in the file that declares it; the
 declarations must agree.
 
+**Storage:** both backends lay data out in one byte array the way
+GnuCOBOL does. A group item is its subordinate items' bytes (`MOVE`,
+`DISPLAY` and compares see the whole record), an `OCCURS` group is a
+table of records (`P-NAME(I)` addresses one field of entry I), a
+`REDEFINES` shares its target's bytes and may be longer than it, and
+`BINARY`/`COMP`/`COMP-4` items are big-endian two's complement while
+`COMP-5` and `BINARY-CHAR`/`-SHORT`/`-LONG`/`-DOUBLE` are machine
+(little-endian) words. Reference modification works for reading and
+writing: `LINE-TEXT(P:N)`, `LINE-TEXT(P + 5:)`, `ENTRY-TXT(I)(2:1)`,
+`MOVE "abc" TO BUF(4:3)`, with each slice bounds-checked. The native
+backend reads and writes the same bytes: its storage starts as the VM's
+initial bytes, and a numeric item loads and stores through its USAGE
+(machine words inline, zoned and packed decimal through rt_unpack and
+rt_pack).
+
 **Statements:**
 - `DISPLAY` (strings, variables, numbers; multiple items per line)
 - `MOVE x TO y` (with type coercion both ways)
@@ -121,7 +144,8 @@ declarations must agree.
 - `IF / ELSE / END-IF`, including `IS EQUAL TO`, `IS GREATER THAN`,
   `NOT`, 88-level condition names, and compound conditions with
   `AND` / `OR` / parentheses (`IF (A > B) AND (C < D) OR NOT (...)`;
-  AND binds tighter than OR, as in COBOL)
+  AND binds tighter than OR, as in COBOL); either side of a comparison
+  may be arithmetic (`IF BLEN + MV <= 1000`)
 - `PERFORM para`, `PERFORM n TIMES`, `PERFORM ... UNTIL cond`,
   `PERFORM ... VARYING v FROM a BY b UNTIL cond [AFTER ...]` (`BY` may
   be negative), inline or naming a paragraph (`PERFORM para UNTIL cond`)
@@ -139,8 +163,12 @@ declarations must agree.
 - `EVALUATE v WHEN ... ALSO ... WHEN OTHER END-EVALUATE`
 - `STRING a DELIMITED BY SIZE b DELIMITED BY SPACE "c" INTO dst`
 - `UNSTRING src DELIMITED BY "," INTO w1 w2 w3 ... TALLYING IN cnt`
-- `INSPECT v TALLYING n FOR ALL "x"` and
-  `INSPECT v REPLACING ALL "x" BY "y"`
+- `INSPECT v TALLYING n FOR ALL "x"`,
+  `INSPECT v REPLACING ALL "x" BY "y"` and
+  `INSPECT v CONVERTING "abc" TO "ABC"` (literals of equal length; a
+  conversion whose TO characters are later FROM characters is refused)
+- `SET cond TO TRUE` stores an 88-level name's (first) value into its
+  parent item
 - `SET idx TO n`, `SET idx UP BY n`, `SET idx DOWN BY n` — index-style
   assignment; index items are plain numeric variables, so `T(IDX)`
   subscripts work directly. String operands are rejected.
@@ -170,6 +198,18 @@ declarations must agree.
   numeric/alphanumeric mismatches are compile errors. An argument may
   be a literal (`CALL 'P' USING "text" 42 X'0A'`): it is passed from
   hidden storage holding its value, always by content.
+- `CALL` of a C function (VM on Linux): a `CALL "name"` that no unit in
+  the file answers calls the C function of that name in the running
+  process, as `cobc -fstatic-call` does, with up to 8 arguments. `BY
+  VALUE` passes the item's integer value, `BY REFERENCE` the address of
+  its bytes (of the slice for `WB(WPOS:AVAIL)`), and `RETURNING` takes
+  the C `int` result (all 64 bits into an 8-byte item); without
+  `RETURNING` the result goes to `RETURN-CODE`. That is enough for a
+  socket server: the HTTP Arena coffee pot (socket, bind, epoll, accept4,
+  recv, send, fork) runs on the VM. `scripts/run_linux_tests.sh` runs the
+  VM suite plus `linux/`, and CI runs it on ubuntu-latest. The native
+  backend on Linux imports the C functions by name and calls them
+  directly. On Windows such a CALL is refused.
 - File I/O: `OPEN INPUT f`, `OPEN OUTPUT f`, `WRITE rec`,
   `READ f [INTO rec] [AT END ...] [NOT AT END ...] [END-READ]` (without
   `INTO` the record is read into the FD's own record; each `AT END`
@@ -252,7 +292,7 @@ kernel32 import library from the Rust GNU toolchain.
 - `src/lower.rs`, `src/ast.rs` — cobfront's AST to ferrobol's
 - `src/bytecode.rs` — stack-bytecode codegen + disassembler
 - `src/vm.rs` — bytecode VM runtime
-- `src/native.rs` — Cranelift native backend (x64 Windows, COFF + lld-link)
+- `src/native.rs` — Cranelift native backend (x64 Windows, COFF + lld-link; x64 Linux, ELF + cc)
 - `src/main.rs` — CLI driver
 - `demo.cbl` — payroll demo (arithmetic, loops, conditionals)
 - `filedemo.cbl`, `tf1.cbl`, `twm.cbl`, `torg.cbl`, `fstat.cbl` — file

@@ -4,9 +4,13 @@
 # Missing references are created from the current output.
 # A NAME.rc file holds the exit status NAME.cbl must end with (RETURN-CODE)
 # on both backends; without one the status isn't checked.
+# A NAME.vmonly file marks a program the native backend can't build yet:
+# native must refuse it with a build error, and only the VM output is diffed.
 set -u
 cd "$(dirname "$0")/.."
+# ferrobol.exe on Windows; on Linux the native backend writes ELF programs
 BIN=target/release/ferrobol.exe
+[ -f "$BIN" ] || [ "$(uname -s)" != "Linux" ] || BIN=target/release/ferrobol
 if [ ! -f "$BIN" ]; then
   cargo build --release || exit 1
 fi
@@ -37,6 +41,15 @@ for f in *.cbl; do
   # ---- native backend ----
   "./$BIN" "$f" --native > "$TMP/${name}_nat.out" 2>&1
   nat_rc=$?
+  if [ -f "${name}.vmonly" ]; then
+    if [ "$nat_rc" -ne 0 ] && grep -q "^native build error:" "$TMP/${name}_nat.out"; then
+      pass=$((pass+1))
+    else
+      echo "FAIL(native): $name is VM-only but native didn't refuse it (exit $nat_rc)"
+      fail=$((fail+1))
+    fi
+    continue
+  fi
   if [ -f "${name}.rc" ] && [ "$nat_rc" -ne "$(cat "${name}.rc")" ]; then
     echo "FAIL(native exit): $name exited $nat_rc, expected $(cat "${name}.rc")"
     fail=$((fail+1))
