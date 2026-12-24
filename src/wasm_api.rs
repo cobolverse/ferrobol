@@ -127,7 +127,9 @@ pub unsafe extern "C" fn fb_run(
             rc = 1;
             return;
         };
-        let mut vm = VM::new(comp);
+        let mut comp = comp.clone();
+        crate::keep::keep_ints(&mut comp);
+        let mut vm = VM::new(&comp);
         match vm.run() {
             Ok(()) => {
                 copy_out(out, max_out, out_len);

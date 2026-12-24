@@ -29,20 +29,11 @@ impl NumSpec {
     }
 }
 
-/// 10^i for 0 <= i <= 18; digit positions beyond that read as 0.
+/// 10^i for 0 <= i <= 18.
 fn pow10(i: i64) -> i64 {
     match i {
         0..=18 => 10i64.pow(i as u32),
-        _ => 1, // caller treats p >= 19 via digit_at's own guard
-    }
-}
-
-/// Decimal digit at position `p` (0 = least significant) of `d`.
-fn digit_at(d: i64, p: i64) -> i64 {
-    if p < 0 || p >= 19 {
-        0
-    } else {
-        (d / 10i64.pow(p as u32)) % 10
+        _ => 1,
     }
 }
 
@@ -73,11 +64,12 @@ fn trunc_digits(scaled: i64, nd: i32, dec: i32) -> i64 {
 /// value as plain '0'-'9' (the sign is dropped).
 pub fn encode_zoned(scaled: i64, spec: &NumSpec) -> Vec<u8> {
     let nd = spec.ndigits.clamp(0, 18) as usize;
-    let d = trunc_digits(scaled, spec.ndigits, spec.dec);
+    let mut d = trunc_digits(scaled, spec.ndigits, spec.dec);
     let neg = spec.signed && scaled < 0;
     let mut out = vec![0u8; nd];
-    for i in 0..nd {
-        let digit = digit_at(d, (nd - 1 - i) as i64);
+    for i in (0..nd).rev() {
+        let digit = d % 10;
+        d /= 10;
         out[i] = if neg && i == nd - 1 {
             if digit == 0 { b'{' } else { b'A' + digit as u8 - 1 }
         } else {
@@ -128,21 +120,23 @@ pub fn decode_zoned(bytes: &[u8], spec: &NumSpec) -> i64 {
 /// big-endian nibble pairs; trailing high-order bits are zero-padded.
 pub fn encode_comp3(scaled: i64, spec: &NumSpec) -> Vec<u8> {
     let nd = spec.ndigits.clamp(0, 18) as usize;
-    let d = trunc_digits(scaled, spec.ndigits, spec.dec);
+    let mut d = trunc_digits(scaled, spec.ndigits, spec.dec);
     let sign = if spec.signed && scaled < 0 { 0xD } else { 0xC };
     let stream_len = ((nd + 1) + 1) / 2 * 2; // even nibble count >= nd+1
     let bytes_n = stream_len / 2;
     let mut out = vec![0u8; bytes_n];
-    for s in 0..stream_len {
+    for s in (0..stream_len).rev() {
         let nib = if s == stream_len - 1 {
             sign
         } else {
-            // digit position counted from the right, skipping the pad nibble
-            digit_at(d, (stream_len - 2 - s) as i64)
+            // the digits from the right; the pad nibble gets the 0 left over
+            let digit = d % 10;
+            d /= 10;
+            digit
         };
         let byte_i = s / 2;
         if s % 2 == 0 {
-            out[byte_i] = (nib as u8) << 4;
+            out[byte_i] |= (nib as u8) << 4;
         } else {
             out[byte_i] |= nib as u8;
         }

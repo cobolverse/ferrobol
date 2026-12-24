@@ -11,6 +11,7 @@
 pub mod ast;
 pub mod bytes;
 pub mod bytecode;
+pub mod keep;
 pub mod lower;
 pub mod vm;
 pub mod wasm;

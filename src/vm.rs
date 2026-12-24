@@ -129,19 +129,34 @@ pub fn round_scaled(a: i64, m: i64) -> i64 {
     bumped * m
 }
 
+const POW10: [i64; 19] = {
+    let mut t = [1i64; 19];
+    let mut k = 1;
+    while k < 19 {
+        t[k] = t[k - 1] * 10;
+        k += 1;
+    }
+    t
+};
+
 /// Fit a scaled-by-100 value to a numeric field's PICTURE, the way a
 /// COBOL store does without ROUNDED: drop the decimal places the field
 /// doesn't have (truncating toward zero) and the high-order integer
 /// digits it can't hold. The sign is kept. Fields too wide for i64 to
 /// hold their modulus (more than 16 integer digits) keep every digit.
 pub fn fit_num(n: i64, int_digits: i32, dec_digits: i32) -> i64 {
-    let mut n = n;
-    if (0..2).contains(&dec_digits) {
-        let step = 10i64.pow((2 - dec_digits) as u32);
-        n = n / step * step;
-    }
+    // dividing by a constant is far cheaper than by a variable, and most
+    // values need no cutting at all
+    let n = match dec_digits {
+        0 => n / 100 * 100,
+        1 => n / 10 * 10,
+        _ => n,
+    };
     if (0..=16).contains(&int_digits) {
-        n %= 10i64.pow((int_digits + 2) as u32);
+        let limit = POW10[int_digits as usize + 2];
+        if n.unsigned_abs() >= limit as u64 {
+            return n % limit;
+        }
     }
     n
 }
@@ -265,10 +280,24 @@ fn int_to_scaled(v: i128, dec: i32) -> i64 {
     r.clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }
 
+/// What one unit of a kept integer (`VarDecl::kept`) is in scaled terms,
+/// by the item's decimal places.
+const KEPT_UNIT: [i64; 3] = [100, 10, 1];
+
 /// Encode a scaled value into a numeric field's bytes, in its USAGE.
 /// Binary items keep the low bytes of the two's complement integer, as
 /// a store into a machine word does.
 pub fn encode_num(buf: &mut [u8], n: i64, d: &VarDecl) {
+    if d.kept {
+        let v = fit_num(n, d.int_digits, d.dec_digits) / KEPT_UNIT[d.dec_digits as usize];
+        match buf.len() {
+            1 => buf[0] = v as u8,
+            2 => buf.copy_from_slice(&(v as i16).to_le_bytes()),
+            4 => buf.copy_from_slice(&(v as i32).to_le_bytes()),
+            _ => buf.copy_from_slice(&v.to_le_bytes()),
+        }
+        return;
+    }
     match d.usage {
         Usage::Display | Usage::Packed => {
             let mut spec = d.spec();
@@ -300,6 +329,15 @@ pub fn encode_num(buf: &mut [u8], n: i64, d: &VarDecl) {
 
 /// Decode a numeric field's bytes into a scaled-by-100 value.
 pub fn decode_num(buf: &[u8], d: &VarDecl) -> i64 {
+    if d.kept {
+        let v = match *buf {
+            [a] => a as i8 as i64,
+            [a, b] => i16::from_le_bytes([a, b]) as i64,
+            [a, b, c, e] => i32::from_le_bytes([a, b, c, e]) as i64,
+            _ => i64::from_le_bytes(buf.try_into().unwrap()),
+        };
+        return v * KEPT_UNIT[d.dec_digits as usize];
+    }
     match d.usage {
         Usage::Display | Usage::Packed => {
             let mut spec = d.spec();
@@ -452,10 +490,24 @@ impl<'a> VM<'a> {
         }
     }
 
+    /// Store `v` in slot `i` as a COBOL statement does: converted to the
+    /// item's type and cut to its PICTURE.
+    fn store(&mut self, i: usize, v: Value) {
+        let d = &self.comp.vars[i];
+        match v {
+            Value::Num(n) if !d.alnum => {
+                let n = fit_num(n, d.int_digits, d.dec_digits);
+                encode_num(&mut self.mem[d.off..d.off + d.size], n, d);
+            }
+            v => self.put(i, fit_value(VM::convert(v, d), d)),
+        }
+    }
+
     /// Store `v` in slot `i`'s bytes: text space-padded or cut to the
     /// field, a number in the field's USAGE.
     fn put(&mut self, i: usize, v: Value) {
-        let d = &self.comp.vars[i];
+        let comp = self.comp;
+        let d = &comp.vars[i];
         let (off, size) = (d.off, d.size);
         if d.alnum {
             let s = match v {
@@ -478,8 +530,7 @@ impl<'a> VM<'a> {
                 Value::Num(n) => n,
                 Value::Str(s) => parse_number_str(&s),
             };
-            let d = d.clone();
-            encode_num(&mut self.mem[off..off + size], n, &d);
+            encode_num(&mut self.mem[off..off + size], n, d);
         }
     }
 
@@ -759,20 +810,19 @@ impl<'a> VM<'a> {
     }
 
     fn run_inner(&mut self) -> Result<(), String> {
+        let comp = self.comp;
         loop {
-            if self.pc >= self.comp.ins.len() {
+            let Some(ins) = comp.ins.get(self.pc) else {
                 return Ok(());
-            }
-            let ins = self.comp.ins[self.pc].clone();
+            };
             self.pc += 1;
-            match ins {
+            match *ins {
                 Ins::PushNum(n) => self.stack.push(Value::Num(n)),
                 Ins::PushStr(i) => self.stack.push(Value::Str(self.comp.strs[i].clone())),
                 Ins::LoadVar(i) => self.stack.push(self.get(i)),
                 Ins::StoreVar(i) => {
                     let v = self.stack.pop().ok_or("stack underflow")?;
-                    let d = &self.comp.vars[i];
-                    self.put(i, fit_value(VM::convert(v, d), d));
+                    self.store(i, v);
                 }
                 Ins::LoadVarS(base, count, dep) => {
                     let v = self.stack.pop().ok_or("stack underflow")?;
@@ -813,8 +863,7 @@ impl<'a> VM<'a> {
                         return Err(format!("subscript {} out of range 1..{}", sub, bound));
                     }
                     let idx = base + (sub - 1) as usize;
-                    let d = &self.comp.vars[idx];
-                    self.put(idx, fit_value(VM::convert(v, d), d));
+                    self.store(idx, v);
                     // a REDEFINES partner shares these bytes: nothing to sync
                 }
                 Ins::Add | Ins::Sub | Ins::Mul | Ins::Div => {
@@ -951,13 +1000,13 @@ impl<'a> VM<'a> {
                     self.callstack.push(Frame::Para(self.pc));
                     self.pc = t;
                 }
-                Ins::CallUnit { target, binds } => {
+                Ins::CallUnit { target, ref binds } => {
                     if self.callstack.len() >= CALL_LIMIT {
                         return Err("call stack overflow".into());
                     }
                     // copy-in: caller field -> callee LINKAGE field, with
                     // the callee's declaration driving any conversion
-                    for b in &binds {
+                    for b in binds {
                         let v = self.get(b.src);
                         self.put(b.dst, VM::convert(v, &self.comp.vars[b.dst]));
                     }
@@ -1023,15 +1072,15 @@ impl<'a> VM<'a> {
                     let f = self.cond88_flag(&self.comp.cond88[i])?;
                     self.stack.push(Value::Num(if f { 1 } else { 0 }));
                 }
-                Ins::StrCat { parts, dst } => self.vm_strcat(&parts, dst)?,
-                Ins::StrSplit { src, default_delim, dests, tally } => {
-                    self.vm_strsplit(&src, &default_delim, &dests, tally)?
+                Ins::StrCat { ref parts, dst } => self.vm_strcat(parts, dst)?,
+                Ins::StrSplit { ref src, ref default_delim, ref dests, tally } => {
+                    self.vm_strsplit(src, default_delim, dests, tally)?
                 }
-                Ins::InspectCount { v, tally, mode, target } => {
-                    self.vm_inspect_count(v, tally, mode, &target)?
+                Ins::InspectCount { v, tally, mode, ref target } => {
+                    self.vm_inspect_count(v, tally, mode, target)?
                 }
-                Ins::InspectReplace { v, mode, from, to } => {
-                    self.vm_inspect_replace(v, mode, &from, &to)?
+                Ins::InspectReplace { v, mode, ref from, ref to } => {
+                    self.vm_inspect_replace(v, mode, from, to)?
                 }
                 Ins::Newline => emit_out("\n"),
                 Ins::OpenFile { name, fidx, mode, st } => {

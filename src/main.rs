@@ -58,7 +58,7 @@ fn main() {
         .iter()
         .position(|p| p.program_id.eq_ignore_ascii_case(&stem))
         .unwrap_or(0);
-    let comp = match compile_units_opt(&progs, entry, optimize) {
+    let mut comp = match compile_units_opt(&progs, entry, optimize) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("codegen error: {}", e);
@@ -85,6 +85,11 @@ fn main() {
             progs.len(),
             comp.ins.len()
         );
+    }
+
+    // the WebAssembly back end places its own numbers
+    if optimize && !wasm {
+        ferrobol::keep::keep_ints(&mut comp);
     }
 
     if asm {
