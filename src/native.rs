@@ -1721,7 +1721,7 @@ impl Nat {
             Some(Libc {
                 write: imp("write", 3)?,
                 read: imp("read", 3)?,
-                open: imp("open", 2)?,
+                open: imp("open", 3)?,
                 creat: imp("creat", 2)?,
                 close: imp("close", 1)?,
                 exit: imp("exit", 1)?,
@@ -1924,19 +1924,27 @@ impl Nat {
             })?;
         // CreateFileA(name, access, share, sec, disposition, flags, template)
         // -> fd, or -1 (INVALID_HANDLE_VALUE). GENERIC_WRITE creates or
-        // truncates the file; anything else opens it to read.
+        // truncates the file; FILE_APPEND_DATA opens it to append, creating
+        // it if missing; anything else opens it to read.
         self.build_fn("CreateFileA", Linkage::Local,
             &fast(&[I64, I32, I32, I64, I32, I32, I64], Some(I64)),
             &[], &[("open", c.open), ("creat", c.creat)],
             &|cx: &mut Cx| {
                 let wr = cx.blk(); let rd = cx.blk();
+                let ap = cx.blk(); let rd0 = cx.blk();
                 let access = cx.uext(cx.param(1));
-                cx.brif(cx.icmp(IntCC::NotEqual, cx.band(access, cx.c(0x4000_0000)), cx.c(0)), wr, rd);
+                cx.brif(cx.icmp(IntCC::NotEqual, cx.band(access, cx.c(0x4000_0000)), cx.c(0)), wr, rd0);
                 cx.at(wr);
                 let fd = cx.call("creat", &[cx.param(0), cx.c(0o644)]).unwrap();
                 cx.retn(cx.sext(cx.ireduce(I32, fd)));
+                cx.at(rd0);
+                cx.brif(cx.icmp(IntCC::NotEqual, cx.band(access, cx.c(4)), cx.c(0)), ap, rd);
+                cx.at(ap);
+                // O_WRONLY | O_CREAT | O_APPEND
+                let fd = cx.call("open", &[cx.param(0), cx.c(0o2101), cx.c(0o644)]).unwrap();
+                cx.retn(cx.sext(cx.ireduce(I32, fd)));
                 cx.at(rd);
-                let fd = cx.call("open", &[cx.param(0), cx.c(0)]).unwrap();
+                let fd = cx.call("open", &[cx.param(0), cx.c(0), cx.c(0)]).unwrap();
                 cx.retn(cx.sext(cx.ireduce(I32, fd)));
             })?;
         // ReadFile(h, buf, n, &read, overlapped) -> BOOL
@@ -2137,8 +2145,9 @@ impl Nat {
                     self.build_fn(&name, Linkage::Local, &Signature::new(isa::CallConv::WindowsFastcall),
                         &gnames, &frels,
                         &|cx: &mut Cx| {
+                            // STRING writes only what it puts there:
+                            // the rest of the item keeps what it held
                             let daddr = cx.iadd(cx.sym("vars"), cx.c(doff as i64));
-                            cx.call("rt_pad", &[daddr, cx.c(dlen)]);
                             let mut off = cx.c(0);
                             for p in &parts {
                                 let (saddr, slen) =
@@ -3247,14 +3256,15 @@ impl Nat {
                         Ins::OpenFile { name, fidx, mode, st } => {
                             let (off, len) = strs[*name];
                             let fname = cx.iadd(cx.sym("strs"), cx.c(off as i64));
-                            let access = if *mode == 0 {
-                                cx.c32(0x8000_0000u32 as i32) // GENERIC_READ
-                            } else {
-                                cx.c32(0x4000_0000u32 as i32) // GENERIC_WRITE
+                            let access = match *mode {
+                                0 => cx.c32(0x8000_0000u32 as i32), // GENERIC_READ
+                                2 => cx.c32(0x0000_0004), // FILE_APPEND_DATA
+                                _ => cx.c32(0x4000_0000u32 as i32), // GENERIC_WRITE
                             };
                             let share = cx.c32(if *mode == 0 { 1 } else { 0 });
-                            // OPEN_EXISTING(3) for input, CREATE_ALWAYS(2) for output
-                            let disp = cx.c32(if *mode == 0 { 3 } else { 2 });
+                            // OPEN_EXISTING(3) for input, CREATE_ALWAYS(2) for
+                            // output, OPEN_ALWAYS(4) for extend
+                            let disp = cx.c32(match *mode { 0 => 3, 2 => 4, _ => 2 });
                             let nul = cx.c(0);
                             let h = cx.call("createfile",
                                 &[fname, access, share, nul, disp, cx.c32(0), nul])

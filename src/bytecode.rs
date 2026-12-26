@@ -55,7 +55,8 @@ pub enum Ins {
     // when the FD declared none. Runtimes store a two-char code there:
     // "00" ok, "10" end of file, "35" file not found, "30" other I/O error.
     /// Open file whose name lives at strs index `name`; handle stored in
-    /// the runtime's file table slot `fidx`. mode: 0 = input, 1 = output.
+    /// the runtime's file table slot `fidx`. mode: 0 = input, 1 = output,
+    /// 2 = extend (append, creating the file if it is missing).
     OpenFile { name: usize, fidx: usize, mode: u8, st: usize },
     /// Write the `len` bytes of record variable `rec` to file slot `fidx`.
     WriteRec { fidx: usize, rec: usize, len: usize, st: usize },
@@ -1064,7 +1065,11 @@ impl CG {
                 self.emit(Ins::OpenFile {
                     name: sidx,
                     fidx,
-                    mode: if matches!(mode, FileMode::Input) { 0 } else { 1 },
+                    mode: match mode {
+                        FileMode::Input => 0,
+                        FileMode::Output => 1,
+                        FileMode::Extend => 2,
+                    },
                     st,
                 });
             }
@@ -1289,7 +1294,17 @@ impl CG {
                         InspectMode::Leading => 1,
                         InspectMode::Trailing => 2,
                     };
-                    self.emit(Ins::InspectCount { v: vid, tally: tid, mode, target });
+                    // TALLYING adds to the counter: count into a hidden
+                    // slot, then add that to it
+                    let cnt = self.add_hidden_var(VarDecl::hidden(
+                        format!("__tally{}", self.var_decls.len()),
+                        9,
+                    ));
+                    self.emit(Ins::InspectCount { v: vid, tally: cnt, mode, target });
+                    self.emit(Ins::LoadVar(tid));
+                    self.emit(Ins::LoadVar(cnt));
+                    self.emit(Ins::Add);
+                    self.emit_store(tid, false)?;
                 }
                 if let Some(r) = replace {
                     let from = {

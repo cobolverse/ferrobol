@@ -87,8 +87,9 @@ export async function runCobol(source, { stdout, stderr, files = new Map(), func
     path_open(dir, look, path, length, how, rights, inherited, flags, result) {
       const name = new TextDecoder().decode(bytes(path, length));
       const write = (rights & 64n) !== 0n;
+      // create (and, unless appending, truncate)
       if (how & 1) {
-        files.set(name, new Uint8Array());
+        if (!(flags & 1) || !files.has(name)) files.set(name, new Uint8Array());
       } else if (!files.has(name)) {
         return NOENT;
       }

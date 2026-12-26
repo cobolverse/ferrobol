@@ -1,4 +1,4 @@
-compiled T5 (16 data items, 1 paragraphs, 69 instructions)
+compiled T5 (16 data items, 1 paragraphs, 77 instructions)
 88 numeric: OK
 88 range: not err
 88 ANY: true
@@ -6,6 +6,6 @@ compiled T5 (16 data items, 1 paragraphs, 69 instructions)
 SIZE-split: [AAA][BBB][CCC]
 SIZE delim: [AAA][   ]
 leading spaces = 03
-trailing spaces = 08
+trailing spaces = 11
 repl leading = 00spaced out        
 eval status 10

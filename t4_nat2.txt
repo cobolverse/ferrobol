@@ -1,4 +1,4 @@
-compiled T4 (27 data items, 3 paragraphs, 110 instructions)
+compiled T4 (27 data items, 3 paragraphs, 114 instructions)
 GROSS = 00937.50
 FICA  = 00046.87
 NET/8 = 00117.18

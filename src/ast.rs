@@ -168,6 +168,8 @@ pub enum Pass {
 pub enum FileMode {
     Input,
     Output,
+    /// OPEN EXTEND: write after what the file holds (create it if missing).
+    Extend,
 }
 
 /// A FILE SECTION entry: `FD name.` with its 01-level record area.

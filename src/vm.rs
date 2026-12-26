@@ -606,7 +606,12 @@ impl<'a> VM<'a> {
 
     fn vm_strcat(&mut self, parts: &[crate::bytecode::StrPartDesc], dst: usize) -> Result<(), String> {
         let dlen = self.comp.vars[dst].len.max(0) as usize;
-        let mut out: Vec<char> = vec![' '; dlen];
+        // STRING changes only the characters it writes: the rest of the
+        // receiving item keeps what it held
+        let mut out: Vec<char> = match self.get(dst) {
+            Value::Str(s) => s.chars().chain(std::iter::repeat(' ')).take(dlen).collect(),
+            Value::Num(_) => vec![' '; dlen],
+        };
         let mut w = 0usize;
         for p in parts {
             let mut s = self.src_chars(&p.src)?;
@@ -1101,6 +1106,8 @@ impl<'a> VM<'a> {
                     let fname = self.comp.strs[name].clone();
                     let r = if mode == 0 {
                         OpenOptions::new().read(true).open(&fname)
+                    } else if mode == 2 {
+                        OpenOptions::new().append(true).create(true).open(&fname)
                     } else {
                         OpenOptions::new().write(true).create(true).truncate(true).open(&fname)
                     };

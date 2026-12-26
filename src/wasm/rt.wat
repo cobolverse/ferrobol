@@ -533,11 +533,16 @@
 ;; ---- files: $slot is where the program keeps the descriptor (0: closed) ----
 
 ;; Open a file of the first preopened directory; returns 1 if it opened.
-(func $open (param $name i32) (param $l i32) (param $write i32) (param $slot i32) (result i32)
+;; $mode: 0 input, 1 output, 2 extend (append, create if missing)
+(func $open (param $name i32) (param $l i32) (param $mode i32) (param $slot i32) (result i32)
   (if (call $path_open (i32.const 3) (i32.const 1) (local.get $name) (local.get $l)
-        (select (i32.const 9) (i32.const 0) (local.get $write))      ;; create, truncate
-        (select (i64.const 64) (i64.const 2) (local.get $write))     ;; the right to write, to read
-        (i64.const 0) (i32.const 0) (i32.add (i32.const $IOV) (i32.const 8)))
+        (select (i32.const 1)                                         ;; extend: create
+          (select (i32.const 9) (i32.const 0) (local.get $mode))      ;; create, truncate
+          (i32.eq (local.get $mode) (i32.const 2)))
+        (select (i64.const 64) (i64.const 2) (local.get $mode))      ;; the right to write, to read
+        (i64.const 0)
+        (i32.eq (local.get $mode) (i32.const 2))                      ;; extend: append
+        (i32.add (i32.const $IOV) (i32.const 8)))
     (then (return (i32.const 0))))
   (call $close (local.get $slot))
   (i32.store (local.get $slot) (i32.load offset=8 (i32.const $IOV)))

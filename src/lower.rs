@@ -1794,7 +1794,8 @@ fn lower_stmt_one(st: &cf::Statement) -> R<Vec<Stmt>> {
             for e in entries {
                 let mode = match e.mode {
                     cf::OpenMode::Input => FileMode::Input,
-                    cf::OpenMode::Output | cf::OpenMode::Extend | cf::OpenMode::InputOutput => {
+                    cf::OpenMode::Extend => FileMode::Extend,
+                    cf::OpenMode::Output | cf::OpenMode::InputOutput => {
                         FileMode::Output
                     }
                 };
