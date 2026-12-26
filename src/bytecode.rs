@@ -469,6 +469,33 @@ impl CG {
         Ok(())
     }
 
+    /// An unsigned DISPLAY numeric item, plain and whole: its bytes are
+    /// its digits, which is what it is as alphanumeric (moved to or
+    /// compared with text).
+    fn digits_item(&self, it: &Item) -> Option<usize> {
+        let Item::Var(v) = it else { return None };
+        let id = *self.var_index.get(v.as_str())?;
+        let d = &self.var_decls[id];
+        (!d.alnum && !d.group && !d.signed && d.usage == Usage::Display && !d.comp3
+            && d.bgroup.is_none() && d.size > 0).then_some(id)
+    }
+
+    /// Push a numeric item's digits, as text.
+    fn push_digits(&mut self, id: usize) {
+        self.emit(Ins::PushNum(100));
+        self.emit(Ins::LoadRef { base: id, count: 1, dep: usize::MAX, sub: false, len: false });
+    }
+
+    /// Is this an alphanumeric operand (a literal or an alphanumeric item)?
+    fn is_text(&self, it: &Item) -> bool {
+        match it {
+            Item::Str(_) | Item::Hex(_) | Item::RefMod(_) => true,
+            Item::Var(v) | Item::Sub(v, _) => self.var_index.get(v.as_str())
+                .is_some_and(|&i| self.var_decls[i].alnum),
+            Item::Num(_) => false,
+        }
+    }
+
     fn push_item(&mut self, it: &Item) -> Result<(), String> {
         match it {
             // Item::Num is already scaled by 100
@@ -720,8 +747,13 @@ impl CG {
     fn gen_cond(&mut self, c: &Cond) -> Result<(), String> {
         match c {
             Cond::Cmp { lhs, op, rhs } => {
-                self.push_item(lhs)?;
-                self.push_item(rhs)?;
+                // a number compared with text compares as its digits
+                for (a, b) in [(lhs, rhs), (rhs, lhs)] {
+                    match self.digits_item(a) {
+                        Some(id) if self.is_text(b) => self.push_digits(id),
+                        _ => self.push_item(a)?,
+                    }
+                }
                 self.emit(Ins::Cmp(*op));
             }
             Cond::CmpExpr { lhs, op, rhs } => {
@@ -953,7 +985,13 @@ impl CG {
             }
 
             Stmt::Move { src, sub, dst, refmod: None } => {
-                self.push_item(src)?;
+                // a number moved to an alphanumeric item goes as its digits
+                let to_text = self.var_index.get(dst.as_str())
+                    .is_some_and(|&i| self.var_decls[i].alnum && !self.var_decls[i].group);
+                match self.digits_item(src) {
+                    Some(id) if to_text => self.push_digits(id),
+                    _ => self.push_item(src)?,
+                }
                 match sub {
                     Some(idxs) => {
                         let (base, count, dep) = self.gen_subscript(dst, &idxs)?;
