@@ -901,7 +901,23 @@ fn arith_operand(op: &cf::Operand, pos: Pos) -> R<Operand> {
     }
 }
 
+fn round_mode(m: &str, pos: Pos) -> R<RoundMode> {
+    Ok(match m.to_ascii_uppercase().as_str() {
+        "AWAY-FROM-ZERO" => RoundMode::AwayFromZero,
+        "NEAREST-AWAY-FROM-ZERO" => RoundMode::NearestAwayFromZero,
+        "NEAREST-EVEN" => RoundMode::NearestEven,
+        "NEAREST-TOWARD-ZERO" => RoundMode::NearestTowardZero,
+        "TOWARD-GREATER" => RoundMode::TowardGreater,
+        "TOWARD-LESSER" => RoundMode::TowardLesser,
+        "TRUNCATION" => RoundMode::Truncation,
+        _ => return err(pos, format!("ROUNDED MODE IS {} is not supported", m)),
+    })
+}
+
 fn target_name(t: &cf::Target) -> R<String> {
+    if t.rounded.as_ref().is_some_and(|r| r.mode.is_some()) {
+        return err(t.ident.pos, "ROUNDED MODE is supported on COMPUTE only");
+    }
     Ok(plain_name(&t.ident)?.to_string())
 }
 
@@ -1474,6 +1490,22 @@ fn lower_stmt_one(st: &cf::Statement) -> R<Vec<Stmt>> {
                 return err(pos, "COMPUTE with several targets is not supported");
             };
             let (var, sub) = ident_ref(&t.ident)?;
+            if let Some(mode) = t.rounded.as_ref().and_then(|r| r.mode.as_deref()) {
+                let mode = round_mode(mode, pos)?;
+                if mode != RoundMode::NearestAwayFromZero {
+                    if sub.is_some() {
+                        return err(pos, "ROUNDED MODE on a subscripted item is not supported");
+                    }
+                    // the unrounded result, then rounded into the item
+                    let mut d = plain_item("RND", 1, false, 18, 2, None);
+                    d.signed = true;
+                    let tmp = add_hidden(d);
+                    return Ok(vec![
+                        Stmt::Compute { var: tmp.clone(), sub: None, expr: lower_expr(expr)?, rounded: false },
+                        Stmt::RoundStore { src: tmp, dst: var, mode },
+                    ]);
+                }
+            }
             one(Stmt::Compute {
                 var,
                 sub,

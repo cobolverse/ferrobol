@@ -63,6 +63,9 @@ pub enum Stmt {
     Divide { a: Operand, b: Operand, by: bool, giving: Option<String>, rounded: bool },
     If { cond: Cond, then_body: Vec<Stmt>, else_body: Vec<Stmt> },
     PerformPara(String),
+    /// Store `src` (a hidden item holding an unrounded result) into `dst`,
+    /// rounded the way `mode` says (ROUNDED MODE IS ...).
+    RoundStore { src: String, dst: String, mode: RoundMode },
     /// PERFORM a THRU b: run from a's start until b's end.
     PerformThru(String, String),
     PerformTimes { count: i64, body: Vec<Stmt> },
@@ -161,6 +164,18 @@ pub enum Pass {
     Ref,
     /// BY CONTENT / BY VALUE: copy in only; writes stay in the callee.
     Content,
+}
+
+/// ROUNDED MODE IS ... (plain ROUNDED is NEAREST-AWAY-FROM-ZERO).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RoundMode {
+    AwayFromZero,
+    NearestAwayFromZero,
+    NearestEven,
+    NearestTowardZero,
+    TowardGreater,
+    TowardLesser,
+    Truncation,
 }
 
 /// File access mode for OPEN.

@@ -929,6 +929,88 @@ impl CG {
         Ok(())
     }
 
+    /// `dst = src` rounded by `mode` to dst's decimal places. Values carry
+    /// two decimals, so only a dst with fewer has anything to round: the
+    /// value is scaled so that dst's last place is the units, its integer
+    /// part adjusted by the mode, and scaled back.
+    fn gen_round_store(&mut self, src: &str, dst: &str, mode: RoundMode) -> Result<(), String> {
+        let s = self.var_id(src)?;
+        let d = self.var_id(dst)?;
+        let dec = self.var_decls[d].dec_digits;
+        if dec >= 2 || mode == RoundMode::Truncation {
+            self.emit(Ins::LoadVar(s));
+            return self.emit_store(d, false);
+        }
+        let f = 10i64.pow(dec.max(0) as u32); // 1 or 10
+        let mut td = VarDecl::hidden(format!("__rnd{}", self.var_decls.len()), 18);
+        td.dec_digits = 2;
+        td.signed = true;
+        td.len = 20;
+        td.size = 20;
+        let t = self.add_hidden_var(td);
+        self.emit(Ins::LoadVar(s));
+        self.emit(Ins::PushNum(f * 100));
+        self.emit(Ins::Mul);
+        self.emit(Ins::StoreVar(t));
+        // 1.00 or 0 for a comparison of what `a` and `b` push
+        let b = |cg: &mut CG, a: &dyn Fn(&mut CG), op: CmpOp, bb: &dyn Fn(&mut CG)| {
+            a(cg);
+            bb(cg);
+            cg.emit(Ins::Cmp(op));
+            cg.emit(Ins::PushNum(10000));
+            cg.emit(Ins::Mul);
+        };
+        let tv = |cg: &mut CG| cg.emit(Ins::LoadVar(t));
+        let ip = |cg: &mut CG| { cg.emit(Ins::LoadVar(t)); cg.emit(Ins::FnInt); };
+        // the fraction, t - INTEGER-PART(t), against a constant
+        let frac = |cg: &mut CG| { tv(cg); ip(cg); cg.emit(Ins::Sub); };
+        let k = |v: i64| move |cg: &mut CG| cg.emit(Ins::PushNum(v));
+        ip(self);
+        match mode {
+            RoundMode::AwayFromZero => {
+                b(self, &tv, CmpOp::Gt, &ip); self.emit(Ins::Add);
+                b(self, &tv, CmpOp::Lt, &ip); self.emit(Ins::Sub);
+            }
+            RoundMode::TowardGreater => {
+                b(self, &tv, CmpOp::Gt, &ip); self.emit(Ins::Add);
+            }
+            RoundMode::TowardLesser => {
+                b(self, &tv, CmpOp::Lt, &ip); self.emit(Ins::Sub);
+            }
+            RoundMode::NearestAwayFromZero => {
+                b(self, &frac, CmpOp::Ge, &k(50)); self.emit(Ins::Add);
+                b(self, &frac, CmpOp::Le, &k(-50)); self.emit(Ins::Sub);
+            }
+            RoundMode::NearestTowardZero | RoundMode::NearestEven => {
+                b(self, &frac, CmpOp::Gt, &k(50)); self.emit(Ins::Add);
+                b(self, &frac, CmpOp::Lt, &k(-50)); self.emit(Ins::Sub);
+                if mode == RoundMode::NearestEven {
+                    // a half goes to the even neighbour: away from zero
+                    // when the integer part is odd
+                    let odd = |cg: &mut CG| {
+                        let half = |cg: &mut CG| {
+                            ip(cg); cg.emit(Ins::PushNum(200)); cg.emit(Ins::Div);
+                            cg.emit(Ins::FnInt); cg.emit(Ins::PushNum(200)); cg.emit(Ins::Mul);
+                        };
+                        b(cg, &ip, CmpOp::Ne, &half);
+                    };
+                    odd(self);
+                    b(self, &frac, CmpOp::Eq, &k(50));
+                    self.emit(Ins::Mul);
+                    self.emit(Ins::Add);
+                    odd(self);
+                    b(self, &frac, CmpOp::Eq, &k(-50));
+                    self.emit(Ins::Mul);
+                    self.emit(Ins::Sub);
+                }
+            }
+            RoundMode::Truncation => unreachable!(),
+        }
+        self.emit(Ins::PushNum(f * 100));
+        self.emit(Ins::Div);
+        self.emit_store(d, false)
+    }
+
     fn gen_stmt(&mut self, s: &Stmt) -> Result<(), String> {
         match s {
             Stmt::StopRun => self.emit(Ins::Halt),
@@ -1452,6 +1534,7 @@ impl CG {
             Stmt::GoTo(p) => self.jmp(Target::Para(p.clone())),
 
             Stmt::PerformPara(p) => self.jmp_op(Ins::Call, Target::Para(p.clone())),
+            Stmt::RoundStore { src, dst, mode } => self.gen_round_store(src, dst, *mode)?,
             Stmt::PerformThru(p, last) => {
                 if !self.para_map.contains_key(last.as_str()) {
                     return Err(format!("undefined paragraph '{}'", last));
