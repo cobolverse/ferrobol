@@ -1,0 +1,8 @@
+compiled SELFLOOP (1 data items, 3 paragraphs, 32 instructions)
+03
+03
+03
+BACK 03
+C 04
+C 05
+C 06

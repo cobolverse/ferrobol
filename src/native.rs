@@ -499,6 +499,9 @@ impl<'a> Cx<'a> {
         if self.fb.borrow().current_block() == Some(b) { return; }
         self.fb.borrow_mut().ins().jump(b, &[]);
     }
+    /// A jump that is never a no-op: GO TO or PERFORM back to the start of
+    /// the block it is in (a paragraph that loops on itself) must jump.
+    fn jump(&self, b: ir::Block) { self.fb.borrow_mut().ins().jump(b, &[]); }
     fn brif(&self, cond: ir::Value, t: ir::Block, f: ir::Block) {
         self.fb.borrow_mut().ins().brif(cond, t, &[], f, &[]);
     }
@@ -1781,7 +1784,7 @@ impl Nat {
         self.def_zeroinit("scratch", 65536)?;
         self.def_zeroinit("tmpbuf", 256)?;
         self.def_zeroinit("fmtbuf", 512)?;
-        self.def_zeroinit("callstack", 16 * 8192)?;
+        self.def_zeroinit("callstack", 24 * 8192)?;
         self.def_zeroinit("sp", 8)?;
         let mut pow10: Vec<u8> = Vec::new();
         for i in 0..19 { pow10.extend_from_slice(&10i64.pow(i as u32).to_le_bytes()); }
@@ -2859,7 +2862,7 @@ impl Nat {
                             cx.br(next);
                         }
                         Ins::Jmp(t) => {
-                            cx.br(tgt[*t]);
+                            cx.jump(tgt[*t]);
                         }
                         Ins::JmpT(t) => {
                             let (v, _) = cx.pop_raw();
@@ -2980,14 +2983,16 @@ impl Nat {
                             cx.br(next);
                         }
                         Ins::Call(t) => {
-                            // shadow call stack: push return address
+                            // shadow call stack: push return address, and
+                            // the paragraph end that returns from the call
                             let sp = cx.ld(cx.sym("sp"), 0);
                             let addr = cx.iadd(cx.sym("callstack"),
-                                               cx.imul(sp, cx.c(16)));
+                                               cx.imul(sp, cx.c(24)));
                             cx.st(addr, 0, cx.c((i + 1) as i64));
                             cx.st(addr, 8, cx.c(-1));
+                            cx.st(addr, 16, cx.c(comp.ends_at[i] as i64));
                             cx.st(cx.sym("sp"), 0, cx.iadd(sp, cx.c(1)));
-                            cx.br(tgt[*t]);
+                            cx.jump(tgt[*t]);
                         }
                         Ins::CallUnit { target, binds } => {
                             // copy args in, push a unit frame (ret, bind site)
@@ -2997,11 +3002,12 @@ impl Nat {
                             }
                             let sp = cx.ld(cx.sym("sp"), 0);
                             let addr = cx.iadd(cx.sym("callstack"),
-                                               cx.imul(sp, cx.c(16)));
+                                               cx.imul(sp, cx.c(24)));
                             cx.st(addr, 0, cx.c((i + 1) as i64));
                             cx.st(addr, 8, cx.c(soff));
+                            cx.st(addr, 16, cx.c(comp.ends_at[i] as i64));
                             cx.st(cx.sym("sp"), 0, cx.iadd(sp, cx.c(1)));
-                            cx.br(tgt[*target]);
+                            cx.jump(tgt[*target]);
                         }
                         Ins::Ret => {
                             let sp = cx.ld(cx.sym("sp"), 0);
@@ -3010,9 +3016,19 @@ impl Nat {
                                     next, rb);
                             cx.at(rb);
                             let sp2 = cx.isub(sp, cx.c(1));
-                            cx.st(cx.sym("sp"), 0, sp2);
                             let addr = cx.iadd(cx.sym("callstack"),
-                                               cx.imul(sp2, cx.c(16)));
+                                               cx.imul(sp2, cx.c(24)));
+                            if comp.is_end[i] {
+                                // a paragraph's end returns only from the
+                                // PERFORM or CALL that ends here; after a
+                                // GO TO out of one, control falls through
+                                let pb = cx.blk();
+                                let end = cx.ld(addr, 16);
+                                cx.brif(cx.icmp(IntCC::Equal, end, cx.c(i as i64)),
+                                        pb, next);
+                                cx.at(pb);
+                            }
+                            cx.st(cx.sym("sp"), 0, sp2);
                             let saved = cx.ld(addr, 0);
                             let site = cx.ld(addr, 8);
                             // unit frames carry a bind site: BY REFERENCE

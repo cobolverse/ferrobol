@@ -63,6 +63,8 @@ pub enum Stmt {
     Divide { a: Operand, b: Operand, by: bool, giving: Option<String>, rounded: bool },
     If { cond: Cond, then_body: Vec<Stmt>, else_body: Vec<Stmt> },
     PerformPara(String),
+    /// PERFORM a THRU b: run from a's start until b's end.
+    PerformThru(String, String),
     PerformTimes { count: i64, body: Vec<Stmt> },
     /// `step` runs after each pass of `body`, before the test: the
     /// increment of a desugared PERFORM VARYING. EXIT PERFORM CYCLE lands

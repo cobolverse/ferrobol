@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::asm::{Code, Ty, op};
-use crate::bytecode::Ins;
+use crate::bytecode::{Ins, NO_END};
 
 pub fn name(pc: usize) -> String {
     format!("p{}", pc)
@@ -27,6 +27,9 @@ pub enum Part {
     Ins(usize),
     /// Run the paragraph that starts here, which has a function already.
     Perform(usize),
+    /// End the run: control fell off the program's last paragraph outside
+    /// main (after a GO TO out of a performed paragraph).
+    Stop,
 }
 
 /// How a block ends; the numbers are blocks.
@@ -89,20 +92,43 @@ fn call_target(i: &Ins) -> Option<usize> {
     }
 }
 
-/// Where control goes from `pc` inside one function. `ret`: a `Ret` falls
-/// through (main).
-fn next(ins: &[Ins], pc: usize, ret: bool) -> Vec<usize> {
+/// What the bytecode says about where paragraphs end (`Compiled::is_end`,
+/// `ends_at`).
+pub struct Ends<'a> {
+    pub is_end: &'a [bool],
+    pub ends_at: &'a [usize],
+}
+
+/// Does the `Ret` at `pc` return from a function whose own end is `own`
+/// (None: main, where every `Ret` falls through)? A paragraph's end returns
+/// only from the PERFORM or CALL that ends there: the function's own; a
+/// GOBACK or EXIT PROGRAM returns from whatever is innermost.
+fn returns(is_end: &[bool], pc: usize, own: Option<usize>) -> bool {
+    match own {
+        None => false,
+        Some(e) => pc == e || !is_end[pc],
+    }
+}
+
+/// Where control goes from `pc` inside one function (`own`: its end, None
+/// for main).
+fn next(ins: &[Ins], is_end: &[bool], pc: usize, own: Option<usize>) -> Vec<usize> {
     match &ins[pc] {
         Ins::Jmp(t) => vec![*t],
         Ins::JmpT(t) | Ins::JmpF(t) => vec![pc + 1, *t],
         Ins::Halt | Ins::Raise(_) => vec![],
-        Ins::Ret if !ret => vec![],
+        Ins::Ret if returns(is_end, pc, own) => vec![],
         _ => vec![pc + 1],
     }
 }
 
 struct Facts<'a> {
     ins: &'a [Ins],
+    is_end: &'a [bool],
+    /// Per target: the `Ret` that ends it (NO_END: none can be reached).
+    own: HashMap<usize, usize>,
+    /// Per target: every instruction its function can get to.
+    body: HashMap<usize, HashSet<usize>>,
     targets: BTreeSet<usize>,
     /// Per target: the `Ret`s its function can end at.
     rets: HashMap<usize, Vec<usize>>,
@@ -125,18 +151,41 @@ impl Facts<'_> {
                 [r] => Some(Some(r + 1)),
                 _ => None,
             },
-            // a GO TO out of a performed paragraph: the performer gets
-            // control back from the other one. Not in a circle, which
-            // would nest calls without end.
-            Some(f) => (f != pc && !self.reach[&pc].contains(&f) && !self.reach[&pc].contains(&pc))
-                .then_some(None),
+            // a GO TO out of a performed paragraph: the performer runs the
+            // other one and goes on after its end, which falls through
+            // into the next paragraph. Only when that paragraph can end
+            // nowhere else, can't get to the performer's own end, which
+            // would return from the performer, and isn't in a circle,
+            // which would nest calls without end.
+            Some(f) => {
+                let e = self.own[&pc];
+                (f != pc && e != NO_END && self.rets[&pc][..] == [e]
+                    && !self.body[&pc].contains(&self.own[&f])
+                    && !self.reach[&pc].contains(&f) && !self.reach[&pc].contains(&pc))
+                    .then_some(Some(e + 1))
+            }
         }
     }
 }
 
-pub fn plan(ins: &[Ins]) -> Plan {
+pub fn plan(ins: &[Ins], ends: &Ends) -> Result<Plan, String> {
     let targets: BTreeSet<usize> = ins.iter().filter_map(call_target).collect();
+    // each target's own end: a paragraph's, or for a CALLed unit its last
+    // paragraph's
+    let mut own: HashMap<usize, usize> = HashMap::new();
+    for (pc, i) in ins.iter().enumerate() {
+        let Some(t) = call_target(i) else { continue };
+        let e = ends.ends_at[pc];
+        if *own.entry(t).or_insert(e) != e {
+            return Err("a paragraph is performed to more than one end (PERFORM \
+                        with and without THRU, or a program's first paragraph \
+                        both PERFORMed and CALLed); the WebAssembly back end \
+                        can't build that yet".into());
+        }
+    }
+    let is_end = ends.is_end;
     let mut rets = HashMap::new();
+    let mut body = HashMap::new();
     let mut direct: HashMap<usize, HashSet<usize>> = HashMap::new();
     let mut calls: HashMap<usize, HashSet<usize>> = HashMap::new();
     for &t in &targets {
@@ -148,14 +197,14 @@ pub fn plan(ins: &[Ins]) -> Plan {
             if pc >= ins.len() {
                 continue;
             }
-            if matches!(ins[pc], Ins::Ret) {
+            if matches!(ins[pc], Ins::Ret) && returns(is_end, pc, Some(own[&t])) {
                 r.push(pc);
             }
             if let Some(x) = call_target(&ins[pc]) {
                 d.insert(x);
                 c.insert(x);
             }
-            for n in next(ins, pc, false) {
+            for n in next(ins, is_end, pc, Some(own[&t])) {
                 if targets.contains(&n) {
                     d.insert(n);
                 }
@@ -165,12 +214,13 @@ pub fn plan(ins: &[Ins]) -> Plan {
             }
         }
         rets.insert(t, r);
+        body.insert(t, seen);
         direct.insert(t, d);
         calls.insert(t, c);
     }
     let reach = closure(&direct);
     let recursive = closure(&calls).iter().any(|(t, r)| r.contains(t));
-    let facts = Facts { ins, targets, rets, reach };
+    let facts = Facts { ins, is_end, own, body, targets, rets, reach };
 
     // build main and whatever it (transitively) performs or calls
     let mut funcs = vec![build(&facts, None)];
@@ -183,6 +233,7 @@ pub fn plan(ins: &[Ins]) -> Plan {
                 match p {
                     Part::Ins(pc) => need.extend(call_target(&ins[*pc])),
                     Part::Perform(t) => need.push(*t),
+                    Part::Stop => {}
                 }
             }
         }
@@ -193,7 +244,7 @@ pub fn plan(ins: &[Ins]) -> Plan {
         }
         k += 1;
     }
-    Plan { funcs, recursive }
+    Ok(Plan { funcs, recursive })
 }
 
 fn closure(edges: &HashMap<usize, HashSet<usize>>) -> HashMap<usize, HashSet<usize>> {
@@ -213,6 +264,7 @@ fn build(f: &Facts, entry: Option<usize>) -> Fun {
     let ins = f.ins;
     let is_main = entry.is_none();
     let start = entry.unwrap_or(0);
+    let own = entry.map(|t| f.own[&t]);
 
     // what the function reaches, and where its blocks start
     let mut leaders = BTreeSet::from([start]);
@@ -227,7 +279,7 @@ fn build(f: &Facts, entry: Option<usize>) -> Fun {
             leaders.extend(after);
             after.into_iter().collect()
         } else {
-            let s = next(ins, pc, is_main);
+            let s = next(ins, f.is_end, pc, own);
             if matches!(ins[pc], Ins::Jmp(_) | Ins::JmpT(_) | Ins::JmpF(_)) {
                 leaders.extend(s.iter().copied());
             }
@@ -258,7 +310,11 @@ fn build(f: &Facts, entry: Option<usize>) -> Fun {
         let mut pc = at;
         b.end = loop {
             if pc >= ins.len() {
-                break End::Exit;
+                if is_main {
+                    break End::Exit;
+                }
+                b.parts.push(Part::Stop);
+                break End::Never;
             }
             if pc != at && let Some(&n) = ids.get(&pc) {
                 break End::Goto(n);
@@ -267,7 +323,7 @@ fn build(f: &Facts, entry: Option<usize>) -> Fun {
                 Ins::Jmp(t) => break End::Goto(ids[t]),
                 Ins::JmpT(t) => break End::If(ids[t], ids[&(pc + 1)]),
                 Ins::JmpF(t) => break End::If(ids[&(pc + 1)], ids[t]),
-                Ins::Ret if is_main => {}
+                Ins::Ret if !returns(f.is_end, pc, own) => {}
                 Ins::Ret => break End::Return,
                 Ins::Halt => {
                     b.parts.push(Part::Ins(pc));

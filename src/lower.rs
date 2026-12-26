@@ -532,11 +532,22 @@ fn data_value(v: &cf::Value, alnum: bool, len: i32, pos: Pos) -> R<Option<Item>>
                     format!("VALUE ALL {} needs an alphanumeric PICTURE", lit.text),
                 );
             }
-            Some(Item::Str(
-                lit.value.chars().cycle().take(len as usize).collect(),
-            ))
+            Some(all_fill(lit, len as usize, pos)?)
         }
     })
+}
+
+/// `ALL literal` repeated to fill `n` characters. A hex literal repeats the
+/// bytes it stands for, not its hex digits.
+fn all_fill(lit: &cf::Literal, n: usize, pos: Pos) -> R<Item> {
+    if lit.kind == cf::LitKind::Hex {
+        let b = hex_bytes(lit, pos)?;
+        if b.is_empty() {
+            return err(pos, format!("ALL {} needs at least one byte", lit.text));
+        }
+        return Ok(Item::Hex(b.iter().copied().cycle().take(n).collect()));
+    }
+    Ok(Item::Str(lit.value.chars().cycle().take(n).collect()))
 }
 
 fn lower_88(it: &cf::DataItem, name: &str) -> R<DataItem> {
@@ -1334,7 +1345,7 @@ fn lower_stmt_one(st: &cf::Statement) -> R<Vec<Stmt>> {
                 let n = alnum_len(&t.name);
                 let src = match (from, n) {
                     (cf::Operand::AllLiteral { lit }, Some(n)) if !lit.value.is_empty() => {
-                        Item::Str(lit.value.chars().cycle().take(n).collect())
+                        all_fill(lit, n, pos)?
                     }
                     _ => item_len(from, pos, n.unwrap_or(10))?,
                 };
@@ -1817,7 +1828,7 @@ fn lower_stmt_one(st: &cf::Statement) -> R<Vec<Stmt>> {
                 let n = alnum_len(&record).unwrap_or(10);
                 let src = match f {
                     cf::Operand::AllLiteral { lit } if !lit.value.is_empty() => {
-                        Item::Str(lit.value.chars().cycle().take(n).collect())
+                        all_fill(lit, n, pos)?
                     }
                     _ => item_len(f, pos, n)?,
                 };
@@ -2207,13 +2218,14 @@ fn lower_perform(
     // An out-of-line PERFORM runs the paragraph as its loop body, so
     // `PERFORM p UNTIL c` lowers like `PERFORM UNTIL c PERFORM p END-PERFORM`.
     let body = if let Some(t) = target {
-        if t.thru.is_some() {
-            return err(pos, "PERFORM ... THRU is not supported");
-        }
+        let call = match &t.thru {
+            Some(last) => Stmt::PerformThru(t.from.clone(), last.clone()),
+            None => Stmt::PerformPara(t.from.clone()),
+        };
         if matches!(kind, cf::PerformKind::Once) {
-            return Ok(vec![Stmt::PerformPara(t.from.clone())]);
+            return Ok(vec![call]);
         }
-        vec![Stmt::PerformPara(t.from.clone())]
+        vec![call]
     } else {
         match body {
             Some(b) => lower_body(b)?,

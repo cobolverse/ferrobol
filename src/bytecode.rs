@@ -284,7 +284,23 @@ pub struct Compiled {
     /// it keeps one value per slot, so group items and tables of records,
     /// which share bytes, run on the VM only.
     pub native_blocker: Option<String>,
+    /// Per instruction: for a `Call` or `CallUnit`, the index of the `Ret`
+    /// that ends what it runs: the performed paragraph's last `Ret` (the
+    /// THRU paragraph's for PERFORM ... THRU), or a CALLed unit's last
+    /// paragraph's. `NO_END` elsewhere, and where that `Ret` can't be
+    /// reached (the code never returns that way).
+    pub ends_at: Vec<usize>,
+    /// Per instruction: this `Ret` ends a paragraph. It returns only when
+    /// the innermost active PERFORM or CALL ends here (`ends_at` of its
+    /// target); otherwise control falls through into the next paragraph,
+    /// as after a GO TO out of a performed paragraph. A `Ret` that is not
+    /// a paragraph end (GOBACK, EXIT PROGRAM) returns from whatever is
+    /// innermost.
+    pub is_end: Vec<bool>,
 }
+
+/// `Compiled::ends_at` of an instruction no call starts at.
+pub const NO_END: usize = usize::MAX;
 
 #[derive(Debug, Clone)]
 enum Target { Label(usize), Para(String), Unit(usize) }
@@ -329,6 +345,10 @@ struct CG {
     loop_stack: Vec<(usize, usize)>,
     // completed paragraphs: (ins, lines, fixups)
     done: Vec<(Vec<Ins>, Vec<u32>, Vec<(usize, Target)>)>, // fixup: (par, local, target)
+    /// PERFORM ... THRU calls in the current paragraph: (local index of the
+    /// Call, last paragraph); `done_thru` per completed paragraph.
+    thru: Vec<(usize, String)>,
+    done_thru: Vec<Vec<(usize, String)>>,
 }
 
 impl CG {
@@ -1360,6 +1380,13 @@ impl CG {
             Stmt::GoTo(p) => self.jmp(Target::Para(p.clone())),
 
             Stmt::PerformPara(p) => self.jmp_op(Ins::Call, Target::Para(p.clone())),
+            Stmt::PerformThru(p, last) => {
+                if !self.para_map.contains_key(last.as_str()) {
+                    return Err(format!("undefined paragraph '{}'", last));
+                }
+                self.thru.push((self.here(), last.clone()));
+                self.jmp_op(Ins::Call, Target::Para(p.clone()))
+            }
 
             Stmt::PerformTimes { count, body } => {
                 let ctr = self.add_hidden_var(VarDecl::hidden(
@@ -1441,7 +1468,7 @@ fn try_fold_num(x: i64, y: i64, op: &Ins) -> Option<i64> {
 /// arithmetic ops that combine them, cascading over whole chains of
 /// literal arithmetic (e.g. `2*3 + 4*5 - 10/2` becomes one constant).
 /// Jump/call targets are remapped because instructions are removed.
-fn fold_constants(ins: &mut Vec<Ins>, lines: &mut Vec<u32>) {
+fn fold_constants(ins: &mut Vec<Ins>, lines: &mut Vec<u32>) -> Vec<usize> {
     let snap = ins.clone();
     let n = snap.len();
     let mut map = vec![0usize; n]; // old index -> new index
@@ -1522,6 +1549,7 @@ fn fold_constants(ins: &mut Vec<Ins>, lines: &mut Vec<u32>) {
             _ => {}
         }
     }
+    map
 }
 
 pub fn compile(prog: &Program) -> Result<Compiled, String> {
@@ -2048,6 +2076,8 @@ pub fn compile_units_opt(progs: &[Program], entry: usize, optimize: bool) -> Res
         para_exit: None,
         loop_stack: Vec::new(),
         done: Vec::new(),
+        thru: Vec::new(),
+        done_thru: Vec::new(),
     };
 
     // ---- pass 5: codegen each unit under its own name scopes ----
@@ -2080,6 +2110,7 @@ pub fn compile_units_opt(progs: &[Program], entry: usize, optimize: bool) -> Res
             let chunk_ins = std::mem::take(&mut cg.ins);
             let chunk_lines = std::mem::take(&mut cg.lines);
             cg.done.push((chunk_ins, chunk_lines, fixups_local));
+            cg.done_thru.push(std::mem::take(&mut cg.thru));
             let _ = name;
         }
     }
@@ -2104,6 +2135,39 @@ pub fn compile_units_opt(progs: &[Program], entry: usize, optimize: bool) -> Res
             lines.push(0);
         }
     }
+
+    // ---- where each paragraph and unit ends: its trailing Ret ----
+    let par_end = |gpi: usize| par_base[gpi] + cg.done[gpi].0.len() - 1;
+    let para_ends: Vec<usize> = (0..total_paras).map(par_end).collect();
+    let unit_end: Vec<Option<usize>> = (0..progs.len())
+        .map(|u| unit_paras[u].last().map(|&g| par_end(g)))
+        .collect();
+    // (call site, the Ret that ends what it runs)
+    let mut call_ends: Vec<(usize, usize)> = Vec::new();
+    for gpi in 0..total_paras {
+        let unit = unit_of_par[gpi];
+        for (local, target) in cg.done[gpi].2.iter() {
+            let site = par_base[gpi] + *local;
+            let end = match target {
+                Target::Para(name) => {
+                    let last = cg.done_thru[gpi].iter()
+                        .find(|(l, _)| l == local).map(|(_, n)| n.as_str())
+                        .unwrap_or(name.as_str());
+                    match unit_para_map[unit].get(last) {
+                        Some(&p) => para_ends[p],
+                        None => continue, // reported when the fixup resolves
+                    }
+                }
+                Target::Unit(u2) => match unit_end[*u2] {
+                    Some(e) => e,
+                    None => continue,
+                },
+                Target::Label(_) => continue,
+            };
+            call_ends.push((site, end));
+        }
+    }
+    let mut para_ends = para_ends;
 
     // ---- resolve fixups ----
     for gpi in 0..total_paras {
@@ -2134,16 +2198,35 @@ pub fn compile_units_opt(progs: &[Program], entry: usize, optimize: bool) -> Res
 
     if optimize {
         // optimization: constant folding (semantics-preserving)
-        fold_constants(&mut ins, &mut lines);
+        let m1 = fold_constants(&mut ins, &mut lines);
 
         // optimization: dead code elimination (unreachable after Jmp/Halt)
-        dce(&mut ins, &mut lines);
+        let m2 = dce(&mut ins, &mut lines);
+        let remap = |x: usize| m2.get(m1[x]).copied().unwrap_or(NO_END);
+        for ce in call_ends.iter_mut() {
+            *ce = (remap(ce.0), remap(ce.1));
+        }
+        for e in para_ends.iter_mut() {
+            *e = remap(*e);
+        }
+    }
+    let mut ends_at = vec![NO_END; ins.len()];
+    let mut is_end = vec![false; ins.len()];
+    for &e in &para_ends {
+        if e != NO_END {
+            is_end[e] = true;
+        }
+    }
+    for &(site, e) in &call_ends {
+        if site != NO_END {
+            ends_at[site] = e;
+        }
     }
 
     let native_blocker = native_blocker(&ins);
     Ok(Compiled { ins, lines, strs: cg.strs, vars: cg.var_decls, cond88: cg.cond88_defs,
                   byte_groups, hexstrs: cg.hexstrs, return_code, mem_size: cg.mem_size,
-                  native_blocker })
+                  native_blocker, ends_at, is_end })
 }
 
 fn native_blocker(ins: &[Ins]) -> Option<String> {
@@ -2158,7 +2241,7 @@ fn native_blocker(ins: &[Ins]) -> Option<String> {
 // Dead-code elimination: keep instructions reachable from pc 0 or any
 // Jmp/JmpT/JmpF/Call target, then remap branch immediates. Ret is
 // treated as fall-through (conservative); Halt terminates.
-fn dce(ins: &mut Vec<Ins>, lines: &mut Vec<u32>) {
+fn dce(ins: &mut Vec<Ins>, lines: &mut Vec<u32>) -> Vec<usize> {
     let old = std::mem::take(ins);
     let old_lines = std::mem::take(lines);
     let n = old.len();
@@ -2200,6 +2283,8 @@ fn dce(ins: &mut Vec<Ins>, lines: &mut Vec<u32>) {
     }
     *ins = out;
     *lines = ol;
+    // old index -> new index, NO_END for what was removed
+    (0..n).map(|i| if reach[i] { map[i] } else { NO_END }).collect()
 }
 
 // ============================== Disassembler ==============================

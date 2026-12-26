@@ -445,7 +445,11 @@ impl<'a> Gen<'a> {
 
     fn module(mut self) -> Res<Vec<u8>> {
         let live = self.place_slots();
-        let plan = flow::plan(&self.comp.ins);
+        let ends = flow::Ends {
+            is_end: &self.comp.is_end,
+            ends_at: &self.comp.ends_at,
+        };
+        let plan = flow::plan(&self.comp.ins, &ends)?;
         self.recursive = plan.recursive;
         let mut funcs = Vec::new();
         for f in &plan.funcs {
@@ -592,6 +596,14 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     flow::Part::Perform(pc) => {
                         self.end_text();
                         self.code.call(&flow::name(*pc));
+                    }
+                    flow::Part::Stop => {
+                        self.end_text();
+                        match self.return_code() {
+                            Some(c) => self.code.add(&c),
+                            None => self.code.i32c(0),
+                        };
+                        self.code.call("exit").op(op::UNREACHABLE);
                     }
                 }
             }

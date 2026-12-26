@@ -1,0 +1,3 @@
+compiled ALLHEX (2 data items, 1 paragraphs, 11 instructions)
+[-----]
+[+=+=+]
