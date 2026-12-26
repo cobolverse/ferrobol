@@ -20,8 +20,8 @@ use cobfront::{CopyLoader, Pos};
 
 /// Intrinsic functions `bytecode` evaluates inside expressions.
 const FUNCS: &[&str] = &[
-    "LENGTH", "INTEGER", "MAX", "MIN", "SUM", "MEAN", "NUMVAL", "MOD", "REM", "ABS",
-    "STORED-CHAR-LENGTH",
+    "LENGTH", "INTEGER", "INTEGER-PART", "MAX", "MIN", "SUM", "MEAN", "NUMVAL", "MOD",
+    "REM", "ABS", "STORED-CHAR-LENGTH",
 ];
 
 /// Intrinsic functions with an alphanumeric result, lowered to a hidden
@@ -995,7 +995,7 @@ fn fn_item(call: &cf::FunctionCall, pos: Pos) -> R<Item> {
         let expr = num_fn_expr(call, pos)?;
         let integer = matches!(
             name,
-            "LENGTH" | "INTEGER" | "MOD" | "REM" | "STORED-CHAR-LENGTH"
+            "LENGTH" | "INTEGER" | "INTEGER-PART" | "MOD" | "REM" | "STORED-CHAR-LENGTH"
         );
         let mut d = plain_item("FN", 1, false, 18, if integer { 0 } else { 2 }, None);
         d.signed = !matches!(name, "LENGTH" | "STORED-CHAR-LENGTH");

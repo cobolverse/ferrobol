@@ -600,7 +600,26 @@ impl CG {
                         self.gen_expr(&args[0])?;
                         self.emit(Ins::Numval);
                     }
-                    "LENGTH" | "INTEGER" | "STORED-CHAR-LENGTH" => {
+                    "INTEGER" => {
+                        // the greatest integer not above x: INTEGER-PART(x),
+                        // less 1 when x is below that (negative with a
+                        // fraction)
+                        if args.len() != 1 {
+                            return Err("INTEGER takes exactly 1 argument".into());
+                        }
+                        let x = &args[0];
+                        self.gen_expr(x)?;
+                        self.emit(Ins::FnInt);
+                        self.gen_expr(x)?;
+                        self.gen_expr(x)?;
+                        self.emit(Ins::FnInt);
+                        self.emit(Ins::Cmp(CmpOp::Lt));
+                        // the comparison's 1 or 0, as a whole 1 or 0
+                        self.emit(Ins::PushNum(10000));
+                        self.emit(Ins::Mul);
+                        self.emit(Ins::Sub);
+                    }
+                    "LENGTH" | "INTEGER-PART" | "STORED-CHAR-LENGTH" => {
                         if args.len() != 1 {
                             return Err(format!("{} takes exactly 1 argument", name));
                         }
@@ -610,7 +629,7 @@ impl CG {
                         let trimmed = matches!(&args[0], Expr::Var(v)
                             if self.var_index.get(v).is_some_and(|&i| self.var_decls[i].rtrim));
                         self.emit(match name.as_str() {
-                            "INTEGER" => Ins::FnInt,
+                            "INTEGER-PART" => Ins::FnInt,
                             "LENGTH" if !trimmed => Ins::FnLen,
                             _ => Ins::FnTrimLen,
                         });
@@ -629,7 +648,7 @@ impl CG {
                                 op: '*',
                                 lhs: Box::new(b.clone()),
                                 rhs: Box::new(Expr::Call {
-                                    name: "INTEGER".into(),
+                                    name: "INTEGER-PART".into(),
                                     args: vec![Expr::Bin {
                                         op: '/',
                                         lhs: Box::new(a),

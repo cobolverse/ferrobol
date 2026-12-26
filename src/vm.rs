@@ -84,8 +84,13 @@ pub fn display_text(v: &Value, d: &VarDecl) -> String {
 }
 
 pub fn parse_number_str(s: &str) -> i64 {
-    // parse a decimal string into scaled-by-100 fixed point
+    // parse a decimal string into scaled-by-100 fixed point; the sign may
+    // also trail the digits ("12.50 -", as NUMVAL takes it)
     let s = s.trim();
+    let (tneg, s) = match s.strip_suffix('-') {
+        Some(r) => (true, r.trim_end()),
+        None => (false, s.strip_suffix('+').map(str::trim_end).unwrap_or(s)),
+    };
     let (neg, s) = if let Some(rest) = s.strip_prefix('-') {
         (true, rest)
     } else if let Some(rest) = s.strip_prefix('+') {
@@ -106,7 +111,7 @@ pub fn parse_number_str(s: &str) -> i64 {
         0
     };
     let v = ipn * 100 + fpn;
-    if neg { -v } else { v }
+    if neg || tneg { -v } else { v }
 }
 
 /// `s` without its trailing spaces, as COBOL compares alphanumerics (the

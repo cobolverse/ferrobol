@@ -316,8 +316,8 @@
   (select (local.get $a) (local.get $b) (i64.lt_s (local.get $a) (local.get $b))))
 
 ;; The number written in $l bytes of text at $p, scaled: [spaces][sign]
-;; digits[.digits][spaces]. An integer or decimal part that isn't all
-;; digits counts as 0.
+;; digits[.digits][spaces][sign][spaces]. An integer or decimal part that
+;; isn't all digits counts as 0.
 (func $parse (param $p i32) (param $l i32) (result i64)
              (local $c i32) (local $neg i32) (local $i i64) (local $f i64) (local $end i32) (local $k i32)
   (local.set $end (i32.add (local.get $p) (local.get $l)))
@@ -333,11 +333,26 @@
       (br_if $rtrim (i32.eqz (call $blank (i32.load8_u (i32.sub (local.get $end) (i32.const 1))))))
       (local.set $end (i32.sub (local.get $end) (i32.const 1)))
       (br $more)))
+  ;; a trailing sign, and the spaces before it
+  (if (i32.lt_u (local.get $p) (local.get $end))
+    (then
+      (local.set $c (i32.load8_u (i32.sub (local.get $end) (i32.const 1))))
+      (if (i32.or (i32.eq (local.get $c) (i32.const '-')) (i32.eq (local.get $c) (i32.const '+')))
+        (then
+          (local.set $neg (i32.eq (local.get $c) (i32.const '-')))
+          (local.set $end (i32.sub (local.get $end) (i32.const 1)))
+          (block $rtrim2
+            (loop $more
+              (br_if $rtrim2 (i32.ge_u (local.get $p) (local.get $end)))
+              (br_if $rtrim2 (i32.eqz (call $blank (i32.load8_u (i32.sub (local.get $end) (i32.const 1))))))
+              (local.set $end (i32.sub (local.get $end) (i32.const 1)))
+              (br $more)))))))
   (if (i32.lt_u (local.get $p) (local.get $end))
     (then
       (local.set $c (i32.load8_u (local.get $p)))
-      (local.set $neg (i32.eq (local.get $c) (i32.const '-')))
-      (local.set $p (i32.add (local.get $p) (i32.or (local.get $neg) (i32.eq (local.get $c) (i32.const '+')))))))
+      (local.set $neg (i32.or (local.get $neg) (i32.eq (local.get $c) (i32.const '-'))))
+      (local.set $p (i32.add (local.get $p) (i32.or (i32.eq (local.get $c) (i32.const '-'))
+                                                     (i32.eq (local.get $c) (i32.const '+')))))))
   (block $int_done
     (loop $more
       (br_if $int_done (i32.ge_u (local.get $p) (local.get $end)))

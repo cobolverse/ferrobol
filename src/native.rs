@@ -1513,6 +1513,26 @@ impl Nat {
                 cx.dvar(cnt, cx.iadd(cv, cx.c(1)));
                 cx.br(flp);
                 cx.at(finish);
+                // a trailing sign after the digits and any spaces
+                // ("12.50 -", as NUMVAL takes it)
+                let ts = cx.blk(); let tsb = cx.blk(); let tsn = cx.blk();
+                let tsg = cx.blk(); let tsm = cx.blk(); let tdone = cx.blk();
+                cx.br(ts);
+                cx.at(ts);
+                let iv = cx.uvar(i);
+                cx.brif(cx.icmp(IntCC::UnsignedLessThan, iv, n), tsb, tdone);
+                cx.at(tsb);
+                let b = cx.ldb(cx.iadd(p, iv));
+                cx.brif(cx.icmp(IntCC::Equal, b, cx.c(32)), tsn, tsg);
+                cx.at(tsn);
+                cx.dvar(i, cx.iadd(iv, cx.c(1)));
+                cx.br(ts);
+                cx.at(tsg);
+                cx.brif(cx.icmp(IntCC::Equal, b, cx.c(45)), tsm, tdone);
+                cx.at(tsm);
+                cx.dvar(negv, cx.c(1));
+                cx.br(tdone);
+                cx.at(tdone);
                 let ip0 = cx.uvar(ipv); let fp0 = cx.uvar(fpv);
                 let val = cx.iadd(cx.imul(ip0, cx.c(100)), fp0);
                 let nv = cx.uvar(negv);
