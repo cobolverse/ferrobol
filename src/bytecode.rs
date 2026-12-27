@@ -1361,6 +1361,13 @@ impl CG {
                                 self.jmp_op(Ins::JmpT, Target::Label(lw));
                             }
                         }
+                        EvalWhen::Full(c) => {
+                            if subject.is_some() {
+                                return Err("EVALUATE with subject: WHEN expects values".into());
+                            }
+                            self.gen_cond(c)?;
+                            self.jmp_op(Ins::JmpT, Target::Label(lw));
+                        }
                         EvalWhen::Test { items } => {
                             if subject.is_some() {
                                 return Err("EVALUATE with subject: WHEN expects values".into());

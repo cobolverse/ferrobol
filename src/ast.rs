@@ -221,6 +221,8 @@ pub enum EvalWhen {
     Values { items: Vec<Item> },
     /// `EVALUATE TRUE WHEN IS-OK AND NOT IS-BAD` — condition-name tests.
     Test { items: Vec<(Item, bool)> },
+    /// `EVALUATE TRUE WHEN a > 1 AND b < 5`: any condition.
+    Full(Cond),
 }
 
 /// Delimiter for STRING / UNSTRING.

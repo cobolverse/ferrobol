@@ -55,6 +55,9 @@ struct Ctx {
     units: Vec<String>,
     /// Counter for unique hidden item names.
     hidden_seq: usize,
+    /// An 88 with several VALUEs is one condition per value: the first
+    /// keeps the name, the others are hidden 88s listed here under it.
+    cond_alts: HashMap<String, Vec<String>>,
 }
 
 /// Declare a hidden data item and return its name. Names start with `__`,
@@ -206,6 +209,7 @@ fn lower_unit(p: &cf::Program, out: &mut Vec<Program>) -> R<()> {
 }
 
 fn lower_program(p: &cf::Program) -> R<Program> {
+    CTX.with(|c| c.borrow_mut().cond_alts.clear());
     if p.is_function {
         return err(p.pos, format!("FUNCTION-ID {} is not supported", p.name));
     }
@@ -380,7 +384,20 @@ fn lower_data(
         );
     }
     if it.level == 88 {
-        out.push(lower_88(it, &name)?);
+        if it.condition_any || it.condition_values.len() <= 1 {
+            out.push(lower_88(it, &name, None)?);
+            return Ok(());
+        }
+        // VALUES a b c: a condition per value, true when any is
+        let mut alts = Vec::new();
+        for (k, cv) in it.condition_values.iter().enumerate() {
+            let n = if k == 0 { name.clone() } else { format!("__88{}~{}", k, name) };
+            out.push(lower_88(it, &n, Some(cv))?);
+            if k > 0 {
+                alts.push(n);
+            }
+        }
+        CTX.with(|c| c.borrow_mut().cond_alts.insert(name.clone(), alts));
         return Ok(());
     }
     if let Some(c) = unsupported_clauses(it) {
@@ -646,7 +663,7 @@ fn all_fill(lit: &cf::Literal, n: usize, pos: Pos) -> R<Item> {
     Ok(Item::Str(lit.value.chars().cycle().take(n).collect()))
 }
 
-fn lower_88(it: &cf::DataItem, name: &str) -> R<DataItem> {
+fn lower_88(it: &cf::DataItem, name: &str, one: Option<&cf::CondValue>) -> R<DataItem> {
     let mut spec = Cond88Spec {
         any: it.condition_any,
         lo: None,
@@ -654,16 +671,11 @@ fn lower_88(it: &cf::DataItem, name: &str) -> R<DataItem> {
         sval: None,
     };
     if !it.condition_any {
-        if it.condition_values.len() != 1 {
-            return err(
-                it.pos,
-                format!(
-                    "88 {}: only one VALUE (or one THRU range) is supported",
-                    name
-                ),
-            );
-        }
-        let cv = &it.condition_values[0];
+        let cv = match one {
+            Some(cv) => cv,
+            None if it.condition_values.len() == 1 => &it.condition_values[0],
+            None => return err(it.pos, format!("88 {} has no VALUE", name)),
+        };
         let num = |v: &cf::Value| -> R<Option<i64>> {
             match v {
                 cf::Value::Literal { lit } if lit.kind == cf::LitKind::Numeric => {
@@ -1266,18 +1278,30 @@ fn relation(left: &cf::Expr, op: CmpOp, right: &cf::Expr, pos: Pos) -> R<Cond> {
     })
 }
 
+/// A condition name: true when its item holds any of its VALUEs.
+fn cond_name(ident: &cf::Ident) -> R<Cond> {
+    let first = ident_item(ident)?;
+    let alts = CTX.with(|c| c.borrow().cond_alts.get(&ident.name).cloned());
+    let Some(alts) = alts else {
+        return Ok(Cond::Test { item: first, not: false });
+    };
+    let mut c = Cond::Test { item: first.clone(), not: false };
+    for a in alts {
+        let item = match &first {
+            Item::Sub(_, subs) => Item::Sub(a, subs.clone()),
+            _ => Item::Var(a),
+        };
+        c = Cond::Or(Box::new(c), Box::new(Cond::Test { item, not: false }));
+    }
+    Ok(c)
+}
+
 fn lower_cond(c: &cf::Cond, pos: Pos) -> R<Cond> {
     Ok(match c {
         cf::Cond::Relation { left, op, right } => relation(left, cmp_op(*op), right, pos)?,
-        cf::Cond::Name { ident } => Cond::Test {
-            item: ident_item(ident)?,
-            not: false,
-        },
+        cf::Cond::Name { ident } => cond_name(ident)?,
         cf::Cond::Not { cond } => match cond.as_ref() {
-            cf::Cond::Name { ident } => Cond::Test {
-                item: ident_item(ident)?,
-                not: true,
-            },
+            cf::Cond::Name { ident } => Cond::Not(Box::new(cond_name(ident)?)),
             // NOT A > B and NOT (A > B) alike: compare with the opposite operator
             cf::Cond::Relation { left, op, right } => {
                 relation(left, cmp_op(op.negate()), right, pos)?
@@ -2337,7 +2361,13 @@ fn lower_evaluate(
                     }
                     ors(cond, &mut alts);
                     for a in alts {
-                        out_whens.push((eval_when_cond(a, pos)?, body.clone()));
+                        // a plain condition, AND and NOT included
+                        let w = match eval_when_cond(a, pos) {
+                            Ok(EvalWhen::Cond { pairs }) if pairs.len() == 1 => EvalWhen::Cond { pairs },
+                            Ok(EvalWhen::Test { items }) if items.len() == 1 => EvalWhen::Test { items },
+                            _ => EvalWhen::Full(lower_cond(a, pos)?),
+                        };
+                        out_whens.push((w, body.clone()));
                     }
                 }
             }
