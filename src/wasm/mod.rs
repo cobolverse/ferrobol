@@ -1305,7 +1305,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     self.put_text(v, p.clone(), Some(*len));
                 }
                 let mut c = Code::new();
-                c.i32c(self.file(*fidx)).add(&p).i32c(*len as i64).call("write");
+                let line = self.g.comp.line_files.get(*fidx).copied().unwrap_or(false);
+                c.i32c(self.file(*fidx)).add(&p).i32c(*len as i64)
+                    .call(if line { "write_line" } else { "write" });
                 if *st != NO_STATUS {
                     self.status(*st, c);
                 } else {
@@ -1316,7 +1318,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 let at = self.g.scratch as i64;
                 let t = self.local(Ty::I32);
                 let mut c = Code::new();
-                c.i32c(self.file(*fidx)).i32c(at).i32c(*len as i64).call("read").op_u(op::LOCAL_SET, t);
+                let line = self.g.comp.line_files.get(*fidx).copied().unwrap_or(false);
+                c.i32c(self.file(*fidx)).i32c(at).i32c(*len as i64)
+                    .call(if line { "read_line" } else { "read" }).op_u(op::LOCAL_SET, t);
                 self.code.add(&c);
                 if *st != NO_STATUS {
                     let mut c = Code::new();

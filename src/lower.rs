@@ -58,6 +58,9 @@ struct Ctx {
     /// An 88 with several VALUEs is one condition per value: the first
     /// keeps the name, the others are hidden 88s listed here under it.
     cond_alts: HashMap<String, Vec<String>>,
+    /// A PROCEDURE DIVISION SECTION's last paragraph, by the section's
+    /// name: PERFORM of a section performs it through that paragraph.
+    section_last: HashMap<String, String>,
 }
 
 /// Declare a hidden data item and return its name. Names start with `__`,
@@ -209,7 +212,7 @@ fn lower_unit(p: &cf::Program, out: &mut Vec<Program>) -> R<()> {
 }
 
 fn lower_program(p: &cf::Program) -> R<Program> {
-    CTX.with(|c| c.borrow_mut().cond_alts.clear());
+    CTX.with(|c| { let mut c = c.borrow_mut(); c.cond_alts.clear(); c.section_last.clear(); });
     if p.is_function {
         return err(p.pos, format!("FUNCTION-ID {} is not supported", p.name));
     }
@@ -762,12 +765,8 @@ fn lower_fd(fd: &cf::FileDescription, env: &cf::Environment) -> R<(DataItem, Fil
         );
     }
     // STATUS on the FD (ferrobol's form) or FILE STATUS on the SELECT
-    let status = fd.file_status.as_ref().or_else(|| {
-        env.files
-            .iter()
-            .find(|s| s.name == fd.name)
-            .and_then(|s| s.file_status.as_ref())
-    });
+    let select = env.files.iter().find(|s| s.name == fd.name);
+    let status = fd.file_status.as_ref().or_else(|| select.and_then(|s| s.file_status.as_ref()));
     let status = match status {
         Some(id) => {
             plain_name(id)?;
@@ -782,6 +781,10 @@ fn lower_fd(fd: &cf::FileDescription, env: &cf::Environment) -> R<(DataItem, Fil
             name: fd.name.clone(),
             record: rec_name,
             status,
+            path: select.and_then(|s| s.assign.first())
+                .filter(|a| a.len() >= 2 && (a.starts_with('"') || a.starts_with('\'')))
+                .map(|a| a[1..a.len() - 1].to_string()),
+            line: select.is_some_and(|s| s.organization == cf::Organization::LineSequential),
         },
     ))
 }
@@ -1012,6 +1015,38 @@ fn round_mode(m: &str, pos: Pos) -> R<RoundMode> {
         "TRUNCATION" => RoundMode::Truncation,
         _ => return err(pos, format!("ROUNDED MODE IS {} is not supported", m)),
     })
+}
+
+/// A target that may be a table element.
+fn target_ref(t: &cf::Target) -> R<(String, Option<Vec<Expr>>)> {
+    if t.rounded.as_ref().is_some_and(|r| r.mode.is_some()) {
+        return err(t.ident.pos, "ROUNDED MODE is supported on COMPUTE only");
+    }
+    ident_ref(&t.ident)
+}
+
+/// An item, or a table element, as an expression.
+fn ref_expr(var: &str, sub: &Option<Vec<Expr>>) -> Expr {
+    match sub {
+        None => Expr::Var(var.to_string()),
+        Some(s) => Expr::Subscript { name: var.to_string(), indexes: s.clone() },
+    }
+}
+
+fn bin(op: char, a: Expr, b: Expr) -> Expr {
+    Expr::Bin { op, lhs: Box::new(a), rhs: Box::new(b) }
+}
+
+fn operand_expr(o: &cf::Operand) -> R<Expr> {
+    lower_expr(&cf::Expr::Operand { operand: o.clone() })
+}
+
+/// Does an ADD, SUBTRACT, MULTIPLY or DIVIDE name a table element, so
+/// that it has to be done as a COMPUTE?
+fn needs_compute(operands: &[cf::Operand], targets: &[&[cf::Target]]) -> bool {
+    let sub_op = |o: &cf::Operand| matches!(o, cf::Operand::Ident { ident } if !ident.subscripts.is_empty());
+    operands.iter().any(sub_op)
+        || targets.iter().any(|ts| ts.iter().any(|t| !t.ident.subscripts.is_empty()))
 }
 
 fn target_name(t: &cf::Target) -> R<String> {
@@ -1375,6 +1410,31 @@ fn eval_when_cond(c: &cf::Cond, pos: Pos) -> R<EvalWhen> {
 
 // ---------------------------------------------------------------- statements
 
+/// ON SIZE ERROR and NOT ON SIZE ERROR, the only handlers arithmetic
+/// takes: (on, not on), or None without any.
+fn size_handlers(h: &[cf::Handler], pos: Pos, verb: &str) -> R<Option<(Vec<Stmt>, Vec<Stmt>)>> {
+    if h.is_empty() {
+        return Ok(None);
+    }
+    let (mut on, mut not_on) = (Vec::new(), Vec::new());
+    for x in h {
+        if x.kind != cf::HandlerKind::SizeError {
+            no_handlers(std::slice::from_ref(x), pos, verb)?;
+        }
+        let b = lower_body(&x.body)?;
+        if x.not { not_on = b } else { on = b }
+    }
+    Ok(Some((on, not_on)))
+}
+
+/// Wrap arithmetic `out` (COMPUTEs) in its size-error handlers.
+fn sized(out: Vec<Stmt>, h: Option<(Vec<Stmt>, Vec<Stmt>)>) -> Vec<Stmt> {
+    match h {
+        None => out,
+        Some((on, not_on)) => vec![Stmt::SizeChecked { body: out, on, not_on }],
+    }
+}
+
 fn no_handlers(h: &[cf::Handler], pos: Pos, verb: &str) -> R<()> {
     match h.first() {
         None => Ok(()),
@@ -1401,17 +1461,24 @@ fn lower_procedure(pd: &cf::ProcedureDivision) -> R<Paragraphs> {
         return err(s.pos, "DECLARATIVES are not supported");
     }
     let mut paragraphs: Paragraphs = Vec::new();
+    // a section is a paragraph of its own name (the sentences before its
+    // first paragraph header), then its paragraphs
+    for sect in pd.sections.iter().filter(|s| !s.name.is_empty()) {
+        let last = sect.paragraphs.iter().rev().find(|p| !p.name.is_empty())
+            .map(|p| p.name.clone()).unwrap_or_else(|| sect.name.clone());
+        CTX.with(|c| c.borrow_mut().section_last.insert(sect.name.clone(), last));
+    }
     for sect in &pd.sections {
-        if !sect.name.is_empty() {
-            return err(
-                sect.pos,
-                format!(
-                    "PROCEDURE DIVISION sections ({} SECTION) are not supported",
-                    sect.name
-                ),
-            );
+        if !sect.name.is_empty()
+            && sect.paragraphs.first().is_none_or(|p| !p.name.is_empty()) {
+            paragraphs.push((sect.name.clone(), Vec::new(), Vec::new()));
         }
-        for para in &sect.paragraphs {
+        for (k, para) in sect.paragraphs.iter().enumerate() {
+            let name = if k == 0 && para.name.is_empty() && !sect.name.is_empty() {
+                &sect.name
+            } else {
+                &para.name
+            };
             let mut body = Vec::new();
             let mut lines = Vec::new();
             for sent in &para.sentences {
@@ -1424,10 +1491,10 @@ fn lower_procedure(pd: &cf::ProcedureDivision) -> R<Paragraphs> {
             }
             // statements before the first paragraph header form an unnamed
             // paragraph, kept only when it has statements
-            if para.name.is_empty() && body.is_empty() && paragraphs.is_empty() {
+            if name.is_empty() && body.is_empty() && paragraphs.is_empty() {
                 continue;
             }
-            paragraphs.push((para.name.clone(), body, lines));
+            paragraphs.push((name.clone(), body, lines));
         }
     }
     if paragraphs.is_empty() {
@@ -1531,11 +1598,11 @@ fn lower_stmt_one(st: &cf::Statement) -> R<Vec<Stmt>> {
             giving,
             handlers,
         } => {
-            no_handlers(handlers, pos, "ADD")?;
+            let h = size_handlers(handlers, pos, "ADD")?;
             if *corresponding {
                 return err(pos, "ADD CORRESPONDING is not supported");
             }
-            add_sub(pos, operands, to, giving, true, "TO")
+            Ok(sized(add_sub(pos, operands, to, giving, true, "TO", h.is_some())?, h))
         }
         cf::Stmt::Subtract {
             corresponding,
@@ -1544,11 +1611,11 @@ fn lower_stmt_one(st: &cf::Statement) -> R<Vec<Stmt>> {
             giving,
             handlers,
         } => {
-            no_handlers(handlers, pos, "SUBTRACT")?;
+            let h = size_handlers(handlers, pos, "SUBTRACT")?;
             if *corresponding {
                 return err(pos, "SUBTRACT CORRESPONDING is not supported");
             }
-            add_sub(pos, operands, from, giving, false, "FROM")
+            Ok(sized(add_sub(pos, operands, from, giving, false, "FROM", h.is_some())?, h))
         }
         cf::Stmt::Multiply {
             operand,
@@ -1557,7 +1624,29 @@ fn lower_stmt_one(st: &cf::Statement) -> R<Vec<Stmt>> {
             giving,
             handlers,
         } => {
-            no_handlers(handlers, pos, "MULTIPLY")?;
+            let h = size_handlers(handlers, pos, "MULTIPLY")?;
+            let ops: Vec<cf::Operand> = std::iter::once(operand.clone()).chain(by_operand.clone()).collect();
+            if h.is_some() || needs_compute(&ops, &[by, giving]) {
+                let a = operand_expr(operand)?;
+                let mut out = Vec::new();
+                if giving.is_empty() {
+                    for t in by {
+                        let (var, sub) = target_ref(t)?;
+                        let expr = bin('*', a.clone(), ref_expr(&var, &sub));
+                        out.push(Stmt::Compute { var, sub, expr, rounded: t.rounded.is_some() });
+                    }
+                } else {
+                    let Some(b) = by_operand else {
+                        return err(pos, "MULTIPLY ... GIVING needs a second operand");
+                    };
+                    let expr = bin('*', a, operand_expr(b)?);
+                    for t in giving {
+                        let (var, sub) = target_ref(t)?;
+                        out.push(Stmt::Compute { var, sub, expr: expr.clone(), rounded: t.rounded.is_some() });
+                    }
+                }
+                return Ok(sized(out, h));
+            }
             let a = arith_operand(operand, pos)?;
             let mut out = Vec::new();
             if giving.is_empty() {
@@ -1596,9 +1685,53 @@ fn lower_stmt_one(st: &cf::Statement) -> R<Vec<Stmt>> {
             remainder,
             handlers,
         } => {
-            no_handlers(handlers, pos, "DIVIDE")?;
-            if remainder.is_some() {
-                return err(pos, "DIVIDE ... REMAINDER is not supported");
+            let h = size_handlers(handlers, pos, "DIVIDE")?;
+            if let Some(rt) = remainder {
+                // q = dividend / divisor, truncated to q's places; then
+                // r = dividend - q * divisor; ROUNDED then rounds q
+                let ([g], Some(b)) = (giving.as_slice(), other) else {
+                    return err(pos, "DIVIDE ... REMAINDER needs GIVING one item");
+                };
+                let (a, b) = (operand_expr(operand)?, operand_expr(b)?);
+                let (dividend, divisor) = if *into { (b, a) } else { (a, b) };
+                let (qv, qs) = target_ref(g)?;
+                let (rv, rs) = ident_ref(rt)?;
+                let q = ref_expr(&qv, &qs);
+                let quot = bin('/', dividend.clone(), divisor.clone());
+                let mut out = vec![Stmt::Compute { var: qv.clone(), sub: qs.clone(), expr: quot.clone(), rounded: false }];
+                out.push(Stmt::Compute {
+                    var: rv, sub: rs,
+                    expr: bin('-', dividend, bin('*', q, divisor)),
+                    rounded: false,
+                });
+                if g.rounded.is_some() {
+                    out.push(Stmt::Compute { var: qv, sub: qs, expr: quot, rounded: true });
+                }
+                return Ok(sized(out, h));
+            }
+            let ops: Vec<cf::Operand> = std::iter::once(operand.clone()).chain(other.clone()).collect();
+            if h.is_some() || needs_compute(&ops, &[targets, giving]) {
+                let a = operand_expr(operand)?;
+                let mut out = Vec::new();
+                if giving.is_empty() {
+                    // DIVIDE a INTO t: t = t / a
+                    for t in targets {
+                        let (var, sub) = target_ref(t)?;
+                        let expr = bin('/', ref_expr(&var, &sub), a.clone());
+                        out.push(Stmt::Compute { var, sub, expr, rounded: t.rounded.is_some() });
+                    }
+                } else {
+                    let Some(b) = other else {
+                        return err(pos, "DIVIDE ... GIVING needs a second operand");
+                    };
+                    let b = operand_expr(b)?;
+                    let expr = if *into { bin('/', b, a) } else { bin('/', a, b) };
+                    for t in giving {
+                        let (var, sub) = target_ref(t)?;
+                        out.push(Stmt::Compute { var, sub, expr: expr.clone(), rounded: t.rounded.is_some() });
+                    }
+                }
+                return Ok(sized(out, h));
             }
             let a = arith_operand(operand, pos)?;
             let mut out = Vec::new();
@@ -1634,7 +1767,7 @@ fn lower_stmt_one(st: &cf::Statement) -> R<Vec<Stmt>> {
             expr,
             handlers,
         } => {
-            no_handlers(handlers, pos, "COMPUTE")?;
+            let h = size_handlers(handlers, pos, "COMPUTE")?;
             // with several targets the later ones would see the earlier results
             let [t] = targets.as_slice() else {
                 return err(pos, "COMPUTE with several targets is not supported");
@@ -1646,15 +1779,18 @@ fn lower_stmt_one(st: &cf::Statement) -> R<Vec<Stmt>> {
                     if sub.is_some() {
                         return err(pos, "ROUNDED MODE on a subscripted item is not supported");
                     }
+                    if h.is_some() {
+                        return err(pos, "ROUNDED MODE with ON SIZE ERROR is not supported");
+                    }
                     return one(Stmt::RoundStore { expr: lower_expr(expr)?, dst: var, mode });
                 }
             }
-            one(Stmt::Compute {
+            Ok(sized(vec![Stmt::Compute {
                 var,
                 sub,
                 expr: lower_expr(expr)?,
                 rounded: t.rounded.is_some(),
-            })
+            }], h))
         }
         cf::Stmt::If {
             cond,
@@ -2098,7 +2234,38 @@ fn add_sub(
     giving: &[cf::Target],
     add: bool,
     word: &str,
+    force: bool,
 ) -> R<Vec<Stmt>> {
+    if force || needs_compute(operands, &[to, giving]) {
+        // a table element among them: COMPUTE does what ADD would
+        let o = if add { '+' } else { '-' };
+        let mut sum = None;
+        for x in operands {
+            let e = operand_expr(x)?;
+            sum = Some(match sum { None => e, Some(s) => bin('+', s, e) });
+        }
+        let Some(sum) = sum else { return err(pos, format!("{} needs an operand", word)) };
+        let mut out = Vec::new();
+        if giving.is_empty() {
+            for t in to {
+                let (var, sub) = target_ref(t)?;
+                let me = ref_expr(&var, &sub);
+                out.push(Stmt::Compute { var, sub, expr: bin(o, me, sum.clone()), rounded: t.rounded.is_some() });
+            }
+        } else {
+            let base = match to {
+                [] => None,
+                [t] => { let (v, s) = target_ref(t)?; Some(ref_expr(&v, &s)) }
+                _ => return err(pos, format!("{} ... GIVING takes one {} operand", word, word)),
+            };
+            let expr = match base { Some(b) => bin(o, b, sum), None => sum };
+            for g in giving {
+                let (var, sub) = target_ref(g)?;
+                out.push(Stmt::Compute { var, sub, expr: expr.clone(), rounded: g.rounded.is_some() });
+            }
+        }
+        return Ok(out);
+    }
     let ops = operands
         .iter()
         .map(|o| arith_operand(o, pos))
@@ -2317,19 +2484,45 @@ fn lower_evaluate(
             }
         }
         match &subject {
-            Some(_) => {
-                let mut items = Vec::new();
-                for o in objects {
-                    match o {
-                        cf::EvalObject::Value {
-                            not: false,
-                            from,
-                            thru: None,
-                        } => items.push(cond_item_len(from, pos, subject_len)?),
-                        _ => return err(pos, "WHEN supports plain values (no NOT, THRU or ANY)"),
+            Some(subj) => {
+                let plain = objects.iter().all(|o| matches!(o,
+                    cf::EvalObject::Value { not: false, thru: None, .. }));
+                if plain {
+                    let mut items = Vec::new();
+                    for o in objects {
+                        if let cf::EvalObject::Value { from, .. } = o {
+                            items.push(cond_item_len(from, pos, subject_len)?);
+                        }
                     }
+                    out_whens.push((EvalWhen::Values { items }, body));
+                    continue;
                 }
-                out_whens.push((EvalWhen::Values { items }, body));
+                // NOT, THRU or ANY: the WHEN as a condition on the subject
+                let cmp = |op: CmpOp, v: Item| Cond::Cmp { lhs: subj.clone(), op, rhs: v };
+                let mut any: Option<Cond> = None;
+                for o in objects {
+                    let c = match o {
+                        cf::EvalObject::Any => None,
+                        cf::EvalObject::Value { not, from, thru } => {
+                            let lo = cond_item_len(from, pos, subject_len)?;
+                            let c = match thru {
+                                None => cmp(CmpOp::Eq, lo),
+                                Some(t) => {
+                                    let hi = cond_item_len(t, pos, subject_len)?;
+                                    Cond::And(Box::new(cmp(CmpOp::Ge, lo)), Box::new(cmp(CmpOp::Le, hi)))
+                                }
+                            };
+                            Some(if *not { Cond::Not(Box::new(c)) } else { c })
+                        }
+                        _ => return err(pos, "WHEN under EVALUATE of an item needs values"),
+                    };
+                    // ANY always matches: a test that is always true
+                    let c = c.unwrap_or_else(|| Cond::Cmp { lhs: subj.clone(), op: CmpOp::Eq, rhs: subj.clone() });
+                    any = Some(match any { None => c, Some(a) => Cond::Or(Box::new(a), Box::new(c)) });
+                }
+                if let Some(c) = any {
+                    out_whens.push((EvalWhen::Full(c), body));
+                }
             }
             None => {
                 // EVALUATE TRUE: each alternative (WHEN line or OR) gets the body
@@ -2397,9 +2590,12 @@ fn lower_perform(
     // An out-of-line PERFORM runs the paragraph as its loop body, so
     // `PERFORM p UNTIL c` lowers like `PERFORM UNTIL c PERFORM p END-PERFORM`.
     let body = if let Some(t) = target {
-        let call = match &t.thru {
-            Some(last) => Stmt::PerformThru(t.from.clone(), last.clone()),
-            None => Stmt::PerformPara(t.from.clone()),
+        // a section runs through its last paragraph
+        let last_of = |n: &str| CTX.with(|c| c.borrow().section_last.get(n).cloned());
+        let call = match (&t.thru, last_of(t.thru.as_deref().unwrap_or(&t.from))) {
+            (_, Some(last)) => Stmt::PerformThru(t.from.clone(), last),
+            (Some(last), None) => Stmt::PerformThru(t.from.clone(), last.clone()),
+            (None, None) => Stmt::PerformPara(t.from.clone()),
         };
         if matches!(kind, cf::PerformKind::Once) {
             return Ok(vec![call]);

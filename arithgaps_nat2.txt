@@ -1,0 +1,22 @@
+compiled ARITHGAPS (14 data items, 1 paragraphs, 394 instructions)
+T 100
+C 12 43 00
+003 002
+003 002
+2.3 0.10
+3 002
+SE1 005
+OK2 800
+SE3 400
+SE4 12
+OK5 83
+SE6 800
+-9.99
+SE8 -9.99
+00 zero
+04 small or 15
+08 small or 15
+12 not 20
+16 not 20
+20 any
+g-z

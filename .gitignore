@@ -12,6 +12,10 @@
 /RN-FILE
 /RB-FILE
 /WF-FILE
+# files named by SELECT ... ASSIGN TO "name"
+/*.dat
+/*.tmp
+/lineseq.txt
 
 # scratch / debug output
 /dbg*.txt

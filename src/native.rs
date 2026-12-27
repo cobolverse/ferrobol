@@ -75,6 +75,8 @@ const HELPERS: &[(&str, &[ir::Type], Option<ir::Type>)] = &[
     ("rt_err",          &[I64, I64, I64], None),
     ("rt_bind_copy",    &[I64, I64], None),
     ("rt_strfn",        &[I64, I64, I64], None),
+    ("rt_write_line",   &[I64, I64, I64], Some(I64)),
+    ("rt_read_line",    &[I64, I64, I64], Some(I64)),
 ];
 
 struct Nat {
@@ -1319,6 +1321,98 @@ impl Nat {
 // ------------------------------------------------------------- helpers C
 impl Nat {
     fn emit_helpers_c(&mut self) -> Res<()> {
+        // rt_write_line(h, rec, len) -> i64 — a LINE SEQUENTIAL record: its
+        // bytes without the trailing spaces, then a line feed. 1 if both
+        // writes worked.
+        let sig = self.sig_of("rt_write_line");
+        self.build_fn("rt_write_line", Linkage::Local, &sig,
+            &["written", "nl"],
+            &[("writefile", self.f_writefile), ("rt_trim_len", self.fids["rt_trim_len"])],
+            &|cx: &mut Cx| {
+                let h = cx.param(0); let rec = cx.param(1); let len = cx.param(2);
+                let n = cx.call("rt_trim_len", &[rec, len]).unwrap();
+                let a = cx.call("writefile",
+                    &[h, rec, cx.ireduce(I32, n), cx.sym("written"), cx.c(0)]);
+                let b = cx.call("writefile",
+                    &[h, cx.sym("nl"), cx.ireduce(I32, cx.c(1)), cx.sym("written"), cx.c(0)]);
+                let ok = match (a, b) {
+                    (Some(a), Some(b)) => cx.band(
+                        cx.uext(cx.icmp(IntCC::NotEqual, a, cx.c32(0))),
+                        cx.uext(cx.icmp(IntCC::NotEqual, b, cx.c32(0)))),
+                    _ => cx.c(1),
+                };
+                cx.retn(ok);
+            })?;
+        // rt_read_line(h, rec, len) -> i64 — the next line of a LINE
+        // SEQUENTIAL file into the record, cut to it or padded with spaces,
+        // without its line feed (or a carriage return before that). The
+        // bytes the line had (1 for an empty line), 0 at the end of the
+        // file, -1 when the read fails.
+        let sig = self.sig_of("rt_read_line");
+        self.build_fn("rt_read_line", Linkage::Local, &sig,
+            &["nread", "linebyte"],
+            &[("readfile", self.f_readfile), ("rt_pad", self.fids["rt_pad"])],
+            &|cx: &mut Cx| {
+                let h = cx.param(0); let rec = cx.param(1); let len = cx.param(2);
+                let k = cx.var(); cx.dvar(k, cx.c(0));     // bytes stored
+                let tot = cx.var(); cx.dvar(tot, cx.c(0)); // bytes of the line
+                let top = cx.blk(); let got = cx.blk(); let notnl = cx.blk();
+                let keep = cx.blk(); let skip = cx.blk(); let end = cx.blk();
+                let eofb = cx.blk(); let errb = cx.blk(); let fin = cx.blk();
+                cx.br(top);
+                cx.at(top);
+                cx.st(cx.sym("nread"), 0, cx.c(0));
+                let okv = cx.call("readfile",
+                    &[h, cx.sym("linebyte"), cx.ireduce(I32, cx.c(1)), cx.sym("nread"), cx.c(0)]);
+                let bad = match okv {
+                    Some(v) => cx.icmp(IntCC::Equal, v, cx.c32(0)),
+                    None => cx.icmp(IntCC::Equal, cx.c(0), cx.c(1)),
+                };
+                let cont = cx.blk();
+                cx.brif(bad, errb, cont);
+                cx.at(cont);
+                let n = cx.ld(cx.sym("nread"), 0);
+                cx.brif(cx.icmp(IntCC::Equal, n, cx.c(0)), end, got);
+                cx.at(got);
+                let b = cx.ldb(cx.sym("linebyte"));
+                cx.brif(cx.icmp(IntCC::Equal, b, cx.c(10)), fin, notnl);
+                cx.at(notnl);
+                cx.dvar(tot, cx.iadd(cx.uvar(tot), cx.c(1)));
+                let kv = cx.uvar(k);
+                cx.brif(cx.icmp(IntCC::SignedLessThan, kv, len), keep, skip);
+                cx.at(keep);
+                cx.stb(cx.iadd(rec, kv), b);
+                cx.dvar(k, cx.iadd(kv, cx.c(1)));
+                cx.br(top);
+                cx.at(skip);
+                cx.br(top);
+                // the end of the file: a last line with no line feed, or none
+                cx.at(end);
+                cx.brif(cx.icmp(IntCC::Equal, cx.uvar(tot), cx.c(0)), eofb, fin);
+                cx.at(eofb);
+                cx.retn(cx.c(0));
+                cx.at(errb);
+                cx.retn(cx.c(-1));
+                cx.at(fin);
+                // a carriage return before the line feed isn't data
+                let kv = cx.uvar(k);
+                let crb = cx.blk(); let padb = cx.blk();
+                let has = cx.icmp(IntCC::SignedGreaterThan, kv, cx.c(0));
+                let lastb = cx.blk();
+                cx.brif(has, lastb, padb);
+                cx.at(lastb);
+                let last = cx.ldb(cx.iadd(rec, cx.isub(kv, cx.c(1))));
+                cx.brif(cx.icmp(IntCC::Equal, last, cx.c(13)), crb, padb);
+                cx.at(crb);
+                cx.dvar(k, cx.isub(kv, cx.c(1)));
+                cx.br(padb);
+                cx.at(padb);
+                let kv = cx.uvar(k);
+                cx.call("rt_pad", &[cx.iadd(rec, kv), cx.isub(len, kv)]);
+                let t = cx.uvar(tot);
+                cx.retn(cx.sel(cx.icmp(IntCC::Equal, t, cx.c(0)), cx.c(1), t));
+            })?;
+
         // rt_format_num(dst, n, dec, intd, cap) -> i64
         let sig = self.sig_of("rt_format_num");
         self.build_fn("rt_format_num", Linkage::Local, &sig,
@@ -1810,6 +1904,8 @@ impl Nat {
         self.def_zeroinit("written", 8)?;
         self.def_zeroinit("files", 8 * 16)?; // open file handles, by FD slot
         self.def_zeroinit("nread", 8)?;      // ReadFile bytes-read scratch
+        self.def_zeroinit("linebyte", 8)?;   // rt_read_line's byte
+        self.def_data("nl", Linkage::Local, false, vec![10])?;
         self.def_zeroinit("scratch", 65536)?;
         self.def_zeroinit("tmpbuf", 256)?;
         self.def_zeroinit("fmtbuf", 512)?;
@@ -3330,9 +3426,13 @@ impl Nat {
                             let sl = &vars[*rec];
                             let addr = cx.iadd(cx.sym("vars"), cx.c(sl.off as i64));
                             let h = cx.ld(cx.sym("files"), (*fidx * 8) as i32);
-                            let n32 = cx.ireduce(I32, cx.c(*len as i64));
-                            let okv = cx.call("writefile",
-                                &[h, addr, n32, cx.sym("written"), cx.c(0)]);
+                            let okv = if comp.line_files.get(*fidx).copied().unwrap_or(false) {
+                                let r = cx.call("rt_write_line", &[h, addr, cx.c(*len as i64)]).unwrap();
+                                Some(cx.ireduce(I32, r))
+                            } else {
+                                let n32 = cx.ireduce(I32, cx.c(*len as i64));
+                                cx.call("writefile", &[h, addr, n32, cx.sym("written"), cx.c(0)])
+                            };
                             if *st != NO_STATUS {
                                 let sls = &vars[*st];
                                 let a = cx.iadd(cx.sym("vars"), cx.c(sls.off as i64));
@@ -3366,11 +3466,18 @@ impl Nat {
                             let sl = &vars[*rec];
                             let addr = cx.iadd(cx.sym("vars"), cx.c(sl.off as i64));
                             let h = cx.ld(cx.sym("files"), (*fidx * 8) as i32);
-                            let n32 = cx.ireduce(I32, cx.c(*len as i64));
-                            cx.st(cx.sym("nread"), 0, cx.c(0));
-                            let okv = cx.call("readfile",
-                                &[h, addr, n32, cx.sym("nread"), cx.c(0)]);
-                            let got = cx.ld(cx.sym("nread"), 0);
+                            let (okv, got) = if comp.line_files.get(*fidx).copied().unwrap_or(false) {
+                                // bytes of the line, 0 at the end, -1 failed
+                                let r = cx.call("rt_read_line", &[h, addr, cx.c(*len as i64)]).unwrap();
+                                let ok = cx.uext32(cx.icmp(IntCC::NotEqual, r, cx.c(-1)));
+                                (Some(ok), cx.sel(cx.icmp(IntCC::SignedLessThan, r, cx.c(0)), cx.c(0), r))
+                            } else {
+                                let n32 = cx.ireduce(I32, cx.c(*len as i64));
+                                cx.st(cx.sym("nread"), 0, cx.c(0));
+                                let okv = cx.call("readfile",
+                                    &[h, addr, n32, cx.sym("nread"), cx.c(0)]);
+                                (okv, cx.ld(cx.sym("nread"), 0))
+                            };
                             let eof = cx.icmp(IntCC::Equal, got, cx.c(0));
                             // success flag for the AT END branch
                             let nok = match okv {

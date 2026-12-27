@@ -1,0 +1,11 @@
+compiled SECTIONS (1 data items, 7 paragraphs, 27 instructions)
+work start
+p1
+p2
+work start
+p1
+p2
+p2
+e1
+N 2
+fin
