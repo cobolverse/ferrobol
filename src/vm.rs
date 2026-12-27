@@ -1,5 +1,6 @@
 use crate::ast::{CmpOp, Item, Usage};
-use crate::bytecode::{Compiled, Cond88Def, Ins, NO_END, NO_STATUS, StrDelim, StrSrc, VarDecl};
+use crate::ast::{pow10, rescale};
+use crate::bytecode::{Compiled, Cond88Def, Ins, NO_END, NO_STATUS, NUMVAL_PLACES, StrDelim, StrSrc, VarDecl};
 use crate::{bytes, emit_bytes, emit_out};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -42,11 +43,15 @@ pub struct VM<'a> {
     pc: usize,
 }
 
-pub fn format_num(scaled: i64, dec_digits: i32, int_digits: i32) -> String {
-    let neg = scaled < 0;
-    let a = scaled.abs();
-    let ip = a / 100;
-    let fp = a % 100;
+/// A number at `dec_digits` decimal places as text: its integer part
+/// zero-padded to `int_digits`, a point and its decimal places, a leading
+/// `-` when negative.
+pub fn format_num(n: i64, dec_digits: i32, int_digits: i32) -> String {
+    let neg = n < 0;
+    let a = n.unsigned_abs();
+    let dec = dec_digits.clamp(0, 19) as u32;
+    let p = 10u64.pow(dec);
+    let (ip, fp) = (a / p, a % p);
     let mut s = String::new();
     if neg {
         s.push('-');
@@ -56,16 +61,9 @@ pub fn format_num(scaled: i64, dec_digits: i32, int_digits: i32) -> String {
         s.push_str(&"0".repeat(int_digits as usize - ip_s.len()));
     }
     s.push_str(&ip_s);
-    if dec_digits > 0 {
+    if dec > 0 {
         s.push('.');
-        // fp holds two fraction digits; show exactly the field's places
-        let f = if dec_digits <= 2 {
-            fp / 10i64.pow((2 - dec_digits) as u32)
-        } else {
-            fp * 10i64.pow((dec_digits - 2).min(16) as u32)
-        };
-        let fp_s = format!("{:0width$}", f, width = dec_digits as usize);
-        s.push_str(&fp_s);
+        s.push_str(&format!("{:0width$}", fp, width = dec as usize));
     }
     s
 }
@@ -83,9 +81,11 @@ pub fn display_text(v: &Value, d: &VarDecl) -> String {
     }
 }
 
-pub fn parse_number_str(s: &str) -> i64 {
-    // parse a decimal string into scaled-by-100 fixed point; the sign may
-    // also trail the digits ("12.50 -", as NUMVAL takes it)
+/// The number written in `s` at `dec` decimal places (truncated):
+/// [spaces][sign]digits[.digits][spaces][sign][spaces], the sign leading or
+/// trailing ("12.50 -", as NUMVAL takes it). A part that isn't all digits
+/// counts as 0.
+pub fn parse_number_str(s: &str, dec: i32) -> i64 {
     let s = s.trim();
     let (tneg, s) = match s.strip_suffix('-') {
         Some(r) => (true, r.trim_end()),
@@ -102,15 +102,16 @@ pub fn parse_number_str(s: &str) -> i64 {
         Some((a, b)) => (a, b),
         None => (s, ""),
     };
-    let ipn: i64 = ip.parse().unwrap_or(0);
-    let fpn: i64 = if fp.len() >= 2 {
-        fp[..2].parse().unwrap_or(0)
-    } else if fp.len() == 1 {
-        fp.parse().unwrap_or(0) * 10
+    let digits = |t: &str| t.bytes().all(|c| c.is_ascii_digit());
+    let ipn: i64 = if digits(ip) { ip.parse().unwrap_or(0) } else { 0 };
+    let dec = dec.max(0) as usize;
+    let fpn: i64 = if digits(fp) {
+        let f: String = fp.chars().chain(std::iter::repeat('0')).take(dec).collect();
+        if f.is_empty() { 0 } else { f.parse().unwrap_or(0) }
     } else {
         0
     };
-    let v = ipn * 100 + fpn;
+    let v = ipn.wrapping_mul(10i64.pow(dec as u32)).wrapping_add(fpn);
     if neg || tneg { -v } else { v }
 }
 
@@ -121,9 +122,8 @@ pub fn trim_end(s: &str) -> &str {
     s.trim_end_matches(' ')
 }
 
-/// Round `a` (scaled by 100) to a multiple of `m` (10 or 100), half away
-/// from zero — COBOL ROUNDED semantics against the receiving field's
-/// decimal places.
+/// Round `a` to a multiple of `m` (a power of ten), half away from zero —
+/// COBOL ROUNDED semantics against the receiving field's decimal places.
 pub fn round_scaled(a: i64, m: i64) -> i64 {
     let q = a / m; // Rust division truncates toward zero
     let r = a % m;
@@ -146,21 +146,13 @@ const POW10: [i64; 19] = {
     t
 };
 
-/// Fit a scaled-by-100 value to a numeric field's PICTURE, the way a
-/// COBOL store does without ROUNDED: drop the decimal places the field
-/// doesn't have (truncating toward zero) and the high-order integer
-/// digits it can't hold. The sign is kept. Fields too wide for i64 to
-/// hold their modulus (more than 16 integer digits) keep every digit.
+/// Fit a value at a field's decimal places to its PICTURE, the way a
+/// COBOL store does: drop the high-order integer digits it can't hold. The
+/// sign is kept.
 pub fn fit_num(n: i64, int_digits: i32, dec_digits: i32) -> i64 {
-    // dividing by a constant is far cheaper than by a variable, and most
-    // values need no cutting at all
-    let n = match dec_digits {
-        0 => n / 100 * 100,
-        1 => n / 10 * 10,
-        _ => n,
-    };
-    if (0..=16).contains(&int_digits) {
-        let limit = POW10[int_digits as usize + 2];
+    let nd = int_digits + dec_digits;
+    if (0..=18).contains(&nd) {
+        let limit = POW10[nd as usize];
         if n.unsigned_abs() >= limit as u64 {
             return n % limit;
         }
@@ -193,8 +185,7 @@ pub fn init_values(comp: &Compiled) -> Vec<Value> {
     for (i, d) in comp.vars.iter().enumerate() {
         if let Some(init) = &d.init {
             let v = match init {
-                // Item::Num is already scaled by 100
-                Item::Num(n) => Value::Num(*n),
+                Item::Num(n) => Value::Num(n.at(d.dec_digits)),
                 Item::Str(s) => Value::Str(s.clone()),
                 Item::Var(src) => {
                     match comp.vars.iter().position(|x| x.name == *src) {
@@ -217,7 +208,7 @@ pub fn init_values(comp: &Compiled) -> Vec<Value> {
             }
             let b_wins = comp.vars[j].init.is_some();
             let (src, dst) = if b_wins { (j, i) } else { (i, j) };
-            vars[dst] = VM::convert(vars[src].clone(), &comp.vars[dst]);
+            vars[dst] = VM::convert_from(vars[src].clone(), &comp.vars[src], &comp.vars[dst]);
         }
     }
     // Byte-level REDEFINES groups: the shared storage bytes come from the
@@ -246,7 +237,7 @@ pub fn group_init_bytes(comp: &Compiled, g: usize) -> Vec<u8> {
     let winner = if comp.vars[lower].init.is_some() { lower } else { grp.num.max(grp.alnum) };
     let bytes: Vec<u8> = if winner == grp.num {
         match &comp.vars[grp.num].init {
-            Some(Item::Num(v)) => bytes::encode(*v, &grp.spec()),
+            Some(Item::Num(v)) => bytes::encode(v.at(grp.spec().dec), &grp.spec()),
             // a string VALUE on a numeric member: the string's characters
             // are the field's bytes — decode strictly, re-encode per the PIC
             Some(Item::Str(s)) => {
@@ -272,31 +263,13 @@ pub fn group_init_bytes(comp: &Compiled, g: usize) -> Vec<u8> {
 
 // ============================== Storage ==============================
 
-fn pow10i(e: i32) -> i128 {
-    10i128.pow(e.clamp(0, 30) as u32)
-}
-
-/// A scaled-by-100 value as the integer a binary item with `dec` decimal
-/// places holds, and back.
-fn scaled_to_int(n: i64, dec: i32) -> i128 {
-    if dec <= 2 { n as i128 / pow10i(2 - dec) } else { n as i128 * pow10i(dec - 2) }
-}
-
-fn int_to_scaled(v: i128, dec: i32) -> i64 {
-    let r = if dec <= 2 { v * pow10i(2 - dec) } else { v / pow10i(dec - 2) };
-    r.clamp(i64::MIN as i128, i64::MAX as i128) as i64
-}
-
-/// What one unit of a kept integer (`VarDecl::kept`) is in scaled terms,
-/// by the item's decimal places.
-const KEPT_UNIT: [i64; 3] = [100, 10, 1];
-
-/// Encode a scaled value into a numeric field's bytes, in its USAGE.
+/// Encode a value (at the field's decimal places) into a numeric field's
+/// bytes, in its USAGE.
 /// Binary items keep the low bytes of the two's complement integer, as
 /// a store into a machine word does.
 pub fn encode_num(buf: &mut [u8], n: i64, d: &VarDecl) {
     if d.kept {
-        let v = fit_num(n, d.int_digits, d.dec_digits) / KEPT_UNIT[d.dec_digits as usize];
+        let v = fit_num(n, d.int_digits, d.dec_digits);
         match buf.len() {
             1 => buf[0] = v as u8,
             2 => buf.copy_from_slice(&(v as i16).to_le_bytes()),
@@ -319,8 +292,7 @@ pub fn encode_num(buf: &mut [u8], n: i64, d: &VarDecl) {
             buf[..k].copy_from_slice(&b[..k]);
         }
         Usage::BinBig | Usage::BinNative => {
-            let v = scaled_to_int(n, d.dec_digits) as i64;
-            let le = v.to_le_bytes();
+            let le = n.to_le_bytes();
             let w = buf.len().min(8);
             for k in 0..w {
                 let byte = le[k];
@@ -334,7 +306,7 @@ pub fn encode_num(buf: &mut [u8], n: i64, d: &VarDecl) {
     }
 }
 
-/// Decode a numeric field's bytes into a scaled-by-100 value.
+/// Decode a numeric field's bytes into its value, at its decimal places.
 pub fn decode_num(buf: &[u8], d: &VarDecl) -> i64 {
     if d.kept {
         let v = match *buf {
@@ -343,7 +315,7 @@ pub fn decode_num(buf: &[u8], d: &VarDecl) -> i64 {
             [a, b, c, e] => i32::from_le_bytes([a, b, c, e]) as i64,
             _ => i64::from_le_bytes(buf.try_into().unwrap()),
         };
-        return v * KEPT_UNIT[d.dec_digits as usize];
+        return v;
     }
     match d.usage {
         Usage::Display | Usage::Packed => {
@@ -361,7 +333,7 @@ pub fn decode_num(buf: &[u8], d: &VarDecl) -> i64 {
             if d.signed && w > 0 && le[w - 1] & 0x80 != 0 {
                 v -= 1i128 << (8 * w);
             }
-            int_to_scaled(v, d.dec_digits)
+            v.clamp(i64::MIN as i128, i64::MAX as i128) as i64
         }
     }
 }
@@ -387,7 +359,7 @@ pub fn init_mem(comp: &Compiled) -> Vec<u8> {
         let d = &comp.vars[i];
         let Some(init) = &d.init else { continue };
         let v = match init {
-            Item::Num(n) => Value::Num(*n),
+            Item::Num(n) => Value::Num(n.at(d.dec_digits)),
             Item::Str(s) => Value::Str(s.clone()),
             Item::Hex(b) => {
                 // a hex VALUE is the field's bytes
@@ -437,7 +409,7 @@ impl<'a> VM<'a> {
         -> Result<usize, String> {
         let num = |v: Option<Value>| -> Result<i64, String> {
             match v {
-                Some(Value::Num(n)) => Ok(n / 100),
+                Some(Value::Num(n)) => Ok(n),
                 Some(Value::Str(_)) => Err("a subscript must be numeric".into()),
                 None => Err("stack underflow".into()),
             }
@@ -448,7 +420,7 @@ impl<'a> VM<'a> {
                 count as i64
             } else {
                 match self.get(dep) {
-                    Value::Num(v) => v / 100,
+                    Value::Num(v) => rescale(v, self.comp.vars[dep].dec_digits, 0),
                     _ => return Err("DEPENDING ON variable must be numeric".into()),
                 }
             };
@@ -467,7 +439,7 @@ impl<'a> VM<'a> {
         -> Result<(usize, usize), String> {
         let num = |v: Option<Value>| -> Result<i64, String> {
             match v {
-                Some(Value::Num(n)) => Ok(n / 100),
+                Some(Value::Num(n)) => Ok(n),
                 Some(Value::Str(_)) => Err("reference modification must be numeric".into()),
                 None => Err("stack underflow".into()),
             }
@@ -535,7 +507,7 @@ impl<'a> VM<'a> {
         } else {
             let n = match v {
                 Value::Num(n) => n,
-                Value::Str(s) => parse_number_str(&s),
+                Value::Str(s) => parse_number_str(&s, d.dec_digits),
             };
             encode_num(&mut self.mem[off..off + size], n, d);
         }
@@ -560,8 +532,22 @@ impl<'a> VM<'a> {
         } else {
             match v {
                 Value::Num(_) => v,
-                Value::Str(s) => Value::Num(parse_number_str(&s)),
+                Value::Str(s) => Value::Num(parse_number_str(&s, d.dec_digits)),
             }
+        }
+    }
+
+    /// `convert` of a value read from slot `from`: a number keeps its
+    /// value at `d`'s decimal places.
+    pub fn convert_from(v: Value, from: &VarDecl, d: &VarDecl) -> Value {
+        match v {
+            Value::Num(n) if !from.alnum && !d.alnum => {
+                Value::Num(rescale(n, from.dec_digits, d.dec_digits))
+            }
+            Value::Num(n) if !from.alnum => {
+                VM::convert(Value::Str(format_num(n, from.dec_digits, from.int_digits)), d)
+            }
+            v => VM::convert(v, d),
         }
     }
 
@@ -693,7 +679,7 @@ impl<'a> VM<'a> {
             count += 1;
         }
         if let Some(t) = tally {
-            self.put(t, Value::Num(count * 100));
+            self.put(t, Value::Num(rescale(count, 0, self.comp.vars[t].dec_digits)));
         }
         Ok(())
     }
@@ -743,7 +729,7 @@ impl<'a> VM<'a> {
                 c
             }
         };
-        self.put(tally, Value::Num(cnt * 100));
+        self.put(tally, Value::Num(rescale(cnt, 0, self.comp.vars[tally].dec_digits)));
         Ok(())
     }
 
@@ -802,7 +788,9 @@ impl<'a> VM<'a> {
     /// The process exit status the run asks for: RETURN-CODE's value.
     pub fn exit_code(&self) -> i32 {
         match self.comp.return_code.map(|i| self.get(i)).as_ref() {
-            Some(Value::Num(n)) => (n / 100) as i32,
+            Some(Value::Num(n)) => {
+                rescale(*n, self.comp.vars[self.comp.return_code.unwrap()].dec_digits, 0) as i32
+            }
             _ => 0,
         }
     }
@@ -841,14 +829,14 @@ impl<'a> VM<'a> {
                     let Value::Num(s) = v else {
                         return Err("subscript must be numeric".into())
                     };
-                    let sub = s / 100;
+                    let sub = s;
                     let bound = if dep == usize::MAX {
                         count as i64
                     } else {
                         let Value::Num(v) = self.get(dep) else {
                             return Err("DEPENDING ON variable must be numeric".into())
                         };
-                        v / 100
+                        rescale(v, self.comp.vars[dep].dec_digits, 0)
                     };
                     if sub < 1 || sub > bound {
                         return Err(format!("subscript {} out of range 1..{}", sub, bound));
@@ -862,14 +850,14 @@ impl<'a> VM<'a> {
                     let Value::Num(s) = sv else {
                         return Err("subscript must be numeric".into())
                     };
-                    let sub = s / 100;
+                    let sub = s;
                     let bound = if dep == usize::MAX {
                         count as i64
                     } else {
                         let Value::Num(v) = self.get(dep) else {
                             return Err("DEPENDING ON variable must be numeric".into())
                         };
-                        v / 100
+                        rescale(v, self.comp.vars[dep].dec_digits, 0)
                     };
                     if sub < 1 || sub > bound {
                         return Err(format!("subscript {} out of range 1..{}", sub, bound));
@@ -885,16 +873,14 @@ impl<'a> VM<'a> {
                         return Err("type mismatch in arithmetic".into());
                     };
                     let r = match ins {
-                        Ins::Add => a + b,
-                        Ins::Sub => a - b,
-                        // both scaled by 100: product is scaled by 10000, rescale
-                        Ins::Mul => (a * b) / 100,
+                        Ins::Add => a.wrapping_add(b),
+                        Ins::Sub => a.wrapping_sub(b),
+                        Ins::Mul => a.wrapping_mul(b),
                         _ => {
                             if b == 0 {
                                 return Err("division by zero".into());
                             }
-                            // both scaled by 100: result scaled by 100
-                            (a * 100) / b
+                            a.wrapping_div(b)
                         }
                     };
                     self.stack.push(Value::Num(r));
@@ -936,7 +922,7 @@ impl<'a> VM<'a> {
                     match v {
                         Value::Str(s) => {
                             let n = s.trim_end_matches(' ').chars().count();
-                            self.stack.push(Value::Num(n as i64 * 100))
+                            self.stack.push(Value::Num(n as i64))
                         }
                         Value::Num(_) => {
                             return Err("LENGTH requires an alphanumeric argument".into())
@@ -969,8 +955,7 @@ impl<'a> VM<'a> {
                     let v = self.stack.pop().ok_or("stack underflow")?;
                     match v {
                         Value::Str(s) => {
-                            // LENGTH is a numeric result: scale ×100
-                            self.stack.push(Value::Num(s.chars().count() as i64 * 100))
+                            self.stack.push(Value::Num(s.chars().count() as i64))
                         }
                         Value::Num(_) => {
                             return Err("LENGTH requires an alphanumeric argument".into())
@@ -981,7 +966,7 @@ impl<'a> VM<'a> {
                     let v = self.stack.pop().ok_or("stack underflow")?;
                     match v {
                         Value::Str(s) => {
-                            self.stack.push(Value::Num(parse_number_str(&s)))
+                            self.stack.push(Value::Num(parse_number_str(&s, NUMVAL_PLACES)))
                         }
                         Value::Num(n) => self.stack.push(Value::Num(n)),
                     }
@@ -989,8 +974,8 @@ impl<'a> VM<'a> {
                 Ins::FnInt => {
                     let v = self.stack.pop().ok_or("stack underflow")?;
                     match v {
-                        // truncate toward zero, keep fixed-point scale
-                        Value::Num(a) => self.stack.push(Value::Num((a / 100) * 100)),
+                        // (the code generator no longer emits it: Scale)
+                        Value::Num(a) => self.stack.push(Value::Num(a)),
                         Value::Str(_) => {
                             return Err("INTEGER requires a numeric argument".into())
                         }
@@ -1020,7 +1005,7 @@ impl<'a> VM<'a> {
                     // the callee's declaration driving any conversion
                     for b in binds {
                         let v = self.get(b.src);
-                        self.put(b.dst, VM::convert(v, &self.comp.vars[b.dst]));
+                        self.put(b.dst, VM::convert_from(v, &self.comp.vars[b.src], &self.comp.vars[b.dst]));
                     }
                     let fb: Vec<(usize, usize, bool)> = binds
                         .iter().map(|b| (b.src, b.dst, b.writeback)).collect();
@@ -1047,7 +1032,7 @@ impl<'a> VM<'a> {
                             for &(caller, callee, wb) in &binds {
                                 if wb {
                                     let v = self.get(callee);
-                                    self.put(caller, VM::convert(v, &self.comp.vars[caller]));
+                                    self.put(caller, VM::convert_from(v, &self.comp.vars[callee], &self.comp.vars[caller]));
                                 }
                             }
                             self.pc = ret;
@@ -1064,14 +1049,14 @@ impl<'a> VM<'a> {
                     let Value::Num(s) = iv else {
                         return Err("subscript must be numeric".into())
                     };
-                    let sub = s / 100;
+                    let sub = s;
                     let bound = if dep == usize::MAX {
                         count as i64
                     } else {
                         let Value::Num(v) = self.get(dep) else {
                             return Err("DEPENDING ON variable must be numeric".into())
                         };
-                        v / 100
+                        rescale(v, self.comp.vars[dep].dec_digits, 0)
                     };
                     if sub < 1 || sub > bound {
                         return Err(format!("subscript {} out of range 1..{}", sub, bound));
@@ -1084,14 +1069,16 @@ impl<'a> VM<'a> {
                     Some(raw) => emit_bytes(raw),
                     None => emit_out(&self.comp.strs[i]),
                 },
-                Ins::DisplayNum(n) => {
-                    // n is scaled by 100; print cleanly
-                    if n % 100 == 0 {
-                        emit_out(&(n / 100).to_string());
-                    } else {
-                        emit_out(&format!("{}.{:02}", n / 100, (n % 100).abs()));
+                // a whole number (the code generator shows literals as text)
+                Ins::DisplayNum(n) => emit_out(&n.to_string()),
+                Ins::Scale(k) => match self.stack.pop() {
+                    Some(Value::Num(n)) => {
+                        let r = if k >= 0 { n.wrapping_mul(pow10(k)) } else { rescale(n, -k, 0) };
+                        self.stack.push(Value::Num(r));
                     }
-                }
+                    Some(Value::Str(_)) => return Err("type mismatch in arithmetic".into()),
+                    None => return Err("stack underflow".into()),
+                },
                 Ins::Cond88(i) => {
                     let f = self.cond88_flag(&self.comp.cond88[i])?;
                     self.stack.push(Value::Num(if f { 1 } else { 0 }));
@@ -1219,12 +1206,12 @@ impl<'a> VM<'a> {
                     let addr = self.mem.as_mut_ptr() as usize + off;
                     self.stack.push(Value::Num(addr as i64));
                 }
-                Ins::CCall { name, nargs, refs, wide } => {
+                Ins::CCall { name, nargs, refs: _, wide } => {
                     let mut a = [0i64; 8];
                     for k in (0..nargs).rev() {
                         a[k] = match self.stack.pop() {
                             Some(Value::Num(n)) => {
-                                if refs & (1 << k) != 0 { n } else { n / 100 }
+                                n
                             }
                             Some(Value::Str(_)) => {
                                 return Err(format!(
@@ -1250,7 +1237,7 @@ impl<'a> VM<'a> {
                     }
                     let r = unsafe { cfun::call(f, nargs, &a) };
                     let r = if wide { r } else { r as i32 as i64 };
-                    self.stack.push(Value::Num(r.saturating_mul(100)));
+                    self.stack.push(Value::Num(r));
                 }
                 Ins::DisplayPop => {
                     let v = self.stack.pop().ok_or("stack underflow")?;

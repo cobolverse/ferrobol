@@ -63,7 +63,7 @@ const HELPERS: &[(&str, &[ir::Type], Option<ir::Type>)] = &[
     ("rt_print_int",    &[I64], None),
     ("rt_print_scaled", &[I64], None),
     ("rt_format_num",   &[I64, I64, I64, I64, I64], Some(I64)),
-    ("rt_parse_num",    &[I64, I64], Some(I64)),
+    ("rt_parse_num",    &[I64, I64, I64], Some(I64)),
     ("rt_pack",         &[I64, I64, I64, I64, I64, I64], None),
     ("rt_unpack",       &[I64, I64, I64, I64], Some(I64)),
     ("rt_str_cmp",      &[I64, I64, I64, I64], Some(I64)),
@@ -117,11 +117,11 @@ pub const LINUX: bool = cfg!(target_os = "linux");
 /// Stack type tag for lowering the value stack.
 #[derive(Clone, Copy)]
 enum StTy {
-    /// a number, scaled by 100
+    /// a number, at the decimal places the code generator knows it has
     Num,
-    /// a whole number, not scaled: what a binary item with no decimal
-    /// places loads as. pop() scales it; pop_raw() leaves it for the
-    /// consumers that can use it as it is.
+    /// a number known to stay within a bound (`Whole`): what a binary item
+    /// with no decimal places and a literal load as, so whole-number
+    /// arithmetic can keep the bound.
     Int(Whole),
     /// text at an address, `n` bytes long
     Str(usize),
@@ -146,13 +146,12 @@ impl Whole {
     /// scaled.
     fn combine(a: Whole, b: Whole, op: &Ins) -> Option<Whole> {
         let (x, y) = (a.max as i128, b.max as i128);
-        // the largest number scaled arithmetic meets on the way
-        let (max, scaled) = match op {
-            Ins::Mul => (x * y, (x * 100).saturating_mul(y * 100)),
-            _ => (x + y, (x + y) * 100),
+        let max = match op {
+            Ins::Mul => x * y,
+            _ => x + y,
         };
         let kept = a.kept || b.kept;
-        if kept && scaled > i64::MAX as i128 {
+        if kept && max > i64::MAX as i128 {
             return None;
         }
         Some(Whole { max: max.min(i64::MAX as i128) as i64, kept })
@@ -167,19 +166,16 @@ struct SBlocks {
     jlit2: ir::Block, jcopy: ir::Block, jpad: ir::Block, jnext: ir::Block,
 }
 
-/// Fit a scaled-by-100 value to a numeric field's PICTURE on store,
-/// matching `vm::fit_num`: truncate the decimal places the field lacks
-/// (toward zero) and drop high-order integer digits past the PIC.
+/// Fit a value, already at the field's decimal places, to a numeric
+/// field's PICTURE on store, matching `vm::fit_num`: drop high-order
+/// integer digits past the PIC.
 fn fit_num(cx: &Cx, v: ir::Value, int: i32, dec: i32) -> ir::Value {
-    let mut v = v;
-    if (0..2).contains(&dec) {
-        let step = cx.c(10i64.pow((2 - dec) as u32));
-        v = cx.imul(cx.sdiv(v, step), step);
+    let nd = int + dec.max(0);
+    if (0..=18).contains(&nd) {
+        cx.srem(v, cx.c(10i64.pow(nd as u32)))
+    } else {
+        v
     }
-    if (0..=16).contains(&int) {
-        v = cx.srem(v, cx.c(10i64.pow((int + 2) as u32)));
-    }
-    v
 }
 
 
@@ -188,8 +184,8 @@ fn bin_ty(n: usize) -> ir::Type {
     match n { 1 => I8, 2 => types::I16, 4 => I32, _ => I64 }
 }
 
-/// Load the numeric item `sl` at `a` as the scaled-by-100 value the
-/// value stack carries, the way vm::decode_num reads its bytes.
+/// Load the numeric item `sl` at `a` as the value the value stack
+/// carries (an integer at the item's own decimal places), the way vm::decode_num reads its bytes.
 fn ld_num(cx: &Cx, sl: &VarSlot, a: ir::Value) -> ir::Value {
     use crate::ast::Usage;
     match sl.usage {
@@ -205,16 +201,12 @@ fn ld_num(cx: &Cx, sl: &VarSlot, a: ir::Value) -> ir::Value {
             if ty != I64 {
                 v = if sl.sext { cx.sext(v) } else { cx.uext(v) };
             }
-            if sl.dec <= 2 {
-                cx.imul(v, cx.c(10i64.pow((2 - sl.dec) as u32)))
-            } else {
-                cx.sdiv(v, cx.c(10i64.pow((sl.dec - 2).min(18) as u32)))
-            }
+            v
         }
     }
 }
 
-/// Store the scaled value `v` (already fitted to the PICTURE) into the
+/// Store the value `v` (at the item's decimal places, already fitted to the PICTURE) into the
 /// numeric item `sl` at `a`, the way vm::encode_num writes its bytes.
 fn st_num(cx: &Cx, sl: &VarSlot, a: ir::Value, v: ir::Value) {
     use crate::ast::Usage;
@@ -228,11 +220,7 @@ fn st_num(cx: &Cx, sl: &VarSlot, a: ir::Value, v: ir::Value) {
                                  signed, cx.c((sl.usage == Usage::Packed) as i64)]);
         }
         Usage::BinNative | Usage::BinBig => {
-            let mut x = if sl.dec <= 2 {
-                cx.sdiv(v, cx.c(10i64.pow((2 - sl.dec) as u32)))
-            } else {
-                cx.imul(v, cx.c(10i64.pow((sl.dec - 2).min(18) as u32)))
-            };
+            let mut x = v;
             let ty = bin_ty(sl.len);
             if ty != I64 {
                 x = cx.ireduce(ty, x);
@@ -251,7 +239,16 @@ fn ld_var(cx: &Cx, vars: &[VarSlot], v: usize) -> ir::Value {
     ld_num(cx, sl, cx.iadd(cx.sym("vars"), cx.c(sl.off as i64)))
 }
 
-/// Store the scaled value `x` (already fitted) into numeric slot `v`.
+/// The integer part of numeric item `v` (a DEPENDING ON count, RETURN-CODE).
+fn whole_of(cx: &Cx, vars: &[VarSlot], v: usize) -> ir::Value {
+    let x = ld_var(cx, vars, v);
+    match vars[v].dec {
+        d if d > 0 => cx.sdiv(x, cx.c(crate::ast::pow10(d.min(18)))),
+        _ => x,
+    }
+}
+
+/// Store the value `x` (already fitted) into numeric slot `v`.
 fn st_var(cx: &Cx, vars: &[VarSlot], v: usize, x: ir::Value) {
     let sl = &vars[v];
     st_num(cx, sl, cx.iadd(cx.sym("vars"), cx.c(sl.off as i64)), x)
@@ -274,7 +271,7 @@ fn store_item(cx: &Cx, sl: &VarSlot, dst: ir::Value, val: ir::Value, sty: StTy) 
             st_word(cx, sl, dst, val);
             return;
         }
-        StTy::Int(_) => (cx.imul(val, cx.c(100)), StTy::Num),
+        StTy::Int(_) => (val, StTy::Num),
         other => (val, other),
     };
     if sl.alnum {
@@ -303,7 +300,8 @@ fn store_item(cx: &Cx, sl: &VarSlot, dst: ir::Value, val: ir::Value, sty: StTy) 
     } else {
         let x = match sty {
             StTy::Num | StTy::Int(_) => val,
-            StTy::Str(_) | StTy::Dyn(_) => cx.call("rt_parse_num", &[val, cx.str_len(sty)]).unwrap(),
+            StTy::Str(_) | StTy::Dyn(_) => cx.call("rt_parse_num",
+                &[val, cx.str_len(sty), cx.c(sl.dec.max(0) as i64)]).unwrap(),
         };
         let x = fit_num(cx, x, sl.int, sl.dec);
         st_num(cx, sl, dst, x);
@@ -325,7 +323,7 @@ fn elem_at(cx: &mut Cx, vars: &[VarSlot], strs: &[(u32, usize)], base: usize, co
     let bound = if dep == usize::MAX {
         cx.c(count as i64)
     } else {
-        cx.sdiv(ld_var(cx, vars, dep), cx.c(100))
+        whole_of(cx, vars, dep)
     };
     let bad = cx.bor(cx.icmp(IntCC::SignedLessThan, s, cx.c(1)),
                      cx.icmp(IntCC::SignedGreaterThan, s, bound));
@@ -379,9 +377,26 @@ fn copy_slot(cx: &Cx, vars: &[VarSlot], from: usize, to: usize) {
     let d = cx.iadd(cx.sym("vars"), cx.c(vars[to].off as i64));
     if fs.alnum {
         store_item(cx, &vars[to], d, a, StTy::Str(fs.len));
+    } else if vars[to].alnum {
+        // the number as its own field shows it, as vm::convert_from does
+        let v = ld_num(cx, fs, a);
+        cx.call("rt_format_num",
+            &[d, v, cx.c(fs.dec as i64), cx.c(fs.int as i64), cx.c(vars[to].len as i64)]);
     } else {
         let v = ld_num(cx, fs, a);
+        let v = rescale_val(cx, v, fs.dec.max(0), vars[to].dec.max(0));
         store_item(cx, &vars[to], d, v, StTy::Num);
+    }
+}
+
+/// `v` at `from` decimal places brought to `to` places (toward zero).
+fn rescale_val(cx: &Cx, v: ir::Value, from: i32, to: i32) -> ir::Value {
+    use std::cmp::Ordering::*;
+    match to.cmp(&from) {
+        Equal => v,
+        Greater => cx.imul(v, cx.c(crate::ast::pow10((to - from).min(18)))),
+        Less if from - to > 18 => cx.c(0),
+        Less => cx.sdiv(v, cx.c(crate::ast::pow10(from - to))),
     }
 }
 
@@ -425,8 +440,8 @@ fn st_word(cx: &Cx, sl: &VarSlot, a: ir::Value, x: ir::Value) {
     cx.stt(x, a);
 }
 
-/// Push the value of numeric item `sl` at `a`: a whole number unscaled
-/// when the item is binary with no decimals, else scaled by 100.
+/// Push the value of numeric item `sl` at `a`, at its own decimal places
+/// (tagged Int, with its bound, when the item is binary with no decimals).
 fn push_item_num(cx: &mut Cx, sl: &VarSlot, a: ir::Value) {
     if is_int_slot(sl) {
         let x = ld_word(cx, sl, a);
@@ -581,10 +596,10 @@ impl<'a> Cx<'a> {
             StTy::Num | StTy::Int(_) => self.c(0),
         }
     }
-    /// Pop a value; a whole number comes back scaled by 100, as Num.
+    /// Pop a value; a whole number comes back as Num.
     fn pop(&mut self) -> (ir::Value, StTy) {
         match self.pop_raw() {
-            (v, StTy::Int(_)) => (self.imul(v, self.c(100)), StTy::Num),
+            (v, StTy::Int(_)) => (v, StTy::Num),
             other => other,
         }
     }
@@ -593,11 +608,11 @@ impl<'a> Cx<'a> {
         let (var, ty) = self.stack.pop().expect("stack underflow");
         (self.fb.borrow_mut().use_var(var), ty)
     }
-    /// Pop a number's integer part (a subscript, a slice's start or length).
+    /// Pop a whole number (a subscript, a slice's start or length): the
+    /// code generator pushes those with no decimal places.
     fn pop_int(&mut self) -> ir::Value {
         match self.pop_raw() {
-            (v, StTy::Int(_)) => v,
-            (v, _) => self.sdiv(v, self.c(100)),
+            (v, _) => v,
         }
     }
     /// What `op` of the two values on top of the stack gives when it can be
@@ -944,9 +959,7 @@ impl Nat {
                 let av = cx.sel(cx.icmp(IntCC::SignedLessThan, val, cx.c(0)),
                                 cx.isub(cx.c(0), val), val);
                 // D = (|val| / 10^max(2-dec,0)) % 10^nd — truncated to field
-                let e = cx.sel(cx.icmp(IntCC::SignedLessThan,
-                                       cx.isub(cx.c(2), dec), cx.c(0)),
-                               cx.c(0), cx.isub(cx.c(2), dec));
+                let e = cx.c(0); let _ = dec; // a value is at the field's decimal places
                 let d0 = cx.srem(cx.sdiv(av, cx.ld(cx.iadd(cx.sym("pow10"),
                                        cx.imul(e, cx.c(8))), 0)),
                                  cx.ld(cx.iadd(cx.sym("pow10"), cx.imul(ndc, cx.c(8))), 0));
@@ -981,9 +994,7 @@ impl Nat {
                                     cx.c(18), nd));
                 let av = cx.sel(cx.icmp(IntCC::SignedLessThan, val, cx.c(0)),
                                 cx.isub(cx.c(0), val), val);
-                let e = cx.sel(cx.icmp(IntCC::SignedLessThan,
-                                       cx.isub(cx.c(2), dec), cx.c(0)),
-                               cx.c(0), cx.isub(cx.c(2), dec));
+                let e = cx.c(0); let _ = dec; // a value is at the field's decimal places
                 let d0 = cx.srem(cx.sdiv(av, cx.ld(cx.iadd(cx.sym("pow10"),
                                        cx.imul(e, cx.c(8))), 0)),
                                  cx.ld(cx.iadd(cx.sym("pow10"), cx.imul(ndc, cx.c(8))), 0));
@@ -1036,10 +1047,7 @@ impl Nat {
                 let ndc = cx.sel(cx.icmp(IntCC::SignedLessThan, nd, cx.c(0)), cx.c(0),
                              cx.sel(cx.icmp(IntCC::SignedGreaterThan, nd, cx.c(18)),
                                     cx.c(18), nd));
-                // scale = 10^max(2-dec, 0)
-                let e = cx.sel(cx.icmp(IntCC::SignedLessThan,
-                                       cx.isub(cx.c(2), dec), cx.c(0)),
-                               cx.c(0), cx.isub(cx.c(2), dec));
+                let e = cx.c(0); let _ = dec; // a value is at the field's decimal places
                 let scale = cx.ld(cx.iadd(cx.sym("pow10"), cx.imul(e, cx.c(8))), 0);
                 let zd = cx.var(); let zneg = cx.var(); let zbad = cx.var();
                 cx.dvar(zd, cx.c(0)); cx.dvar(zneg, cx.c(0)); cx.dvar(zbad, cx.c(0));
@@ -1079,9 +1087,7 @@ impl Nat {
                 let ndc = cx.sel(cx.icmp(IntCC::SignedLessThan, nd, cx.c(0)), cx.c(0),
                              cx.sel(cx.icmp(IntCC::SignedGreaterThan, nd, cx.c(18)),
                                     cx.c(18), nd));
-                let e = cx.sel(cx.icmp(IntCC::SignedLessThan,
-                                       cx.isub(cx.c(2), dec), cx.c(0)),
-                               cx.c(0), cx.isub(cx.c(2), dec));
+                let e = cx.c(0); let _ = dec; // a value is at the field's decimal places
                 let scale = cx.ld(cx.iadd(cx.sym("pow10"), cx.imul(e, cx.c(8))), 0);
                 let bsn = cx.sdiv(cx.iadd(ndc, cx.c(2)), cx.c(2));
                 let stream = cx.imul(bsn, cx.c(2));
@@ -1326,16 +1332,13 @@ impl Nat {
                 cx.dvar(p, cx.c(0)); cx.dvar(t, cx.c(0));
                 let neg = cx.icmp(IntCC::SignedLessThan, v, cx.c(0));
                 let a = cx.sel(neg, cx.isub(cx.c(0), v), v);
-                let ip = cx.sdiv(a, cx.c(100));
-                let fp = cx.srem(a, cx.c(100));
-                // the two scaled fraction digits, widened or cut to the
-                // field's `dec` places: fp / 10^(2-dec) or fp * 10^(dec-2)
-                let le2 = cx.icmp(IntCC::SignedLessThanOrEqual, dec, cx.c(2));
-                let i_dn = cx.sel(le2, cx.isub(cx.c(2), dec), cx.c(0));
-                let i_up = cx.sel(le2, cx.c(0), cx.isub(dec, cx.c(2)));
-                let p_dn = cx.ld(cx.iadd(cx.sym("pow10"), cx.imul(i_dn, cx.c(8))), 0);
-                let p_up = cx.ld(cx.iadd(cx.sym("pow10"), cx.imul(i_up, cx.c(8))), 0);
-                let fp = cx.imul(cx.sdiv(fp, p_dn), p_up);
+                // n is at the field's `dec` places
+                let dec = cx.sel(cx.icmp(IntCC::SignedLessThan, dec, cx.c(0)), cx.c(0),
+                             cx.sel(cx.icmp(IntCC::SignedGreaterThan, dec, cx.c(18)),
+                                    cx.c(18), dec));
+                let pw = cx.ld(cx.iadd(cx.sym("pow10"), cx.imul(dec, cx.c(8))), 0);
+                let ip = cx.sdiv(a, pw);
+                let fp = cx.srem(a, pw);
                 cx.dvar(av, ip);
                 let putneg = cx.blk(); let putip = cx.blk();
                 cx.brif(neg, putneg, putip);
@@ -1424,9 +1427,14 @@ impl Nat {
 
         // rt_parse_num(ptr, len) -> i64
         let sig = self.sig_of("rt_parse_num");
-        self.build_fn("rt_parse_num", Linkage::Local, &sig, &[], &[],
+        self.build_fn("rt_parse_num", Linkage::Local, &sig, &["pow10"], &[],
             &|cx: &mut Cx| {
                 let p = cx.param(0); let n = cx.param(1);
+                // the decimal places to read the number at, 0..=18
+                let dec = cx.param(2);
+                let dec = cx.sel(cx.icmp(IntCC::SignedLessThan, dec, cx.c(0)), cx.c(0),
+                             cx.sel(cx.icmp(IntCC::SignedGreaterThan, dec, cx.c(18)),
+                                    cx.c(18), dec));
                 let i = cx.var(); let negv = cx.var();
                 let ipv = cx.var(); let fpv = cx.var(); let cnt = cx.var();
                 cx.dvar(i, cx.c(0)); cx.dvar(negv, cx.c(0));
@@ -1485,7 +1493,7 @@ impl Nat {
                 cx.br(fl);
                 cx.at(fl);
                 let cv = cx.uvar(cnt);
-                let notlt2 = cx.icmp(IntCC::SignedGreaterThanOrEqual, cv, cx.c(2));
+                let notlt2 = cx.icmp(IntCC::SignedGreaterThanOrEqual, cv, dec);
                 cx.brif(notlt2, flp, inbchk);
                 cx.at(inbchk);
                 let iv = cx.uvar(i);
@@ -1506,7 +1514,7 @@ impl Nat {
                 cx.br(fl);
                 cx.at(flp);
                 let cv = cx.uvar(cnt);
-                cx.brif(cx.icmp(IntCC::SignedLessThan, cv, cx.c(2)), flp2, finish);
+                cx.brif(cx.icmp(IntCC::SignedLessThan, cv, dec), flp2, finish);
                 cx.at(flp2);
                 let fp0 = cx.uvar(fpv);
                 cx.dvar(fpv, cx.imul(fp0, cx.c(10)));
@@ -1534,7 +1542,8 @@ impl Nat {
                 cx.br(tdone);
                 cx.at(tdone);
                 let ip0 = cx.uvar(ipv); let fp0 = cx.uvar(fpv);
-                let val = cx.iadd(cx.imul(ip0, cx.c(100)), fp0);
+                let pw = cx.ld(cx.iadd(cx.sym("pow10"), cx.imul(dec, cx.c(8))), 0);
+                let val = cx.iadd(cx.imul(ip0, pw), fp0);
                 let nv = cx.uvar(negv);
                 let r = cx.sel(cx.icmp(IntCC::Equal, nv, cx.c(1)), cx.isub(cx.c(0), val), val);
                 cx.retn(r);
@@ -2317,7 +2326,7 @@ impl Nat {
                         cx.at(endblk);
                         if let Some(t) = tally {
                             let cv = cx.uvar(cntv);
-                            let x = fit_num(cx, cx.imul(cv, cx.c(100)), vars[t].int, vars[t].dec);
+                            let x = fit_num(cx, cx.imul(cv, cx.c(crate::ast::pow10(vars[t].dec.max(0)))), vars[t].int, vars[t].dec);
                             st_var(cx, &vars, t, x);
                         }
                         cx.ret();
@@ -2401,7 +2410,7 @@ impl Nat {
                             }
                         }
                         let cv = cx.uvar(cntv);
-                        let x = fit_num(cx, cx.imul(cv, cx.c(100)), vars[tally].int, vars[tally].dec);
+                        let x = fit_num(cx, cx.imul(cv, cx.c(crate::ast::pow10(vars[tally].dec.max(0)))), vars[tally].int, vars[tally].dec);
                         st_var(cx, &vars, tally, x);
                         cx.ret();
                     })?;
@@ -2688,15 +2697,21 @@ impl Nat {
                     cx.fb.borrow_mut().set_srcloc(ir::SourceLoc::new(i as u32 + 1));
                     let next = tgt[i + 1];
                     match ins {
-                        Ins::PushNum(v) => {
-                            if v % 100 == 0 {
-                                let x = cx.c(*v / 100);
-                                let max = (v / 100).saturating_abs();
-                                cx.push_int(x, Whole { max, kept: false });
+                        Ins::Scale(k) => {
+                            let (v, _) = cx.pop();
+                            let r = if *k >= 0 {
+                                cx.imul(v, cx.c(crate::ast::pow10((*k).min(18))))
+                            } else if -*k > 18 {
+                                cx.c(0)
                             } else {
-                                let x = cx.c(*v);
-                                cx.push_num(x);
-                            }
+                                cx.sdiv(v, cx.c(crate::ast::pow10(-*k)))
+                            };
+                            cx.push_num(r);
+                            cx.br(next);
+                        }
+                        Ins::PushNum(v) => {
+                            let x = cx.c(*v);
+                            cx.push_int(x, Whole { max: v.saturating_abs(), kept: false });
                             cx.br(next);
                         }
                         Ins::PushStr(k) => {
@@ -2736,7 +2751,7 @@ impl Nat {
                             let bound = if *dep == usize::MAX {
                                 cx.c(*count as i64)
                             } else {
-                                cx.sdiv(ld_var(&cx, &vars, *dep), cx.c(100))
+                                whole_of(&cx, &vars, *dep)
                             };
                             let hi = cx.icmp(IntCC::SignedGreaterThan, sub, bound);
                             let bad = cx.bor(lo, hi);
@@ -2788,7 +2803,7 @@ impl Nat {
                                 Ins::Add => { let r = cx.iadd(a, b); cx.push_num(r); }
                                 Ins::Sub => { let r = cx.isub(a, b); cx.push_num(r); }
                                 Ins::Mul => {
-                                    let r = cx.sdiv(cx.imul(a, b), cx.c(100));
+                                    let r = cx.imul(a, b);
                                     cx.push_num(r);
                                 }
                                 _ => {
@@ -2807,7 +2822,7 @@ impl Nat {
                                           cx.c(comp.lines.get(i).copied().unwrap_or(0) as i64)]);
                                     cx.retn(cx.c(1)); // never returns (ExitProcess)
                                     cx.at(db);
-                                    let q = cx.sdiv(cx.imul(a, cx.c(100)), b);
+                                    let q = cx.sdiv(a, b);
                                     cx.push_num(q);
                                     cx.br(next);
                                 }
@@ -2817,13 +2832,9 @@ impl Nat {
                         Ins::Cmp(op) => {
                             let (b, tb) = cx.pop_raw();
                             let (a, ta) = cx.pop_raw();
-                            // a whole number against a scaled one: scale it
-                            let (a, ta, b, tb) = match (ta, tb) {
-                                (StTy::Int(_), StTy::Int(_)) => (a, StTy::Num, b, StTy::Num),
-                                (StTy::Int(_), _) => (cx.imul(a, cx.c(100)), StTy::Num, b, tb),
-                                (_, StTy::Int(_)) => (a, ta, cx.imul(b, cx.c(100)), StTy::Num),
-                                _ => (a, ta, b, tb),
-                            };
+                            // numbers come at one scale: a whole number is a number
+                            let num = |t: StTy| match t { StTy::Int(_) => StTy::Num, o => o };
+                            let (ta, tb) = (num(ta), num(tb));
                             let flag = match (ta, tb) {
                                 (StTy::Num, StTy::Num) => {
                                     let cc = match op {
@@ -2919,9 +2930,9 @@ impl Nat {
                             let (_, ty) = cx.pop();
                             match ty {
                                 StTy::Str(_) | StTy::Dyn(_) => {
-                                    // LENGTH is a numeric result: scale ×100
+                                    // LENGTH is a whole number
                                     let n = cx.str_len(ty);
-                                    cx.push_num(cx.imul(n, cx.c(100)));
+                                    cx.push_num(n);
                                     cx.br(next);
                                 }
                                 StTy::Num | StTy::Int(_) => {
@@ -2941,7 +2952,7 @@ impl Nat {
                                 StTy::Str(_) | StTy::Dyn(_) => {
                                     let n = cx.str_len(ty);
                                     let l = cx.call("rt_trim_len", &[v, n]).unwrap();
-                                    cx.push_num(cx.imul(l, cx.c(100)));
+                                    cx.push_num(l);
                                     cx.br(next);
                                 }
                                 StTy::Num | StTy::Int(_) => {
@@ -2972,7 +2983,7 @@ impl Nat {
                                 StTy::Str(_) | StTy::Dyn(_) => {
                                     let n = cx.str_len(ty);
                                     let x = cx.call("rt_parse_num",
-                                        &[v, n]).unwrap();
+                                        &[v, n, cx.c(crate::bytecode::NUMVAL_PLACES as i64)]).unwrap();
                                     cx.push_num(x);
                                     cx.br(next);
                                 }
@@ -2986,8 +2997,8 @@ impl Nat {
                             let (a, ty) = cx.pop();
                             match ty {
                                 StTy::Num | StTy::Int(_) => {
-                                    let q = cx.imul(cx.sdiv(a, cx.c(100)), cx.c(100));
-                                    cx.push_num(q);
+                                    // (the code generator no longer emits it: Scale)
+                                    cx.push_num(a);
                                     cx.br(next);
                                 }
                                 StTy::Str(_) | StTy::Dyn(_) => {
@@ -3102,13 +3113,12 @@ impl Nat {
                             cx.br(next);
                         }
                         Ins::DisplayVarS(base, count, dep) => {
-                            let (sv, _) = cx.pop();
-                            let sub = cx.sdiv(sv, cx.c(100));
+                            let sub = cx.pop_int();
                             let lo = cx.icmp(IntCC::SignedLessThan, sub, cx.c(1));
                             let bound = if *dep == usize::MAX {
                                    cx.c(*count as i64)
                                } else {
-                                   cx.sdiv(ld_var(&cx, &vars, *dep), cx.c(100))
+                                   whole_of(&cx, &vars, *dep)
                                };
                                let hi = cx.icmp(IntCC::SignedGreaterThan, sub, bound);
                             let bad = cx.bor(lo, hi);
@@ -3145,7 +3155,7 @@ impl Nat {
                             cx.br(next);
                         }
                         Ins::DisplayNum(v) => {
-                            cx.call("rt_print_scaled", &[cx.c(*v)]);
+                            cx.call("rt_print_int", &[cx.c(*v)]);
                             cx.br(next);
                         }
                         Ins::Newline => {
@@ -3160,7 +3170,7 @@ impl Nat {
                             // so compares and moves of it can be inlined
                             let klen = match comp.ins.get(i.wrapping_sub(1)) {
                                 Some(Ins::PushNum(k)) if *len && i > 0 && !forced[i]
-                                    && *k > 0 && k % 100 == 0 => Some((k / 100) as usize),
+                                    && *k > 0 => Some(*k as usize),
                                 _ => None,
                             };
                             let (a, n) = refmod_at(cx, &vars, &strs, *base, *count, *dep,
@@ -3445,7 +3455,7 @@ impl Nat {
                 cx.call("rt_flush", &[]);
                 // exit status: RETURN-CODE (the entry point's return value)
                 let rc = match comp.return_code {
-                    Some(r) => cx.sdiv(ld_var(&cx, &vars, r), cx.c(100)),
+                    Some(r) => whole_of(&cx, &vars, r),
                     None => cx.c(0),
                 };
                 cx.retn(rc);

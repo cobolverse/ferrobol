@@ -6,16 +6,24 @@ use crate::ast::*;
 
 #[derive(Debug, Clone)]
 pub enum Ins {
-    PushNum(i64),      // scaled by 100
+    /// Push a number: an integer whose scale (decimal places) the code
+    /// generator knows. Every number on the value stack is such an
+    /// integer; a field loads as its digits, at its own decimal places.
+    PushNum(i64),
     PushStr(usize),    // string constant pool index
     LoadVar(usize),
     StoreVar(usize),
     LoadVarS(usize, usize, usize),  // (base var id, count): subscripted load, 1-based
     StoreVarS(usize, usize, usize), // (base var id, count): subscripted store
+    /// Integer arithmetic. Div truncates toward zero (the code generator
+    /// scales the dividend up first, for the quotient's decimal places).
     Add,
     Sub,
     Mul,
     Div,
+    /// Scale the top number by 10^k: multiply for k > 0, divide (toward
+    /// zero) for k < 0.
+    Scale(i32),
     Cmp(CmpOp),        // pop two, push Num(1)/Num(0)
     Jmp(usize),
     JmpT(usize),       // jump if popped != 0
@@ -352,7 +360,110 @@ struct CG {
     done_thru: Vec<Vec<(usize, String)>>,
 }
 
+/// A numeric literal as DISPLAY shows it: its digits, a point before its
+/// decimal places, a leading `-` when negative.
+fn dec_text(d: Dec) -> String {
+    let a = d.m.unsigned_abs().to_string();
+    let s = d.s.max(0) as usize;
+    let a = if a.len() <= s { format!("{}{}", "0".repeat(s + 1 - a.len()), a) } else { a };
+    let (ip, fp) = a.split_at(a.len() - s);
+    let sign = if d.m < 0 { "-" } else { "" };
+    if s == 0 { format!("{}{}", sign, ip) } else { format!("{}{}.{}", sign, ip, fp) }
+}
+
+/// The digits a number on the value stack can have, at most.
+pub const MAX_DIGITS: i32 = 18;
+/// Decimal places FUNCTION NUMVAL gives (`Ins::Numval`).
+pub const NUMVAL_PLACES: i32 = 6;
+
+/// What the code generator knows of a number it pushes: its integer
+/// digits (at most) and its decimal places (exactly).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NT {
+    pub i: i32,
+    pub s: i32,
+}
+
+impl NT {
+    const WHOLE: NT = NT { i: MAX_DIGITS, s: 0 };
+    fn of(d: &VarDecl) -> NT {
+        NT { i: d.int_digits.clamp(0, MAX_DIGITS), s: d.dec_digits.max(0) }
+    }
+    fn lit(d: Dec) -> NT {
+        NT { i: d.int_digits(), s: d.s }
+    }
+}
+
 impl CG {
+    /// Bring the number on top of the stack from scale `from` to `to`.
+    fn rescale(&mut self, from: i32, to: i32) {
+        if from != to {
+            self.emit(Ins::Scale(to - from));
+        }
+    }
+
+    fn push_dec(&mut self, d: Dec) -> NT {
+        self.emit(Ins::PushNum(d.m));
+        NT::lit(d)
+    }
+
+    /// The type `gen_expr(e)` gives, without generating anything.
+    fn expr_nt(&self, e: &Expr) -> Result<NT, String> {
+        Ok(match e {
+            Expr::Num(d) => NT::lit(*d),
+            Expr::Var(v) | Expr::Subscript { name: v, .. } => {
+                let d = &self.var_decls[self.var_id(v)?];
+                if d.alnum { NT::WHOLE } else { NT::of(d) }
+            }
+            Expr::Bin { op, lhs, rhs } => {
+                let (a, b) = (self.expr_nt(lhs)?, self.expr_nt(rhs)?);
+                bin_nt(*op, a, b).0
+            }
+            Expr::Call { name, args } => match name.as_str() {
+                "NUMVAL" => NT { i: MAX_DIGITS - NUMVAL_PLACES, s: NUMVAL_PLACES },
+                "LENGTH" | "STORED-CHAR-LENGTH" => NT { i: 9, s: 0 },
+                "INTEGER" | "INTEGER-PART" => {
+                    let a = self.expr_nt(args.first().ok_or("function needs an argument")?)?;
+                    NT { i: a.i, s: 0 }
+                }
+                "ABS" | "MAX" | "MIN" => {
+                    let mut t = NT { i: 0, s: 0 };
+                    for a in args {
+                        let x = self.expr_nt(a)?;
+                        t = NT { i: t.i.max(x.i), s: t.s.max(x.s) };
+                    }
+                    t
+                }
+                // REM, MOD, SUM, MEAN are generated as expressions
+                _ => self.expr_nt(&fn_expr(name, args)?)?,
+            },
+        })
+    }
+
+    /// Generate `e` at scale `s` (truncated, or zero-extended).
+    fn gen_expr_at(&mut self, e: &Expr, s: i32) -> Result<(), String> {
+        let t = self.gen_expr(e)?;
+        self.rescale(t.s, s);
+        Ok(())
+    }
+
+    /// Generate `e` as a whole number (a subscript, a count, a length).
+    fn gen_int(&mut self, e: &Expr) -> Result<(), String> {
+        self.gen_expr_at(e, 0)
+    }
+
+    /// The type `push_item(it)` gives; None for text.
+    fn item_nt(&self, it: &Item) -> Option<NT> {
+        match it {
+            Item::Num(d) => Some(NT::lit(*d)),
+            Item::Var(v) | Item::Sub(v, _) => {
+                let d = &self.var_decls[*self.var_index.get(v.as_str())?];
+                (!d.alnum).then(|| NT::of(d))
+            }
+            Item::Str(_) | Item::Hex(_) | Item::RefMod(_) => None,
+        }
+    }
+
     fn emit(&mut self, i: Ins) {
         self.ins.push(i);
         self.lines.push(self.cur_line);
@@ -394,7 +505,7 @@ impl CG {
             .cloned()
             .ok_or_else(|| format!("'{}' is not an OCCURS table", name))?;
         if indexes.len() == 1 {
-            self.gen_expr(&indexes[0])?;
+            self.gen_int(&indexes[0])?;
             return Ok((base, count, dep));
         }
         if dims.len() != indexes.len() {
@@ -408,34 +519,34 @@ impl CG {
         // per-dimension bounds checks: each subscript must be 1..=dim
         let mut patch: Vec<usize> = Vec::new();
         for j in 0..indexes.len() {
-            self.gen_expr(&indexes[j])?;
-            self.emit(Ins::PushNum(100));
+            self.gen_int(&indexes[j])?;
+            self.emit(Ins::PushNum(1));
             self.emit(Ins::Sub); // idx - 1
             self.emit(Ins::PushNum(0));
             self.emit(Ins::Cmp(CmpOp::Lt));
             self.emit(Ins::JmpT(0));
             patch.push(self.here() - 1);
-            self.gen_expr(&indexes[j])?;
-            self.emit(Ins::PushNum(dims[j] as i64 * 100));
+            self.gen_int(&indexes[j])?;
+            self.emit(Ins::PushNum(dims[j] as i64));
             self.emit(Ins::Cmp(CmpOp::Gt));
             self.emit(Ins::JmpT(0));
             patch.push(self.here() - 1);
         }
-        // composite flat index (scaled arithmetic)
+        // composite flat index
         for j in 0..indexes.len() {
             let stride: i64 = dims[j + 1..].iter().map(|d| *d as i64).product();
-            self.gen_expr(&indexes[j])?;
-            self.emit(Ins::PushNum(100));
+            self.gen_int(&indexes[j])?;
+            self.emit(Ins::PushNum(1));
             self.emit(Ins::Sub);
             if stride != 1 {
-                self.emit(Ins::PushNum(stride * 100));
+                self.emit(Ins::PushNum(stride));
                 self.emit(Ins::Mul);
             }
             if j > 0 {
                 self.emit(Ins::Add);
             }
         }
-        self.emit(Ins::PushNum(100));
+        self.emit(Ins::PushNum(1));
         self.emit(Ins::Add);
         let jmp = self.here();
         self.emit(Ins::Jmp(0));
@@ -458,15 +569,15 @@ impl CG {
 
     /// Seed for ADD/SUBTRACT chains: the TO/FROM variable, or zero for
     /// the bare GIVING form (`ADD a b GIVING c` => c = a + b).
-    fn gen_arith_seed(&mut self, base: &Option<String>) -> Result<(), String> {
-        match base {
+    fn gen_arith_seed(&mut self, base: &Option<String>) -> Result<NT, String> {
+        Ok(match base {
             Some(b) => {
                 let bd = self.var_id(b)?;
                 self.emit(Ins::LoadVar(bd));
+                NT::of(&self.var_decls[bd])
             }
-            None => self.emit(Ins::PushNum(0)),
-        }
-        Ok(())
+            None => self.push_dec(Dec::ZERO),
+        })
     }
 
     /// An unsigned DISPLAY numeric item, plain and whole: its bytes are
@@ -482,7 +593,7 @@ impl CG {
 
     /// Push a numeric item's digits, as text.
     fn push_digits(&mut self, id: usize) {
-        self.emit(Ins::PushNum(100));
+        self.emit(Ins::PushNum(1));
         self.emit(Ins::LoadRef { base: id, count: 1, dep: usize::MAX, sub: false, len: false });
     }
 
@@ -496,10 +607,12 @@ impl CG {
         }
     }
 
-    fn push_item(&mut self, it: &Item) -> Result<(), String> {
+    /// Push an operand: a number (of the type returned) or text (None).
+    fn push_item(&mut self, it: &Item) -> Result<Option<NT>, String> {
         match it {
-            // Item::Num is already scaled by 100
-            Item::Num(n) => self.emit(Ins::PushNum(*n)),
+            Item::Num(n) => {
+                self.push_dec(*n);
+            }
             Item::Str(s) => {
                 let idx = self.strs.len();
                 self.strs.push(s.clone());
@@ -523,6 +636,14 @@ impl CG {
                 self.emit(Ins::LoadRef { base, count, dep, sub, len });
             }
         }
+        Ok(self.item_nt(it))
+    }
+
+    /// Push an operand; a number at scale `s`.
+    fn push_item_at(&mut self, it: &Item, s: i32) -> Result<(), String> {
+        if let Some(t) = self.push_item(it)? {
+            self.rescale(t.s, s);
+        }
         Ok(())
     }
 
@@ -542,7 +663,7 @@ impl CG {
         let mut refs = 0u64;
         for (k, a) in cargs.iter().enumerate() {
             match a {
-                CArg::Value(e) => self.gen_expr(e)?,
+                CArg::Value(e) => self.gen_int(e)?,
                 CArg::Ref { name: n, subs, refmod } => {
                     refs |= 1 << k;
                     match refmod {
@@ -579,7 +700,7 @@ impl CG {
         let idx = self.strs.len();
         self.strs.push(name.to_string());
         self.emit(Ins::CCall { name: idx, nargs: cargs.len(), refs, wide });
-        self.emit_store(dst, false)?;
+        self.emit_store(dst, false, Some(NT::WHOLE))?;
         Ok(())
     }
 
@@ -597,141 +718,94 @@ impl CG {
             }
             None => (self.var_id(name)?, 1, usize::MAX, false),
         };
-        self.gen_expr(start)?;
+        self.gen_int(start)?;
         if let Some(l) = len {
-            self.gen_expr(l)?;
+            self.gen_int(l)?;
         }
         Ok((base, count, dep, sub, len.is_some()))
     }
 
-    fn gen_expr(&mut self, e: &Expr) -> Result<(), String> {
+    /// Generate `e`: push its value, as an integer of the type returned.
+    fn gen_expr(&mut self, e: &Expr) -> Result<NT, String> {
         match e {
-            // Expr::Num is already scaled by 100
-            Expr::Num(n) => {
-                self.emit(Ins::PushNum(*n));
-            }
+            Expr::Num(n) => Ok(self.push_dec(*n)),
             Expr::Subscript { name, indexes } => {
                 let (base, count, dep) = self.gen_subscript(name, indexes)?;
                 self.emit(Ins::LoadVarS(base, count, dep));
+                self.expr_nt(e)
             }
             Expr::Var(v) => {
                 let id = self.var_id(v)?;
                 self.emit(Ins::LoadVar(id));
+                self.expr_nt(e)
             }
             Expr::Call { name, args } => {
+                let one = |args: &[Expr]| -> Result<Expr, String> {
+                    match args {
+                        [a] => Ok(a.clone()),
+                        _ => Err(format!("{} takes exactly 1 argument", name)),
+                    }
+                };
                 match name.as_str() {
                     "NUMVAL" => {
-                        if args.len() != 1 {
-                            return Err("NUMVAL takes exactly 1 argument".into());
-                        }
-                        self.gen_expr(&args[0])?;
+                        self.gen_expr(&one(args)?)?;
                         self.emit(Ins::Numval);
                     }
+                    "INTEGER-PART" => {
+                        let t = self.gen_expr(&one(args)?)?;
+                        self.rescale(t.s, 0);
+                    }
                     "INTEGER" => {
-                        // the greatest integer not above x: INTEGER-PART(x),
-                        // less 1 when x is below that (negative with a
-                        // fraction)
-                        if args.len() != 1 {
-                            return Err("INTEGER takes exactly 1 argument".into());
-                        }
-                        let x = &args[0];
-                        self.gen_expr(x)?;
-                        self.emit(Ins::FnInt);
-                        self.gen_expr(x)?;
-                        self.gen_expr(x)?;
-                        self.emit(Ins::FnInt);
+                        // the greatest integer not above x: q = INTEGER-PART(x),
+                        // less 1 when x is below q (negative with a fraction)
+                        let x = one(args)?;
+                        let t = self.gen_expr(&x)?;
+                        self.rescale(t.s, 0);
+                        self.gen_expr(&x)?;
+                        self.gen_expr(&x)?;
+                        self.rescale(t.s, 0);
+                        self.rescale(0, t.s);
                         self.emit(Ins::Cmp(CmpOp::Lt));
-                        // the comparison's 1 or 0, as a whole 1 or 0
-                        self.emit(Ins::PushNum(10000));
-                        self.emit(Ins::Mul);
                         self.emit(Ins::Sub);
                     }
-                    "LENGTH" | "INTEGER-PART" | "STORED-CHAR-LENGTH" => {
-                        if args.len() != 1 {
-                            return Err(format!("{} takes exactly 1 argument", name));
-                        }
-                        self.gen_expr(&args[0])?;
+                    "LENGTH" | "STORED-CHAR-LENGTH" => {
+                        let a = one(args)?;
+                        self.gen_expr(&a)?;
                         // LENGTH of a FUNCTION TRIM result is its length
                         // without the padding of its hidden item
-                        let trimmed = matches!(&args[0], Expr::Var(v)
+                        let trimmed = matches!(&a, Expr::Var(v)
                             if self.var_index.get(v).is_some_and(|&i| self.var_decls[i].rtrim));
-                        self.emit(match name.as_str() {
-                            "INTEGER-PART" => Ins::FnInt,
-                            "LENGTH" if !trimmed => Ins::FnLen,
-                            _ => Ins::FnTrimLen,
-                        });
-                    }
-                    "REM" | "MOD" => {
-                        if args.len() != 2 {
-                            return Err(format!("{} takes exactly 2 arguments", name));
-                        }
-                        // REM(a, b) = a - b * INTEGER-PART(a / b): `/` keeps
-                        // two decimals and FnInt truncates toward zero, so
-                        // the quotient's whole part is exact.
-                        let rem = |a: Expr, b: Expr| Expr::Bin {
-                            op: '-',
-                            lhs: Box::new(a.clone()),
-                            rhs: Box::new(Expr::Bin {
-                                op: '*',
-                                lhs: Box::new(b.clone()),
-                                rhs: Box::new(Expr::Call {
-                                    name: "INTEGER-PART".into(),
-                                    args: vec![Expr::Bin {
-                                        op: '/',
-                                        lhs: Box::new(a),
-                                        rhs: Box::new(b),
-                                    }],
-                                }),
-                            }),
-                        };
-                        let (a, b) = (args[0].clone(), args[1].clone());
-                        let e = if name == "REM" {
-                            rem(a, b)
-                        } else {
-                            // MOD takes the divisor's sign: REM(REM(a,b) + b, b)
-                            let r = rem(a, b.clone());
-                            rem(Expr::Bin { op: '+', lhs: Box::new(r), rhs: Box::new(b.clone()) }, b)
-                        };
-                        self.gen_expr(&e)?;
+                        self.emit(if name == "LENGTH" && !trimmed { Ins::FnLen } else { Ins::FnTrimLen });
                     }
                     "ABS" => {
-                        if args.len() != 1 {
-                            return Err("ABS takes exactly 1 argument".into());
-                        }
                         // ABS(x) = MAX(x, 0 - x)
-                        self.gen_expr(&args[0])?;
-                        self.gen_expr(&Expr::Bin {
-                            op: '-',
-                            lhs: Box::new(Expr::Num(0)),
-                            rhs: Box::new(args[0].clone()),
-                        })?;
+                        let x = one(args)?;
+                        let neg = Expr::Bin { op: '-', lhs: Box::new(Expr::Num(Dec::ZERO)), rhs: Box::new(x.clone()) };
+                        let t = self.expr_nt(e)?;
+                        self.gen_expr_at(&x, t.s)?;
+                        self.gen_expr_at(&neg, t.s)?;
                         self.emit(Ins::FnMax);
                     }
-                    "SUM" | "MEAN" | "MAX" | "MIN" => {
+                    "MAX" | "MIN" => {
                         if args.len() < 2 {
                             return Err(format!("{} takes at least 2 arguments", name));
                         }
-                        self.gen_expr(&args[0])?;
+                        let t = self.expr_nt(e)?;
+                        self.gen_expr_at(&args[0], t.s)?;
                         for a in &args[1..] {
-                            self.gen_expr(a)?;
-                            match name.as_str() {
-                                "MAX" => self.emit(Ins::FnMax),
-                                "MIN" => self.emit(Ins::FnMin),
-                                _ => self.emit(Ins::Add),
-                            }
-                        }
-                        if name == "MEAN" {
-                            // (sum * 100) / (n * 100) = sum / n, scaled
-                            self.emit(Ins::PushNum((args.len() as i64) * 100));
-                            self.emit(Ins::Div);
+                            self.gen_expr_at(a, t.s)?;
+                            self.emit(if name == "MAX" { Ins::FnMax } else { Ins::FnMin });
                         }
                     }
-                    _ => return Err(format!("unknown function '{}'", name)),
+                    _ => return self.gen_expr(&fn_expr(name, args)?),
                 }
+                self.expr_nt(e)
             }
             Expr::Bin { op, lhs, rhs } => {
-                self.gen_expr(lhs)?;
-                self.gen_expr(rhs)?;
+                let (a, b) = (self.expr_nt(lhs)?, self.expr_nt(rhs)?);
+                let (t, sa, sb) = bin_nt(*op, a, b);
+                self.gen_expr_at(lhs, sa)?;
+                self.gen_expr_at(rhs, sb)?;
                 match op {
                     '+' => self.emit(Ins::Add),
                     '-' => self.emit(Ins::Sub),
@@ -739,26 +813,32 @@ impl CG {
                     '/' => self.emit(Ins::Div),
                     _ => return Err(format!("bad operator {}", op)),
                 };
+                Ok(t)
             }
         }
-        Ok(())
     }
 
     fn gen_cond(&mut self, c: &Cond) -> Result<(), String> {
         match c {
             Cond::Cmp { lhs, op, rhs } => {
-                // a number compared with text compares as its digits
+                // numbers compare at one scale; a number compared with
+                // text compares as its digits
+                let s = match (self.item_nt(lhs), self.item_nt(rhs)) {
+                    (Some(a), Some(b)) => a.s.max(b.s),
+                    _ => 0,
+                };
                 for (a, b) in [(lhs, rhs), (rhs, lhs)] {
                     match self.digits_item(a) {
                         Some(id) if self.is_text(b) => self.push_digits(id),
-                        _ => self.push_item(a)?,
+                        _ => self.push_item_at(a, s)?,
                     }
                 }
                 self.emit(Ins::Cmp(*op));
             }
             Cond::CmpExpr { lhs, op, rhs } => {
-                self.gen_expr(lhs)?;
-                self.gen_expr(rhs)?;
+                let s = self.expr_nt(lhs)?.s.max(self.expr_nt(rhs)?.s);
+                self.gen_expr_at(lhs, s)?;
+                self.gen_expr_at(rhs, s)?;
                 self.emit(Ins::Cmp(*op));
             }
             Cond::Test { item, not } => self.gen_test(item, *not)?,
@@ -798,7 +878,7 @@ impl CG {
                     .ok_or_else(|| format!("'{}' is not a condition name", name))?;
                 self.emit(Ins::Cond88(idx));
             }
-            Item::Num(n) => self.emit(Ins::PushNum(if *n != 0 { 1 } else { 0 })),
+            Item::Num(n) => self.emit(Ins::PushNum(if n.m != 0 { 1 } else { 0 })),
             Item::Str(s) => {
                 self.emit(Ins::PushNum(if !s.trim_end().is_empty() { 1 } else { 0 }))
             }
@@ -822,16 +902,32 @@ impl CG {
         Ok(())
     }
 
-    fn push_operand(&mut self, op: &Operand) -> Result<(), String> {
-        match op {
-            // Operand::Num is already scaled by 100
-            Operand::Num(n) => self.emit(Ins::PushNum(*n)),
+    fn operand_nt(&self, op: &Operand) -> Result<NT, String> {
+        Ok(match op {
+            Operand::Num(n) => NT::lit(*n),
+            Operand::Var(v) => NT::of(&self.var_decls[self.var_id(v)?]),
+        })
+    }
+
+    /// Push an arithmetic operand at scale `s`.
+    fn push_operand_at(&mut self, op: &Operand, s: i32) -> Result<(), String> {
+        let t = match op {
+            Operand::Num(n) => self.push_dec(*n),
             Operand::Var(v) => {
                 let id = self.var_id(v)?;
                 self.emit(Ins::LoadVar(id));
+                NT::of(&self.var_decls[id])
             }
-        }
+        };
+        self.rescale(t.s, s);
         Ok(())
+    }
+
+    fn operand_expr(op: &Operand) -> Expr {
+        match op {
+            Operand::Num(n) => Expr::Num(*n),
+            Operand::Var(v) => Expr::Var(v.clone()),
+        }
     }
 
     fn str_src(&mut self, it: &Item) -> Result<StrSrc, String> {
@@ -916,99 +1012,118 @@ impl CG {
     /// half away from zero) and keeps any REDEFINES partner slot in sync.
     /// Not applied to subscripted stores (REDEFINES on tables is rejected
     /// at compile time anyway).
-    fn emit_store(&mut self, d: usize, rounded: bool) -> Result<(), String> {
-        if rounded {
-            let dec = self.var_decls[d].dec_digits;
-            if (0..2).contains(&dec) {
-                let m = 10i64.pow((2 - dec) as u32);
-                self.emit(Ins::Round(m));
+    /// Store what is on top of the stack (of type `t`, None for text) in
+    /// `name`, subscripted or not.
+    fn store_to(&mut self, name: &str, sub: &Option<Vec<Expr>>, rounded: bool,
+                t: Option<NT>) -> Result<(), String> {
+        match sub {
+            Some(idxs) => {
+                let base = self.groups.get(name).map(|g| g.0)
+                    .ok_or_else(|| format!("'{}' is not an OCCURS table", name))?;
+                self.fit_to(base, rounded, t);
+                let (base, count, dep) = self.gen_subscript(name, idxs)?;
+                self.emit(Ins::StoreVarS(base, count, dep));
+                Ok(())
+            }
+            None => {
+                let d = self.var_id(name)?;
+                self.emit_store(d, rounded, t)
             }
         }
+    }
+
+    fn emit_store(&mut self, d: usize, rounded: bool, t: Option<NT>) -> Result<(), String> {
+        self.fit_to(d, rounded, t);
         self.emit(Ins::StoreVar(d));
         self.emit_alias(d);
         Ok(())
     }
 
-    /// `dst = src` rounded by `mode` to dst's decimal places. Values carry
-    /// two decimals, so only a dst with fewer has anything to round: the
-    /// value is scaled so that dst's last place is the units, its integer
-    /// part adjusted by the mode, and scaled back.
-    fn gen_round_store(&mut self, src: &str, dst: &str, mode: RoundMode) -> Result<(), String> {
-        let s = self.var_id(src)?;
-        let d = self.var_id(dst)?;
-        let dec = self.var_decls[d].dec_digits;
-        if dec >= 2 || mode == RoundMode::Truncation {
-            self.emit(Ins::LoadVar(s));
-            return self.emit_store(d, false);
+    /// Bring a number of type `t` on top of the stack to what slot `d`
+    /// stores: its decimal places (ROUNDED: half away from zero), or for an
+    /// alphanumeric item its integer part. Text (None) goes as it is.
+    fn fit_to(&mut self, d: usize, rounded: bool, t: Option<NT>) {
+        let Some(t) = t else { return };
+        let dd = &self.var_decls[d];
+        let dec = if dd.alnum { 0 } else { dd.dec_digits.max(0) };
+        if rounded && t.s > dec {
+            self.emit(Ins::Round(pow10(t.s - dec)));
         }
-        let f = 10i64.pow(dec.max(0) as u32); // 1 or 10
-        let mut td = VarDecl::hidden(format!("__rnd{}", self.var_decls.len()), 18);
-        td.dec_digits = 2;
+        self.rescale(t.s, dec);
+    }
+
+    /// `dst = e` rounded by `mode` to dst's decimal places: the value t, at
+    /// k more places than dst has, is q = t truncated to dst's places,
+    /// adjusted by one of dst's units the way the mode says.
+    fn gen_round_store(&mut self, e: &Expr, dst: &str, mode: RoundMode) -> Result<(), String> {
+        let d = self.var_id(dst)?;
+        let dec = self.var_decls[d].dec_digits.max(0);
+        let t = self.expr_nt(e)?;
+        if t.s <= dec || mode == RoundMode::Truncation {
+            let t = self.gen_expr(e)?;
+            return self.emit_store(d, false, Some(t));
+        }
+        let k = t.s - dec;
+        let mut td = VarDecl::hidden(format!("__rnd{}", self.var_decls.len()), t.i);
+        td.dec_digits = t.s;
         td.signed = true;
-        td.len = 20;
-        td.size = 20;
-        let t = self.add_hidden_var(td);
-        self.emit(Ins::LoadVar(s));
-        self.emit(Ins::PushNum(f * 100));
-        self.emit(Ins::Mul);
-        self.emit(Ins::StoreVar(t));
-        // 1.00 or 0 for a comparison of what `a` and `b` push
-        let b = |cg: &mut CG, a: &dyn Fn(&mut CG), op: CmpOp, bb: &dyn Fn(&mut CG)| {
+        td.len = t.i + t.s;
+        td.size = (t.i + t.s).max(1) as usize;
+        let tv = self.add_hidden_var(td);
+        let t = self.gen_expr(e)?;
+        self.emit(Ins::StoreVar(tv));
+        let half = 5 * pow10(k - 1);
+        // pushes: q (dst units); t; the fraction t - q (at t's scale)
+        let q = |cg: &mut CG| { cg.emit(Ins::LoadVar(tv)); cg.emit(Ins::Scale(-k)); };
+        let tt = |cg: &mut CG| cg.emit(Ins::LoadVar(tv));
+        let frac = |cg: &mut CG| { tt(cg); q(cg); cg.emit(Ins::Scale(k)); cg.emit(Ins::Sub); };
+        // a comparison's 1 or 0
+        let b = |cg: &mut CG, a: &dyn Fn(&mut CG), op: CmpOp, c: i64| {
             a(cg);
-            bb(cg);
+            cg.emit(Ins::PushNum(c));
             cg.emit(Ins::Cmp(op));
-            cg.emit(Ins::PushNum(10000));
-            cg.emit(Ins::Mul);
         };
-        let tv = |cg: &mut CG| cg.emit(Ins::LoadVar(t));
-        let ip = |cg: &mut CG| { cg.emit(Ins::LoadVar(t)); cg.emit(Ins::FnInt); };
-        // the fraction, t - INTEGER-PART(t), against a constant
-        let frac = |cg: &mut CG| { tv(cg); ip(cg); cg.emit(Ins::Sub); };
-        let k = |v: i64| move |cg: &mut CG| cg.emit(Ins::PushNum(v));
-        ip(self);
+        q(self);
         match mode {
             RoundMode::AwayFromZero => {
-                b(self, &tv, CmpOp::Gt, &ip); self.emit(Ins::Add);
-                b(self, &tv, CmpOp::Lt, &ip); self.emit(Ins::Sub);
+                b(self, &frac, CmpOp::Gt, 0); self.emit(Ins::Add);
+                b(self, &frac, CmpOp::Lt, 0); self.emit(Ins::Sub);
             }
             RoundMode::TowardGreater => {
-                b(self, &tv, CmpOp::Gt, &ip); self.emit(Ins::Add);
+                b(self, &frac, CmpOp::Gt, 0); self.emit(Ins::Add);
             }
             RoundMode::TowardLesser => {
-                b(self, &tv, CmpOp::Lt, &ip); self.emit(Ins::Sub);
+                b(self, &frac, CmpOp::Lt, 0); self.emit(Ins::Sub);
             }
             RoundMode::NearestAwayFromZero => {
-                b(self, &frac, CmpOp::Ge, &k(50)); self.emit(Ins::Add);
-                b(self, &frac, CmpOp::Le, &k(-50)); self.emit(Ins::Sub);
+                b(self, &frac, CmpOp::Ge, half); self.emit(Ins::Add);
+                b(self, &frac, CmpOp::Le, -half); self.emit(Ins::Sub);
             }
             RoundMode::NearestTowardZero | RoundMode::NearestEven => {
-                b(self, &frac, CmpOp::Gt, &k(50)); self.emit(Ins::Add);
-                b(self, &frac, CmpOp::Lt, &k(-50)); self.emit(Ins::Sub);
+                b(self, &frac, CmpOp::Gt, half); self.emit(Ins::Add);
+                b(self, &frac, CmpOp::Lt, -half); self.emit(Ins::Sub);
                 if mode == RoundMode::NearestEven {
                     // a half goes to the even neighbour: away from zero
-                    // when the integer part is odd
+                    // when q is odd (q - 2 * (q / 2) is not 0)
                     let odd = |cg: &mut CG| {
-                        let half = |cg: &mut CG| {
-                            ip(cg); cg.emit(Ins::PushNum(200)); cg.emit(Ins::Div);
-                            cg.emit(Ins::FnInt); cg.emit(Ins::PushNum(200)); cg.emit(Ins::Mul);
-                        };
-                        b(cg, &ip, CmpOp::Ne, &half);
+                        q(cg);
+                        q(cg); cg.emit(Ins::PushNum(2)); cg.emit(Ins::Div);
+                        cg.emit(Ins::PushNum(2)); cg.emit(Ins::Mul);
+                        cg.emit(Ins::Cmp(CmpOp::Ne));
                     };
                     odd(self);
-                    b(self, &frac, CmpOp::Eq, &k(50));
+                    b(self, &frac, CmpOp::Eq, half);
                     self.emit(Ins::Mul);
                     self.emit(Ins::Add);
                     odd(self);
-                    b(self, &frac, CmpOp::Eq, &k(-50));
+                    b(self, &frac, CmpOp::Eq, -half);
                     self.emit(Ins::Mul);
                     self.emit(Ins::Sub);
                 }
             }
             RoundMode::Truncation => unreachable!(),
         }
-        self.emit(Ins::PushNum(f * 100));
-        self.emit(Ins::Div);
-        self.emit_store(d, false)
+        self.emit_store(d, false, Some(NT { i: t.i, s: dec }))
     }
 
     fn gen_stmt(&mut self, s: &Stmt) -> Result<(), String> {
@@ -1029,7 +1144,11 @@ impl CG {
             Stmt::Display(items) => {
                 for it in items {
                     match it {
-                        Item::Num(n) => self.emit(Ins::DisplayNum(*n)),
+                        Item::Num(n) => {
+                            let idx = self.strs.len();
+                            self.strs.push(dec_text(*n));
+                            self.emit(Ins::DisplayStr(idx));
+                        }
                         Item::Str(t) => {
                             let idx = self.strs.len();
                             self.strs.push(t.clone());
@@ -1061,7 +1180,10 @@ impl CG {
             }
 
             Stmt::Move { src, sub, dst, refmod: Some((start, len)) } => {
-                self.push_item(src)?;
+                // into bytes: a number goes as its integer part
+                if let Some(t) = self.push_item(src)? {
+                    self.rescale(t.s, 0);
+                }
                 let (base, count, dep, sub, len) = self.gen_refmod(dst, sub, start, len)?;
                 self.emit(Ins::StoreRef { base, count, dep, sub, len });
             }
@@ -1070,54 +1192,54 @@ impl CG {
                 // a number moved to an alphanumeric item goes as its digits
                 let to_text = self.var_index.get(dst.as_str())
                     .is_some_and(|&i| self.var_decls[i].alnum && !self.var_decls[i].group);
-                match self.digits_item(src) {
-                    Some(id) if to_text => self.push_digits(id),
+                let t = match self.digits_item(src) {
+                    Some(id) if to_text => {
+                        self.push_digits(id);
+                        None
+                    }
                     _ => self.push_item(src)?,
-                }
-                match sub {
-                    Some(idxs) => {
-                        let (base, count, dep) = self.gen_subscript(dst, &idxs)?;
-                        self.emit(Ins::StoreVarS(base, count, dep));
-                    }
-                    None => {
-                        let d = self.var_id(dst)?;
-                        self.emit_store(d, false)?;
-                    }
-                }
+                };
+                self.store_to(dst, sub, false, t)?;
             }
 
-            Stmt::Add { operands, base, into, rounded } => {
-                self.gen_arith_seed(base)?;
+            Stmt::Add { operands, base, into, rounded }
+            | Stmt::Subtract { operands, base, into, rounded } => {
+                // one scale for all: the most decimal places any has
+                let seed = match base {
+                    Some(b) => NT::of(&self.var_decls[self.var_id(b)?]),
+                    None => NT { i: 1, s: 0 },
+                };
+                let mut t = seed;
                 for op in operands {
-                    self.push_operand(op)?;
-                    self.emit(Ins::Add);
+                    let o = self.operand_nt(op)?;
+                    t = NT { i: (t.i.max(o.i) + 1).min(MAX_DIGITS), s: t.s.max(o.s) };
+                }
+                let seed = self.gen_arith_seed(base)?;
+                self.rescale(seed.s, t.s);
+                let add = matches!(s, Stmt::Add { .. });
+                for op in operands {
+                    self.push_operand_at(op, t.s)?;
+                    self.emit(if add { Ins::Add } else { Ins::Sub });
                 }
                 let d = self.var_id(into)?;
-                self.emit_store(d, *rounded)?;
-            }
-
-            Stmt::Subtract { operands, base, into, rounded } => {
-                self.gen_arith_seed(base)?;
-                for op in operands {
-                    self.push_operand(op)?;
-                    self.emit(Ins::Sub);
-                }
-                let d = self.var_id(into)?;
-                self.emit_store(d, *rounded)?;
+                self.emit_store(d, *rounded, Some(t))?;
             }
 
             Stmt::Compute { var, sub, expr, rounded } => {
-                self.gen_expr(expr)?;
-                match sub {
-                    Some(idxs) => {
-                        let (base, count, dep) = self.gen_subscript(var, &idxs)?;
-                        self.emit(Ins::StoreVarS(base, count, dep));
-                    }
-                    None => {
-                        let d = self.var_id(var)?;
-                        self.emit_store(d, *rounded)?;
+                // a numeric FUNCTION's hidden result keeps the decimal
+                // places its expression has
+                if var.starts_with("__FN") && sub.is_none() {
+                    let t = self.expr_nt(expr)?;
+                    let id = self.var_id(var)?;
+                    let d = &mut self.var_decls[id];
+                    if !d.alnum && d.dec_digits > 0 {
+                        let total = d.int_digits + d.dec_digits;
+                        d.dec_digits = t.s.clamp(0, total);
+                        d.int_digits = total - d.dec_digits;
                     }
                 }
+                let t = self.gen_expr(expr)?;
+                self.store_to(var, sub, *rounded, Some(t))?;
             }
 
             Stmt::If { cond, then_body, else_body } => {
@@ -1151,11 +1273,18 @@ impl CG {
                 if c.any {
                     return Err(format!("SET {} TO TRUE: the condition has no single value", name));
                 }
-                match c.sval {
-                    Some(si) => self.emit(Ins::PushStr(si)),
-                    None => self.emit(Ins::PushNum(c.lo)),
-                }
-                self.emit_store(c.parent, false)?;
+                let t = match c.sval {
+                    Some(si) => {
+                        self.emit(Ins::PushStr(si));
+                        None
+                    }
+                    None => {
+                        // lo is at the parent's scale already
+                        self.emit(Ins::PushNum(c.lo));
+                        Some(NT::of(&self.var_decls[c.parent]))
+                    }
+                };
+                self.emit_store(c.parent, false, t)?;
             }
 
             Stmt::Continue | Stmt::Exit => {}
@@ -1289,10 +1418,10 @@ impl CG {
                         }
                     },
                 };
-                self.push_operand(a)?;
-                self.push_operand(b)?;
-                self.emit(Ins::Mul);
-                self.emit_store(target, *rounded)?;
+                let e = Expr::Bin { op: '*', lhs: Box::new(Self::operand_expr(a)),
+                                    rhs: Box::new(Self::operand_expr(b)) };
+                let t = self.gen_expr(&e)?;
+                self.emit_store(target, *rounded, Some(t))?;
             }
 
             Stmt::Divide { a, b, by, giving, rounded } => {
@@ -1321,10 +1450,10 @@ impl CG {
                     };
                     (tgt, b, a)
                 };
-                self.push_operand(dividend)?;
-                self.push_operand(divisor)?;
-                self.emit(Ins::Div);
-                self.emit_store(target, *rounded)?;
+                let e = Expr::Bin { op: '/', lhs: Box::new(Self::operand_expr(dividend)),
+                                    rhs: Box::new(Self::operand_expr(divisor)) };
+                let t = self.gen_expr(&e)?;
+                self.emit_store(target, *rounded, Some(t))?;
             }
 
             Stmt::Evaluate { subject, whens, other } => {
@@ -1339,8 +1468,12 @@ impl CG {
                                 .as_ref()
                                 .ok_or("EVALUATE without subject: WHEN expects conditions")?;
                             for it in items {
-                                self.push_item(sub)?;
-                                self.push_item(it)?;
+                                let sc = match (self.item_nt(sub), self.item_nt(it)) {
+                                    (Some(a), Some(b)) => a.s.max(b.s),
+                                    _ => 0,
+                                };
+                                self.push_item_at(sub, sc)?;
+                                self.push_item_at(it, sc)?;
                                 self.emit(Ins::Cmp(CmpOp::Eq));
                                 self.jmp_op(Ins::JmpT, Target::Label(lw));
                             }
@@ -1447,10 +1580,12 @@ impl CG {
                         9,
                     ));
                     self.emit(Ins::InspectCount { v: vid, tally: cnt, mode, target });
+                    let tt = NT::of(&self.var_decls[tid]);
                     self.emit(Ins::LoadVar(tid));
                     self.emit(Ins::LoadVar(cnt));
+                    self.rescale(0, tt.s);
                     self.emit(Ins::Add);
-                    self.emit_store(tid, false)?;
+                    self.emit_store(tid, false, Some(tt))?;
                 }
                 if let Some(r) = replace {
                     let from = {
@@ -1541,7 +1676,7 @@ impl CG {
             Stmt::GoTo(p) => self.jmp(Target::Para(p.clone())),
 
             Stmt::PerformPara(p) => self.jmp_op(Ins::Call, Target::Para(p.clone())),
-            Stmt::RoundStore { src, dst, mode } => self.gen_round_store(src, dst, *mode)?,
+            Stmt::RoundStore { expr, dst, mode } => self.gen_round_store(expr, dst, *mode)?,
             Stmt::PerformThru(p, last) => {
                 if !self.para_map.contains_key(last.as_str()) {
                     return Err(format!("undefined paragraph '{}'", last));
@@ -1560,7 +1695,7 @@ impl CG {
                 let lstart = self.new_label();
                 self.label_defs.insert(lstart, (self.cur_par, self.here()));
                 self.emit(Ins::LoadVar(ctr));
-                self.emit(Ins::PushNum(count * 100));
+                self.emit(Ins::PushNum(*count));
                 self.emit(Ins::Cmp(CmpOp::Lt));
                 let lend = self.new_label();
                 self.jmp_op(Ins::JmpF, Target::Label(lend));
@@ -1571,7 +1706,7 @@ impl CG {
                 r?;
                 self.label_defs.insert(lnext, (self.cur_par, self.here()));
                 self.emit(Ins::LoadVar(ctr));
-                self.emit(Ins::PushNum(100));
+                self.emit(Ins::PushNum(1));
                 self.emit(Ins::Add);
                 self.emit(Ins::StoreVar(ctr));
                 self.jmp(Target::Label(lstart));
@@ -1615,13 +1750,22 @@ impl CG {
 
 /// Try to fold `x op y` for two constant operands. Mirrors the exact
 /// semantics of the VM/native arithmetic (values scaled by 100).
+/// `Ins::Scale(k)` of `v`, unless it overflows.
+pub fn scale_checked(v: i64, k: i32) -> Option<i64> {
+    if k >= 0 {
+        10i64.checked_pow(k as u32).and_then(|p| v.checked_mul(p))
+    } else {
+        Some(10i64.checked_pow((-k) as u32).map_or(0, |p| v / p))
+    }
+}
+
 fn try_fold_num(x: i64, y: i64, op: &Ins) -> Option<i64> {
     match op {
         Ins::Add => x.checked_add(y),
         Ins::Sub => x.checked_sub(y),
-        Ins::Mul => x.checked_mul(y).map(|p| p / 100),
+        Ins::Mul => x.checked_mul(y),
         // Div keeps its runtime divide-by-zero check: never fold y == 0
-        Ins::Div if y != 0 => x.checked_mul(100).map(|p| p / y),
+        Ins::Div if y != 0 => x.checked_div(y),
         _ => None,
     }
 }
@@ -1647,6 +1791,15 @@ fn fold_constants(ins: &mut Vec<Ins>, lines: &mut Vec<u32>) -> Vec<usize> {
                 map[i] = out.len();
                 out.push(Ins::PushNum(*v));
                 run.push((i, *v));
+            }
+            Ins::Scale(k) if !run.is_empty() && scale_checked(run[run.len() - 1].1, *k).is_some() => {
+                let v = scale_checked(run[run.len() - 1].1, *k).unwrap();
+                out.pop();
+                let np = out.len();
+                out.push(Ins::PushNum(v));
+                let last = run.len() - 1;
+                run[last] = (i, v);
+                map[i] = np;
             }
             op if matches!(op, Ins::Add | Ins::Sub | Ins::Mul | Ins::Div)
                 && run.len() >= 2 =>
@@ -2183,7 +2336,20 @@ pub fn compile_units_opt(progs: &[Program], entry: usize, optimize: bool) -> Res
                         strs0.push(s.clone());
                         (false, 0, 0, Some(idx))
                     } else {
-                        (false, spec.lo.unwrap_or(0), spec.hi.unwrap_or(0), None)
+                        // the bounds at the parent's scale: a bound between
+                        // two of its values moves inward
+                        let ps = var_decls[parent].dec_digits.max(0);
+                        let lo = spec.lo.unwrap_or(Dec::ZERO);
+                        let hi = spec.hi.unwrap_or(Dec::ZERO);
+                        let mut l = lo.at(ps);
+                        if ps < lo.s && rescale(l, ps, lo.s) < lo.m {
+                            l += 1;
+                        }
+                        let mut h = hi.at(ps);
+                        if ps < hi.s && rescale(h, ps, hi.s) > hi.m {
+                            h -= 1;
+                        }
+                        (false, l, h, None)
                     };
                     ci.insert(d.name.clone(), cond88_defs.len());
                     cond88_defs.push(Cond88Def { parent, any, lo, hi, sval });
@@ -2454,13 +2620,71 @@ fn initial_prologue(cg: &mut CG, prog: &Program, vars: &HashMap<String, usize>,
         if !matches!(init, Item::Num(_) | Item::Str(_) | Item::Hex(_)) {
             continue;
         }
-        cg.push_item(&init).expect("a literal");
+        let t = cg.push_item(&init).expect("a literal");
+        cg.fit_to(s, false, t);
         cg.emit(Ins::StoreVar(s));
         cg.emit_alias(s);
     }
     let out = (std::mem::take(&mut cg.ins), std::mem::take(&mut cg.lines));
     (cg.ins, cg.lines) = saved;
     out
+}
+
+/// `a op b`: the result's type, and the scales to bring `a` and `b` to
+/// before the operation (for `/`, the dividend's: it is scaled up so the
+/// integer quotient has the result's decimal places). A result keeps at
+/// most MAX_DIGITS digits: decimal places go first.
+fn bin_nt(op: char, a: NT, b: NT) -> (NT, i32, i32) {
+    match op {
+        '+' | '-' => {
+            let i = (a.i.max(b.i) + 1).min(MAX_DIGITS);
+            let s = a.s.max(b.s).min((MAX_DIGITS - i).max(0));
+            (NT { i, s }, s, s)
+        }
+        '*' => {
+            let i = (a.i + b.i).min(MAX_DIGITS);
+            let room = (MAX_DIGITS - a.i - b.i).max(0);
+            // keep what decimal places fit, the larger side giving way
+            let (mut sa, mut sb) = (a.s, b.s);
+            while sa + sb > room {
+                if sa >= sb { sa -= 1 } else { sb -= 1 }
+            }
+            (NT { i, s: sa + sb }, sa, sb)
+        }
+        _ => {
+            // a / b at scale r: (a * 10^(r - a.s + b.s)) / b
+            let i = (a.i + b.s).min(MAX_DIGITS);
+            // every decimal place the 18 digits leave room for
+            let r = (MAX_DIGITS - a.i - b.s).max(0);
+            (NT { i, s: r }, r + b.s, b.s)
+        }
+    }
+}
+
+/// REM, MOD, SUM and MEAN as the expressions they are.
+fn fn_expr(name: &str, args: &[Expr]) -> Result<Expr, String> {
+    let bin = |op: char, a: Expr, b: Expr| Expr::Bin { op, lhs: Box::new(a), rhs: Box::new(b) };
+    let call = |n: &str, a: Expr| Expr::Call { name: n.into(), args: vec![a] };
+    // REM(a, b) = a - b * INTEGER-PART(a / b)
+    let rem = |a: Expr, b: Expr| bin('-', a.clone(), bin('*', b.clone(), call("INTEGER-PART", bin('/', a, b))));
+    Ok(match (name, args) {
+        ("REM", [a, b]) => rem(a.clone(), b.clone()),
+        // MOD takes the divisor's sign: REM(REM(a, b) + b, b)
+        ("MOD", [a, b]) => rem(bin('+', rem(a.clone(), b.clone()), b.clone()), b.clone()),
+        ("REM" | "MOD", _) => return Err(format!("{} takes exactly 2 arguments", name)),
+        ("SUM" | "MEAN", [first, rest @ ..]) if !rest.is_empty() => {
+            let mut e = first.clone();
+            for a in rest {
+                e = bin('+', e, a.clone());
+            }
+            if name == "MEAN" {
+                e = bin('/', e, Expr::Num(Dec::int(args.len() as i64)));
+            }
+            e
+        }
+        ("SUM" | "MEAN", _) => return Err(format!("{} takes at least 2 arguments", name)),
+        _ => return Err(format!("unknown function '{}'", name)),
+    })
 }
 
 fn native_blocker(ins: &[Ins]) -> Option<String> {
@@ -2595,6 +2819,7 @@ pub fn disasm(comp: &Compiled) {
                 if *st != NO_STATUS { format!(" status={}", comp.vars[*st].name) } else { String::new() }),
             Ins::CloseFile { fidx } => println!("CLOSEF slot={}", fidx),
             Ins::Round(m) => println!("ROUND step={}", m),
+            Ins::Scale(k) => println!("SCALE {}", k),
             Ins::AliasCopy { src, dst } => println!(
                 "ALIAS {} := {}", comp.vars[*dst].name, comp.vars[*src].name),
             Ins::ByteSync { g, stored } => println!(

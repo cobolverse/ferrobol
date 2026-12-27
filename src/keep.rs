@@ -64,8 +64,9 @@ pub fn keep_ints(comp: &mut Compiled) {
                 && d.link.is_none()
                 && d.bgroup.is_none()
                 && matches!(d.usage, Usage::Display | Usage::Packed)
-                && (0..=2).contains(&d.dec_digits)
-                && (0..=16).contains(&d.int_digits)
+                && d.dec_digits >= 0
+                && d.int_digits >= 0
+                && d.int_digits + d.dec_digits <= 18
                 && views[d.off..d.off + d.size].iter().all(|&v| v == 1)
         })
         .collect();
@@ -175,6 +176,7 @@ fn byte_slots(ins: &Ins, bytes: &mut [bool]) {
         Ins::LoadVar(_) | Ins::StoreVar(_) | Ins::LoadVarS(..) | Ins::StoreVarS(..)
         | Ins::DisplayVar(_) | Ins::DisplayVarS(..) | Ins::Cond88(_)
         | Ins::PushNum(_) | Ins::PushStr(_) | Ins::Add | Ins::Sub | Ins::Mul | Ins::Div
+        | Ins::Scale(_)
         | Ins::Cmp(_) | Ins::Jmp(_) | Ins::JmpT(_) | Ins::JmpF(_) | Ins::LAnd | Ins::LOr
         | Ins::FnLen | Ins::Numval | Ins::FnInt | Ins::FnMax | Ins::FnMin | Ins::Call(_)
         | Ins::Ret | Ins::DisplayStr(_) | Ins::DisplayNum(_) | Ins::Newline | Ins::Halt

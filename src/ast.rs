@@ -5,7 +5,7 @@ pub enum CmpOp { Eq, Ne, Lt, Le, Gt, Ge }
 
 #[derive(Debug, Clone)]
 pub enum Item {
-    Num(i64),
+    Num(Dec),
     Str(String),
     /// Hex literal `X'0123AB'`: true raw storage bytes. In the VM these
     /// travel as `Str` whose chars *are* the bytes (Latin-1 convention);
@@ -33,7 +33,7 @@ pub struct RefMod {
 
 #[derive(Debug, Clone)]
 pub enum Expr {
-    Num(i64),
+    Num(Dec),
     Var(String),
     Bin { op: char, lhs: Box<Expr>, rhs: Box<Expr> },
     /// Intrinsic function call: LENGTH, INTEGER, MAX, MIN, SUM, MEAN
@@ -43,7 +43,67 @@ pub enum Expr {
 }
 
 #[derive(Debug, Clone)]
-pub enum Operand { Num(i64), Var(String) }
+pub enum Operand { Num(Dec), Var(String) }
+
+/// A numeric literal: `m` scaled by 10^`s`, so 12.50 is m 1250, s 2. A
+/// value on the value stack is an integer like `m` too; its scale is known
+/// when the bytecode is generated (a field's is its decimal places).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dec {
+    pub m: i64,
+    pub s: i32,
+}
+
+/// 10^k, saturating, for 0 <= k.
+pub fn pow10(k: i32) -> i64 {
+    10i64.checked_pow(k.max(0) as u32).unwrap_or(i64::MAX)
+}
+
+/// `m` scaled from 10^`from` to 10^`to`: multiplied (saturating) or
+/// divided, truncating toward zero.
+pub fn rescale(m: i64, from: i32, to: i32) -> i64 {
+    if to >= from {
+        m.saturating_mul(pow10(to - from))
+    } else if from - to > 18 {
+        0
+    } else {
+        m / pow10(from - to)
+    }
+}
+
+impl Dec {
+    pub const ZERO: Dec = Dec { m: 0, s: 0 };
+    pub fn int(n: i64) -> Dec {
+        Dec { m: n, s: 0 }
+    }
+    /// The value at scale `s`, truncated toward zero.
+    pub fn at(self, s: i32) -> i64 {
+        rescale(self.m, self.s, s)
+    }
+    /// The value, if it is a whole number.
+    pub fn whole(self) -> Option<i64> {
+        let w = self.at(0);
+        (rescale(w, 0, self.s) == self.m).then_some(w)
+    }
+    /// Digits before the decimal point (at least 1).
+    pub fn int_digits(self) -> i32 {
+        let w = self.at(0).unsigned_abs();
+        let mut n = 1;
+        let mut x = w / 10;
+        while x > 0 {
+            n += 1;
+            x /= 10;
+        }
+        n
+    }
+}
+
+impl std::ops::Neg for Dec {
+    type Output = Dec;
+    fn neg(self) -> Dec {
+        Dec { m: -self.m, s: self.s }
+    }
+}
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)] // some variant fields (e.g. MULTIPLY/DIVIDE `by`) are
@@ -63,9 +123,8 @@ pub enum Stmt {
     Divide { a: Operand, b: Operand, by: bool, giving: Option<String>, rounded: bool },
     If { cond: Cond, then_body: Vec<Stmt>, else_body: Vec<Stmt> },
     PerformPara(String),
-    /// Store `src` (a hidden item holding an unrounded result) into `dst`,
-    /// rounded the way `mode` says (ROUNDED MODE IS ...).
-    RoundStore { src: String, dst: String, mode: RoundMode },
+    /// COMPUTE dst ROUNDED MODE IS mode = expr.
+    RoundStore { expr: Expr, dst: String, mode: RoundMode },
     /// PERFORM a THRU b: run from a's start until b's end.
     PerformThru(String, String),
     PerformTimes { count: i64, body: Vec<Stmt> },
@@ -271,8 +330,8 @@ pub struct InspectReplace {
 #[derive(Debug, Clone)]
 pub struct Cond88Spec {
     pub any: bool,
-    pub lo: Option<i64>,
-    pub hi: Option<i64>,
+    pub lo: Option<Dec>,
+    pub hi: Option<Dec>,
     pub sval: Option<String>,
 }
 

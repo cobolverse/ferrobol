@@ -1,2 +1,2 @@
-compiled LINELOOP (2 data items, 1 paragraphs, 14 instructions)
+compiled LINELOOP (2 data items, 1 paragraphs, 16 instructions)
 runtime error: division by zero (line 8)

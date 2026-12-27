@@ -61,61 +61,51 @@ enum Val {
     Str { code: Code, len: Option<usize> },
 }
 
-/// A number, as an i64.
+/// A number, as an i64: an integer at the decimal places the code
+/// generator knows it has.
 #[derive(Clone)]
 struct Num {
     code: Code,
-    /// The i64 is the number itself; else the number times 100.
-    whole: bool,
-    /// No absolute value times 100 is above this (`MAX`: not known).
+    /// No absolute value is above this (`MAX`: not known).
     mag: i128,
-    /// The value times 100, when it is known here.
+    /// The value, when it is known here.
     known: Option<i64>,
-    /// For a quotient: code for its integer part, which is cheaper than
-    /// taking the integer part of the quotient.
-    int_part: Option<Box<Num>>,
 }
 
 impl Num {
-    fn new(code: Code, whole: bool, mag: i128) -> Num {
-        Num { code, whole, mag: mag.min(MAX), known: None, int_part: None }
+    fn new(code: Code, mag: i128) -> Num {
+        Num { code, mag: mag.min(MAX), known: None }
     }
 
-    fn constant(scaled: i64) -> Num {
-        let whole = scaled % 100 == 0;
+    fn constant(v: i64) -> Num {
         let mut code = Code::new();
-        code.i64c(if whole { scaled / 100 } else { scaled });
-        Num { code, whole, mag: (scaled as i128).abs().min(MAX), known: Some(scaled), int_part: None }
+        code.i64c(v);
+        Num { code, mag: (v as i128).abs().min(MAX), known: Some(v) }
     }
 
-    /// The number times 100.
-    fn scaled(&self) -> Code {
-        if let Some(k) = self.known {
-            let mut c = Code::new();
-            c.i64c(k);
-            return c;
-        }
-        let mut c = self.code.clone();
-        if self.whole {
-            c.i64c(100).op(op::I64_MUL);
-        }
-        c
+    /// Code leaving the number.
+    fn val(&self) -> Code {
+        self.code.clone()
     }
 
-    /// The integer part.
-    fn int(&self) -> Num {
-        if self.whole {
+    /// `self` times 10^k (k > 0), or divided by 10^-k toward zero.
+    fn scale(&self, k: i32) -> Num {
+        if k == 0 {
             return self.clone();
         }
-        if let Some(k) = self.known {
-            return Num::constant(k / 100 * 100);
-        }
-        if let Some(i) = &self.int_part {
-            return (**i).clone();
+        if let Some(v) = self.known {
+            return Num::constant(crate::ast::rescale(v, k.min(0).abs(), k.max(0)));
         }
         let mut c = self.code.clone();
-        c.i64c(100).op(op::I64_DIV_S);
-        Num::new(c, true, self.mag)
+        if k > 0 {
+            c.i64c(pow10(k.min(18)) as i64).op(op::I64_MUL);
+            Num::new(c, self.mag.saturating_mul(pow10(k.min(18))))
+        } else if -k > 18 {
+            Num::constant(0)
+        } else {
+            c.i64c(pow10(-k) as i64).op(op::I64_DIV_S);
+            Num::new(c, self.mag / pow10(-k))
+        }
     }
 }
 
@@ -240,15 +230,6 @@ fn align8(n: usize) -> usize {
     n.div_ceil(8) * 8
 }
 
-/// Decimal places a numeric field's stored integer has: scaled values
-/// carry two, so zoned and packed fields keep no more.
-fn stored_dec(d: &VarDecl) -> i32 {
-    match d.usage {
-        Usage::Display | Usage::Packed => d.dec_digits.clamp(0, 2),
-        Usage::BinBig | Usage::BinNative => d.dec_digits.max(0),
-    }
-}
-
 fn pow10(n: i32) -> i128 {
     10i128.pow(n.clamp(0, 36) as u32)
 }
@@ -263,8 +244,7 @@ fn stored_max(d: &VarDecl) -> i128 {
     match d.usage {
         Usage::Display => pow10(stored_digits(d)) - 1,
         Usage::Packed => 2 * pow10(2 * d.size as i32 - 1),
-        // 8-byte words are taken to hold what a scaled value can
-        Usage::BinBig | Usage::BinNative if d.size >= 8 => MAX / 100,
+        Usage::BinBig | Usage::BinNative if d.size >= 8 => MAX,
         Usage::BinBig | Usage::BinNative => 1i128 << (8 * d.size),
     }
 }
@@ -435,7 +415,7 @@ impl<'a> Gen<'a> {
                 || views[bytes.clone()].iter().any(|&n| n != 1) {
                 continue;
             }
-            let v = vm::decode_num(&init[bytes.clone()], d) / 10i64.pow(2 - stored_dec(d) as u32);
+            let v = vm::decode_num(&init[bytes.clone()], d);
             self.globals.push((Ty::I64, v));
             self.place[i] = Place::Global(self.globals.len() - 1);
             live[bytes].fill(false);
@@ -657,7 +637,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
         if !self.g.sets_rc {
             return None;
         }
-        let mut c = self.load_num(rc).int().code;
+        let rd = self.g.comp.vars[rc].dec_digits.max(0);
+        let mut c = self.load_num(rc).scale(-rd).code;
         c.op(op::I32_WRAP_I64);
         Some(c)
     }
@@ -695,7 +676,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             match v {
                 Val::Num(n) => {
                     let l = self.carried(d, 0, Ty::I64);
-                    self.code.add(&n.scaled()).op_u(op::LOCAL_SET, l);
+                    self.code.add(&n.val()).op_u(op::LOCAL_SET, l);
                     shapes.push(Shape::Num);
                 }
                 Val::Bool(c) => {
@@ -722,7 +703,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             let v = match s {
                 Shape::Num => {
                     c.op_u(op::LOCAL_GET, self.carry[&(d, 0)]);
-                    Val::Num(Num::new(c, false, MAX))
+                    Val::Num(Num::new(c, MAX))
                 }
                 Shape::Bool => {
                     c.op_u(op::LOCAL_GET, self.carry[&(d, 1)]);
@@ -741,23 +722,22 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.stack.pop().ok_or_else(|| "internal: stack underflow".to_string())
     }
 
-    /// A value as a number. A truth value counts as 0 or 0.01, as the VM's
-    /// raw 0 and 1 do.
+    /// A value as a number. A truth value counts as 0 or 1.
     fn num(&mut self, v: Val, what: &str) -> Num {
         match v {
             Val::Num(n) => n,
             Val::Bool(mut c) => {
                 c.op(op::I64_EXTEND_I32_U);
-                Num::new(c, false, 1)
+                Num::new(c, 1)
             }
             Val::Addr(mut c) => {
                 c.op(op::I64_EXTEND_I32_U);
-                Num::new(c, false, MAX)
+                Num::new(c, MAX)
             }
             Val::Str { .. } => {
                 let mut c = self.raise(what);
                 c.op(op::UNREACHABLE);
-                Num::new(c, true, MAX)
+                Num::new(c, MAX)
             }
         }
     }
@@ -804,11 +784,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// Where the element a popped subscript selects is, bounds-checked.
     /// With a subscript known here this is the element's own slot.
     fn element(&mut self, base: usize, count: usize, dep: usize) -> Res<(usize, Addr)> {
-        let idx = self.pop_num("subscript must be numeric")?.int();
+        let idx = self.pop_num("subscript must be numeric")?;
         let comp = self.g.comp;
         let vars = &comp.vars;
         if let (Some(k), true) = (idx.known, dep == usize::MAX) {
-            let k = k / 100;
             if k >= 1 && k <= count as i64 {
                 let slot = base + (k - 1) as usize;
                 return Ok((slot, self.slot_addr(slot)));
@@ -822,7 +801,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
         if dep == usize::MAX {
             c.i64c(count as i64);
         } else {
-            c.add(&self.load_num(dep).int().code);
+            let dd = vars[dep].dec_digits.max(0);
+            c.add(&self.load_num(dep).scale(-dd).code);
         }
         c.i32c(self.line as i64).call("sub");
         let at = if even {
@@ -920,18 +900,32 @@ impl<'g, 'a> FnGen<'g, 'a> {
             return;
         }
         let Place::Global(g) = self.g.place[i] else { return };
-        let n = self.to_num(v);
+        let n = self.to_num(v, self.g.comp.vars[i].dec_digits);
         let c = to_stored(&n, &self.g.comp.vars[i], true);
         self.code.add(&c).op_u(op::GLOBAL_SET, g);
     }
 
-    /// `v` for a numeric field: text is read as a number.
-    fn to_num(&mut self, v: Val) -> Num {
+    /// Copy item `from` to `to` for a CALL, as vm::convert_from does: a
+    /// number keeps its value at the other field's decimal places, or
+    /// goes to text as its own field shows it.
+    fn bind(&mut self, from: usize, to: usize) {
+        let (f, t) = (&self.g.comp.vars[from], &self.g.comp.vars[to]);
+        let v = match self.load(from) {
+            Val::Num(n) if !t.alnum => Val::Num(n.scale(t.dec_digits.max(0) - f.dec_digits.max(0))),
+            Val::Num(n) => self.format(&n, f.int_digits, f.dec_digits, 0),
+            v => v,
+        };
+        self.store(to, v, false);
+    }
+
+    /// `v` for a numeric field of `dec` decimal places: text is read as a
+    /// number at those places.
+    fn to_num(&mut self, v: Val, dec: i32) -> Num {
         match v {
             Val::Str { code, len } => {
                 let mut c = with_len(&code, len);
-                c.call("parse");
-                Num::new(c, false, MAX)
+                c.i32c(dec.clamp(0, 18) as i64).call("parse");
+                Num::new(c, MAX)
             }
             v => self.num(v, ""),
         }
@@ -951,7 +945,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.put_text(v, a.whole(), Some(d.size));
             return;
         }
-        let n = self.to_num(v);
+        let n = self.to_num(v, d.dec_digits);
         let val = to_stored(&n, d, fit || matches!(d.usage, Usage::Display | Usage::Packed));
         let routine = match d.usage {
             Usage::Display => "zoned_put",
@@ -1001,7 +995,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
     fn format(&self, n: &Num, int: i32, dec: i32, buf: usize) -> Val {
         let at = self.g.num_buf(buf) as i64;
         let mut c = Code::new();
-        c.i32c(at).add(&n.scaled()).i32c(int as i64).i32c(dec.max(0) as i64).i32c(0).i32c(at).call("format");
+        c.i32c(at).add(&n.val()).i32c(int as i64).i32c(dec.max(0) as i64).i32c(0).i32c(at).call("format");
         Val::Str { code: c, len: None }
     }
 
@@ -1071,7 +1065,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     }
                     None => (0, 0, false),
                 };
-                self.code.add(&n.scaled()).i32c(int as i64).i32c(dec as i64).i32c(plus as i64).call("show");
+                self.code.add(&n.val()).i32c(int as i64).i32c(dec as i64).i32c(plus as i64).call("show");
             }
         }
     }
@@ -1087,6 +1081,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.end_text();
         }
         match ins {
+            Ins::Scale(k) => {
+                let n = self.pop_num("type mismatch in arithmetic")?;
+                self.stack.push(Val::Num(n.scale(*k)));
+            }
             Ins::PushNum(n) => self.stack.push(Val::Num(Num::constant(*n))),
             Ins::PushStr(i) => {
                 let v = self.str_const(*i);
@@ -1134,16 +1132,16 @@ impl<'g, 'a> FnGen<'g, 'a> {
             }
             Ins::FnLen => {
                 let v = match self.pop()? {
-                    Val::Str { len: Some(n), .. } => Num::constant(n as i64 * 100),
+                    Val::Str { len: Some(n), .. } => Num::constant(n as i64),
                     Val::Str { mut code, len: None } => {
                         let t = self.local(Ty::I32);
                         code.op_u(op::LOCAL_SET, t).op(op::DROP).op_u(op::LOCAL_GET, t).op(op::I64_EXTEND_I32_U);
-                        Num::new(code, true, 100 << 32)
+                        Num::new(code, 1 << 32)
                     }
                     _ => {
                         let mut c = self.raise("LENGTH requires an alphanumeric argument");
                         c.op(op::UNREACHABLE);
-                        Num::new(c, true, MAX)
+                        Num::new(c, MAX)
                     }
                 };
                 self.stack.push(Val::Num(v));
@@ -1153,12 +1151,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     Val::Str { code, len } => {
                         let mut c = with_len(&code, len);
                         c.call("rtrim").op(op::I64_EXTEND_I32_U);
-                        Num::new(c, true, 100 << 32)
+                        Num::new(c, 1 << 32)
                     }
                     _ => {
                         let mut c = self.raise("LENGTH requires an alphanumeric argument");
                         c.op(op::UNREACHABLE);
-                        Num::new(c, true, MAX)
+                        Num::new(c, MAX)
                     }
                 };
                 self.stack.push(Val::Num(v));
@@ -1175,30 +1173,26 @@ impl<'g, 'a> FnGen<'g, 'a> {
             }
             Ins::Numval => {
                 let v = self.pop()?;
-                let n = self.to_num(v);
+                let n = self.to_num(v, crate::bytecode::NUMVAL_PLACES);
                 self.stack.push(Val::Num(n));
             }
             Ins::FnInt => {
                 let n = self.pop_num("INTEGER requires a numeric argument")?;
-                self.stack.push(Val::Num(n.int()));
+                // (the code generator no longer emits it: Scale)
+                self.stack.push(Val::Num(n));
             }
             Ins::FnMax | Ins::FnMin => {
                 let b = self.pop_num("type mismatch in function")?;
                 let a = self.pop_num("type mismatch in function")?;
-                let (x, y, whole) = same_scale(&a, &b);
-                let mut c = x;
-                c.add(&y).call(if matches!(ins, Ins::FnMax) { "max" } else { "min" });
-                self.stack.push(Val::Num(Num::new(c, whole, a.mag.max(b.mag))));
+                let mut c = a.val();
+                c.add(&b.val()).call(if matches!(ins, Ins::FnMax) { "max" } else { "min" });
+                self.stack.push(Val::Num(Num::new(c, a.mag.max(b.mag))));
             }
             Ins::Round(m) => {
                 let n = self.pop_num("ROUNDED requires a numeric value")?;
-                let r = if n.whole {
-                    n
-                } else {
-                    let mut c = n.scaled();
-                    c.i64c(*m).call("round");
-                    Num::new(c, false, n.mag + *m as i128)
-                };
+                let mut c = n.val();
+                c.i64c(*m).call("round");
+                let r = Num::new(c, n.mag + *m as i128);
                 self.stack.push(Val::Num(r));
             }
             Ins::Call(t) => {
@@ -1209,13 +1203,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
             Ins::CallUnit { target, binds } => {
                 self.enter();
                 for b in binds {
-                    let v = self.load(b.src);
-                    self.store(b.dst, v, false);
+                    self.bind(b.src, b.dst);
                 }
                 self.code.call(&flow::name(*target));
                 for b in binds.iter().filter(|b| b.writeback) {
-                    let v = self.load(b.dst);
-                    self.store(b.src, v, false);
+                    self.bind(b.dst, b.src);
                 }
                 self.leave();
             }
@@ -1239,11 +1231,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.show_text(&b);
             }
             Ins::DisplayNum(n) => {
-                let t = if n % 100 == 0 {
-                    (n / 100).to_string()
-                } else {
-                    format!("{}.{:02}", n / 100, (n % 100).abs())
-                };
+                let t = n.to_string();
                 self.show_text(t.as_bytes());
             }
             Ins::Newline => self.show_text(b"\n"),
@@ -1278,7 +1266,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
             Ins::InspectCount { v, tally, mode, target } => {
                 let mut c = self.source(&StrSrc::Var(*v), 0);
                 c.add(&self.source(target, 1)).i32c(*mode as i64).call("tally").op(op::I64_EXTEND_I32_U);
-                self.store(*tally, Val::Num(Num::new(c, true, 100 << 32)), false);
+                let td = self.g.comp.vars[*tally].dec_digits.max(0);
+                self.store(*tally, Val::Num(Num::new(c, 1 << 32).scale(td)), false);
             }
             Ins::InspectReplace { v, mode, from, to } => {
                 if let StrSrc::Lit(i) = from
@@ -1405,10 +1394,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
     }
 
     fn div(&mut self, a: &Num, b: &Num) -> Num {
-        // the quotient times 100: (a * 100) / b, both on one scale
-        let (x, y, whole) = same_scale(a, b);
-        let mut q = x.clone();
-        q.i64c(100).op(op::I64_MUL).add(&y);
+        // the code generator has scaled the dividend
+        let mut q = a.val();
+        q.add(&b.val());
         let mut check = Code::new();
         if b.known.is_none_or(|k| k == 0) {
             let t = self.local(Ty::I64);
@@ -1416,13 +1404,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             check.add(&self.raise("division by zero")).op(op::END).op_u(op::LOCAL_GET, t);
         }
         q.add(&check).op(op::I64_DIV_S);
-        let mut r = Num::new(q, false, a.mag * 100);
-        if a.mag * 100 <= MAX && whole {
-            let mut i = x;
-            i.add(&y).add(&check).op(op::I64_DIV_S);
-            r.int_part = Some(Box::new(Num::new(i, true, a.mag)));
-        }
-        r
+        Num::new(q, a.mag)
     }
 
     fn compare(&mut self, a: Val, b: Val, o: CmpOp) -> Code {
@@ -1468,8 +1450,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     c.op(op::I64_EQZ);
                     return c;
                 }
-                let (mut c, y, _) = same_scale(&a, &b);
-                c.add(&y).op(match o {
+                let mut c = a.val();
+                c.add(&b.val()).op(match o {
                     CmpOp::Eq => op::I64_EQ,
                     CmpOp::Ne => op::I64_NE,
                     CmpOp::Lt => op::I64_LT_S,
@@ -1606,7 +1588,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
         if let (Some(t), Some(n)) = (tally, count) {
             let mut c = Code::new();
             c.op_u(op::LOCAL_GET, n).op(op::I64_EXTEND_I32_U);
-            self.store(t, Val::Num(Num::new(c, true, 100 << 32)), false);
+            let td = self.g.comp.vars[t].dec_digits.max(0);
+            self.store(t, Val::Num(Num::new(c, 1 << 32).scale(td)), false);
         }
     }
 
@@ -1616,12 +1599,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
     fn slice(&mut self, base: usize, count: usize, dep: usize, sub: bool, has_len: bool)
         -> Res<(Code, Option<usize>)> {
         let what = "reference modification must be numeric";
-        let len = if has_len { Some(self.pop_num(what)?.int()) } else { None };
-        let start = self.pop_num(what)?.int();
+        let len = if has_len { Some(self.pop_num(what)?) } else { None };
+        let start = self.pop_num(what)?;
         let (slot, a) = self.element_or_slot(base, count, dep, sub)?;
         let d = &self.g.comp.vars[slot];
         let (size, name) = (d.size as i64, d.name.clone());
-        let known = |n: &Num| n.known.map(|k| k / 100);
+        let known = |n: &Num| n.known;
         let s0 = known(&start);
         let l0 = match &len {
             Some(l) => known(l),
@@ -1672,7 +1655,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 Val::Addr(c) => c,
                 v => {
                     let what = format!("CALL '{}': argument {} must be numeric", name, k + 1);
-                    let mut c = self.num(v, &what).int().code;
+                    let mut c = self.num(v, &what).code;
                     c.op(op::I32_WRAP_I64);
                     c
                 }
@@ -1702,7 +1685,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.code.op_u(op::LOCAL_SET, t);
         let mut c = Code::new();
         c.op_u(op::LOCAL_GET, t);
-        self.stack.push(Val::Num(Num::new(c, true, if wide { MAX } else { 100 << 32 })));
+        self.stack.push(Val::Num(Num::new(c, if wide { MAX } else { 1 << 32 })));
         Ok(())
     }
 
@@ -1736,84 +1719,31 @@ fn with_len(code: &Code, len: Option<usize>) -> Code {
     c
 }
 
-/// Two numbers on one scale: (a, b, whether they are whole numbers).
-fn same_scale(a: &Num, b: &Num) -> (Code, Code, bool) {
-    if a.whole && b.whole {
-        (a.code.clone(), b.code.clone(), true)
-    } else {
-        (a.scaled(), b.scaled(), false)
-    }
-}
-
 fn add_sub(a: &Num, b: &Num, o: u8) -> Num {
-    let (mut c, y, whole) = same_scale(a, b);
-    let mag = a.mag + b.mag;
-    // a sum that may overflow must do so as the VM's scaled numbers do
-    if whole && mag > MAX {
-        c = a.scaled();
-        c.add(&b.scaled()).op(o);
-        return Num::new(c, false, mag);
-    }
-    c.add(&y).op(o);
-    Num::new(c, whole, mag)
+    let mut c = a.val();
+    c.add(&b.val()).op(o);
+    Num::new(c, a.mag.saturating_add(b.mag))
 }
 
 fn mul(a: &Num, b: &Num) -> Num {
-    let exact = a.mag.checked_mul(b.mag).is_some_and(|m| m <= MAX);
-    let mag = a.mag.checked_mul(b.mag).map_or(MAX, |m| m / 100);
-    if exact && (a.whole || b.whole) {
-        let mut c = a.code.clone();
-        c.add(&b.code).op(op::I64_MUL);
-        return Num::new(c, a.whole && b.whole, mag);
-    }
-    let mut c = a.scaled();
-    c.add(&b.scaled()).op(op::I64_MUL).i64c(100).op(op::I64_DIV_S);
-    Num::new(c, false, if exact { mag } else { MAX / 100 })
+    let mut c = a.val();
+    c.add(&b.val()).op(op::I64_MUL);
+    Num::new(c, a.mag.saturating_mul(b.mag))
 }
 
-/// The integer a field stores (code `c`, at most `max`), as a number.
-fn from_stored(mut c: Code, d: &VarDecl, max: i128) -> Num {
-    let dec = stored_dec(d);
-    let wide = |e: i32| max.saturating_mul(pow10(e));
-    match dec {
-        0 => Num::new(c, true, wide(2)),
-        1 => {
-            c.i64c(10).op(op::I64_MUL);
-            Num::new(c, false, wide(1))
-        }
-        2 => Num::new(c, false, max),
-        _ => {
-            c.i64c(pow10(dec - 2) as i64).op(op::I64_DIV_S);
-            Num::new(c, false, max)
-        }
-    }
+/// The integer a field stores (code `c`, at most `max`), as a number: it
+/// is the number, at the field's own decimal places.
+fn from_stored(c: Code, _d: &VarDecl, max: i128) -> Num {
+    Num::new(c, max)
 }
 
-/// The integer field `d` stores for number `n`: decimal places the field
-/// lacks are cut, and with `fit` so are the high digits its PICTURE lacks.
+/// The integer field `d` stores for number `n` (already at its decimal
+/// places): with `fit`, the high digits its PICTURE lacks are cut, as
+/// vm::fit_num cuts them.
 fn to_stored(n: &Num, d: &VarDecl, fit: bool) -> Code {
-    let dec = stored_dec(d);
-    let unit = pow10(2 - dec.min(2)); // of the stored integer, in scaled terms
-    let mut c;
-    if dec == 0 {
-        c = n.int().code;
-    } else {
-        c = n.scaled();
-        if dec == 1 {
-            c.i64c(10).op(op::I64_DIV_S);
-        } else if dec > 2 {
-            c.i64c(pow10(dec - 2) as i64).op(op::I64_MUL);
-        }
-    }
-    let digits = match d.usage {
-        Usage::Display | Usage::Packed => {
-            // fit_num keeps every digit of an item over 16 integer digits
-            if d.dec_digits > 2 { (d.int_digits + 2).min(stored_digits(d)) } else { stored_digits(d) }
-        }
-        _ if (0..=16).contains(&d.int_digits) => d.int_digits + dec,
-        _ => 99,
-    };
-    if fit && digits <= 18 && n.mag / unit * pow10(dec - 2) >= pow10(digits) {
+    let mut c = n.val();
+    let digits = d.int_digits + d.dec_digits.max(0);
+    if fit && (0..=18).contains(&digits) && n.mag >= pow10(digits) {
         c.i64c(pow10(digits) as i64).op(op::I64_REM_S);
     }
     c

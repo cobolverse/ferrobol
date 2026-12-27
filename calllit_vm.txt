@@ -1,4 +1,4 @@
-compiled CALLLIT (15 data items, 4 paragraphs, 4 programs, 55 instructions)
+compiled CALLLIT (15 data items, 4 paragraphs, 4 programs, 56 instructions)
 [Hi world    ]
 [Hi COBOL    ]
 +00042.00

@@ -1,4 +1,4 @@
-compiled FNANY (33 data items, 1 paragraphs, 388 instructions)
+compiled FNANY (33 data items, 1 paragraphs, 354 instructions)
 [Ada Lovelace]
 [Ada Lovelace    ]
 [  Ada Lovelace]

@@ -1,4 +1,4 @@
-compiled ROUNDEDTEST (3 data items, 1 paragraphs, 28 instructions)
+compiled ROUNDEDTEST (3 data items, 1 paragraphs, 36 instructions)
 004
 004.16
 004
