@@ -1078,7 +1078,26 @@ fn lower_expr(e: &cf::Expr) -> R<Expr> {
                 cf::BinOp::Sub => '-',
                 cf::BinOp::Mul => '*',
                 cf::BinOp::Div => '/',
-                cf::BinOp::Pow => return err(cur_pos(), "exponentiation (**) is not supported"),
+                cf::BinOp::Pow => {
+                    // x ** n for a whole-number literal n: n multiplications
+                    // (1 / that for a negative n)
+                    let x = lower_expr(left)?;
+                    let n = match lower_expr(right)? {
+                        Expr::Num(n) if n % 100 == 0 && (n / 100).abs() <= 64 => n / 100,
+                        _ => return err(cur_pos(),
+                            "exponentiation (**) needs a whole-number literal exponent"),
+                    };
+                    let mut e = Expr::Num(100);
+                    for k in 0..n.abs() {
+                        e = if k == 0 { x.clone() } else {
+                            Expr::Bin { op: '*', lhs: Box::new(e), rhs: Box::new(x.clone()) }
+                        };
+                    }
+                    if n < 0 {
+                        e = Expr::Bin { op: '/', lhs: Box::new(Expr::Num(100)), rhs: Box::new(e) };
+                    }
+                    return Ok(e);
+                }
             };
             Ok(Expr::Bin {
                 op,
