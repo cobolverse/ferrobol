@@ -41,6 +41,10 @@ struct Ctx {
     pre: Vec<Stmt>,
     /// Length of each alphanumeric item, to size figurative constants.
     alnum_len: HashMap<String, usize>,
+    /// Groups that end with an OCCURS DEPENDING ON table: (bytes without
+    /// the table, bytes of one entry, entries at most, the DEPENDING ON
+    /// item). Such a group is as long as its table is now.
+    odo_group: HashMap<String, (usize, usize, usize, String)>,
     /// The statement being lowered, for errors from places with no position.
     pos: Pos,
     /// Hidden data items the statements need (a CALL literal argument's
@@ -76,6 +80,58 @@ fn cur_pos() -> Pos {
 
 fn is_unit(name: &str) -> bool {
     CTX.with(|c| c.borrow().units.iter().any(|u| u.eq_ignore_ascii_case(name)))
+}
+
+/// `odo_group` for a program's data: each group whose last subordinate
+/// item, at every level down, is a one-dimensional OCCURS DEPENDING ON.
+fn odo_groups(data: &[DataItem]) -> HashMap<String, (usize, usize, usize, String)> {
+    let parents = crate::ast::layout_parents(data);
+    let mut out = HashMap::new();
+    for (k, d) in data.iter().enumerate() {
+        let (Some(dep), [max]) = (&d.odo, d.occurs.as_slice()) else { continue };
+        let max = (*max).max(1) as usize;
+        let elem = d.elem_size();
+        let mut child = k;
+        while let Some(p) = parents[child] {
+            // the table (or the group holding it) must come last in p
+            let last = (child + 1..data.len()).all(|j| {
+                let mut a = parents[j];
+                while let Some(x) = a {
+                    if x == child {
+                        return true;
+                    }
+                    a = parents[x];
+                }
+                parents[j] != Some(p)
+            });
+            if !last {
+                break;
+            }
+            let len = data[p].len.max(0) as usize;
+            if len < max * elem {
+                break;
+            }
+            out.insert(data[p].name.clone(), (len - max * elem, elem, max, dep.clone()));
+            child = p;
+        }
+    }
+    out
+}
+
+/// A group item as long as its OCCURS DEPENDING ON table is now: the
+/// group's bytes up to that length.
+fn odo_item(name: &str) -> Option<Item> {
+    let (fixed, elem, _, dep) = CTX.with(|c| c.borrow().odo_group.get(name).cloned())?;
+    let len = Expr::Bin {
+        op: '+',
+        lhs: Box::new(Expr::Num(fixed as i64 * 100)),
+        rhs: Box::new(Expr::Bin {
+            op: '*',
+            lhs: Box::new(Expr::Var(dep)),
+            rhs: Box::new(Expr::Num(elem as i64 * 100)),
+        }),
+    };
+    Some(Item::RefMod(RefMod { name: name.to_string(), subs: None, start: Expr::Num(100), len: Some(len) }))
 }
 
 fn alnum_len(name: &str) -> Option<usize> {
@@ -207,6 +263,7 @@ fn lower_program(p: &cf::Program) -> R<Program> {
             .filter(|d| d.alnum && d.level != 88)
             .map(|d| (d.name.clone(), d.len.max(0) as usize))
             .collect();
+        c.odo_group = odo_groups(&data);
     });
 
     CTX.with(|c| c.borrow_mut().hidden.clear());
@@ -420,6 +477,44 @@ fn lower_data(
         };
         signed = *sg;
         sized_by_usage = true;
+    }
+    // COMP-5 holds what its bytes hold, not just the PICTURE's digits;
+    // COMP-X is unsigned big-endian binary, an X picture giving its bytes
+    let mut usage = usage;
+    if let Some(cf::Usage::NativeBinary { word }) = &it.usage {
+        let w = word.to_ascii_uppercase();
+        let x = w == "COMP-X" || w == "COMPUTATIONAL-X";
+        let five = w == "COMP-5" || w == "COMPUTATIONAL-5";
+        if x || five {
+            let bytes = if alnum {
+                int_digits
+            } else {
+                match int_digits + dec_digits {
+                    0..=2 => 1,
+                    3..=4 => 2,
+                    5..=9 => 4,
+                    _ => 8,
+                }
+            };
+            if !matches!(bytes, 1 | 2 | 4 | 8) {
+                return err(it.pos, format!("USAGE {} of {} needs 1, 2, 4 or 8 bytes", word, name));
+            }
+            if x {
+                alnum = false;
+                signed = false;
+                dec_digits = 0;
+                usage = Usage::BinBig;
+            }
+            let full = match (bytes, signed) {
+                (1, _) => 3,
+                (2, _) => 5,
+                (4, _) => 10,
+                (_, true) => 19,
+                _ => 20,
+            };
+            int_digits = full - dec_digits;
+            bin_bytes = bytes;
+        }
     }
     let len_hint = if alnum { int_digits } else { 0 };
     let value = match &it.value {
@@ -1363,13 +1458,29 @@ fn lower_stmt_one(st: &cf::Statement) -> R<Vec<Stmt>> {
                     (cf::Operand::AllLiteral { lit }, Some(n)) if !lit.value.is_empty() => {
                         all_fill(lit, n, pos)?
                     }
+                    // a group ending in an OCCURS DEPENDING ON table sends
+                    // only the entries it has now
+                    (cf::Operand::Ident { ident }, _) if ident.subscripts.is_empty()
+                        && ident.refmod.is_none() && ident.qualifiers.is_empty() =>
+                    {
+                        match odo_item(&ident.name) {
+                            Some(it) => it,
+                            None => item_len(from, pos, n.unwrap_or(10))?,
+                        }
+                    }
                     _ => item_len(from, pos, n.unwrap_or(10))?,
                 };
                 let (dst, sub) = ident_subs(t)?;
-                let refmod = match &t.refmod {
+                let mut refmod = match &t.refmod {
                     Some(r) => Some(refmod_parts(r)?),
                     None => None,
                 };
+                // and receives only that many
+                if refmod.is_none() && sub.is_none() {
+                    if let Some(Item::RefMod(r)) = odo_item(&dst) {
+                        refmod = Some((r.start, r.len));
+                    }
+                }
                 out.push(Stmt::Move { src, dst, sub, refmod });
             }
             Ok(out)
