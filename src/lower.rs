@@ -2158,8 +2158,8 @@ fn lower_stmt_one(st: &cf::Statement) -> R<Vec<Stmt>> {
             let default_delim = match delimiters.as_slice() {
                 [] => None,
                 [d] => {
-                    if d.all {
-                        return err(pos, "UNSTRING ... DELIMITED BY ALL is not supported");
+                    if d.all && d.value.is_none() {
+                        return err(pos, "UNSTRING ... DELIMITED BY ALL needs a delimiter");
                     }
                     Some(match &d.value {
                         None => Delim::Size,
@@ -2189,6 +2189,7 @@ fn lower_stmt_one(st: &cf::Statement) -> R<Vec<Stmt>> {
                 default_delim,
                 dests,
                 tally,
+                all: delimiters.first().is_some_and(|d| d.all),
             })
         }
         cf::Stmt::Inspect {

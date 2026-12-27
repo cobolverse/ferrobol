@@ -1265,8 +1265,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.stack.push(Val::Bool(c));
             }
             Ins::StrCat { parts, dst } => self.string(parts, *dst),
-            Ins::StrSplit { src, default_delim, dests, tally } => {
-                self.unstring(src, default_delim, dests, *tally)
+            Ins::StrSplit { src, default_delim, dests, tally, all } => {
+                self.unstring(src, default_delim, dests, *tally, *all)
             }
             Ins::InspectCount { v, tally, mode, target } => {
                 let mut c = self.source(&StrSrc::Var(*v), 0);
@@ -1561,7 +1561,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
     }
 
     fn unstring(&mut self, src: &StrSrc, default: &StrDelim, dests: &[(usize, Option<StrDelim>)],
-                tally: Option<usize>) {
+                tally: Option<usize>, all: bool) {
         let (p, rest) = (self.local(Ty::I32), self.local(Ty::I32));
         let mut s = self.source(src, 0);
         s.op_u(op::LOCAL_SET, rest).op_u(op::LOCAL_SET, p);
@@ -1605,6 +1605,15 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.code.op_u(op::LOCAL_GET, n).i32c(skip as i64).op(op::I32_ADD).op_u(op::LOCAL_SET, n);
             self.code.op_u(op::LOCAL_GET, p).op_u(op::LOCAL_GET, n).op(op::I32_ADD).op_u(op::LOCAL_SET, p);
             self.code.op_u(op::LOCAL_GET, rest).op_u(op::LOCAL_GET, n).call("less").op_u(op::LOCAL_SET, rest);
+            if all && delim.is_none() && skip > 0 {
+                // ALL: step over the delimiter's repeats
+                let dc = self.delimiter(default).unwrap_or_default();
+                let k = self.local(Ty::I32);
+                self.code.op_u(op::LOCAL_GET, p).op_u(op::LOCAL_GET, rest).add(&dc)
+                    .call("skip_all").op_u(op::LOCAL_SET, k);
+                self.code.op_u(op::LOCAL_GET, p).op_u(op::LOCAL_GET, k).op(op::I32_ADD).op_u(op::LOCAL_SET, p);
+                self.code.op_u(op::LOCAL_GET, rest).op_u(op::LOCAL_GET, k).op(op::I32_SUB).op_u(op::LOCAL_SET, rest);
+            }
             if let Some(n) = count {
                 self.code.op_u(op::LOCAL_GET, n).i32c(1).op(op::I32_ADD).op_u(op::LOCAL_SET, n);
             }

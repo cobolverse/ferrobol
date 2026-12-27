@@ -465,7 +465,7 @@ fn push_item_num(cx: &mut Cx, sl: &VarSlot, a: ir::Value) {
 }
 
 /// A StrSplit destination, precomputed at emit time.
-struct SDest { off: i32, len: i64, dk: i64, lit: Option<usize> }
+struct SDest { off: i32, len: i64, dk: i64, lit: Option<usize>, all: bool }
 
 /// Per-function lowering context: the builder plus resolved refs.
 struct Cx<'a> {
@@ -2398,7 +2398,8 @@ impl Nat {
                             cx.ret();
                         })?;
                 }
-                Ins::StrSplit { src, default_delim, dests, tally } => {
+                Ins::StrSplit { src, default_delim, dests, tally, all } => {
+                let all = *all;
                 let src = src.clone();
                 let dd = default_delim.clone();
                 let tally = *tally;
@@ -2413,7 +2414,8 @@ impl Nat {
                         StrDelim::Lit(k) => (2, Some(*k)),
                     };
                     sdests.push(SDest { off: slot.off as i32,
-                                         len: slot.len.max(0) as i64, dk, lit });
+                                         len: slot.len.max(0) as i64, dk, lit,
+                                         all: all && dspec.is_none() && dk != 0 });
                 }
                 let n_dests = sdests.len();
                 self.build_fn(&name, Linkage::Local, &Signature::new(isa::CallConv::WindowsFastcall),
@@ -2486,6 +2488,26 @@ impl Nat {
                             cx.dvar(nxv, cx.sel(ism2, slen, cx.iadd(pos2, dl)));
                             cx.br(b.jcopy);
                             cx.at(b.jcopy);
+                            if d.all {
+                                // ALL: step over the delimiter's repeats
+                                let (dp, dl) = match d.lit {
+                                    Some(li) => site_src(cx, &StrSrc::Lit(li), &vars, &strs),
+                                    None => (cx.sym("space"), cx.c(1)),
+                                };
+                                let top = cx.blk(); let more = cx.blk(); let done = cx.blk();
+                                cx.br(top);
+                                cx.at(top);
+                                let nx = cx.uvar(nxv);
+                                let at = cx.call("rt_find", &[saddr, slen, dp, dl, nx]).unwrap();
+                                let rep = cx.band(
+                                    cx.uext(cx.icmp(IntCC::Equal, at, nx)),
+                                    cx.uext(cx.icmp(IntCC::SignedLessThan, nx, slen)));
+                                cx.brif(cx.icmp(IntCC::NotEqual, rep, cx.c(0)), more, done);
+                                cx.at(more);
+                                cx.dvar(nxv, cx.iadd(nx, dl));
+                                cx.br(top);
+                                cx.at(done);
+                            }
                             let o2 = cx.uvar(offv);
                             let ce = cx.uvar(cev);
                             let nx = cx.uvar(nxv);

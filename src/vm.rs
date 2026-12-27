@@ -704,6 +704,7 @@ impl<'a> VM<'a> {
         default_delim: &StrDelim,
         dests: &[(usize, Option<StrDelim>)],
         tally: Option<usize>,
+        all: bool,
     ) -> Result<(), String> {
         let chars = self.src_chars(src)?;
         let n = chars.len();
@@ -736,6 +737,19 @@ impl<'a> VM<'a> {
             };
             let s: String = chars[seg].iter().collect();
             self.put(*dest, VM::convert(Value::Str(s), &self.comp.vars[*dest]));
+            let mut next = next;
+            if all && dspec.is_none() {
+                // ALL: the delimiter's repeats are part of it
+                let needle: Vec<char> = match d {
+                    StrDelim::Space => vec![' '],
+                    StrDelim::Lit(li) => self.comp.strs[*li].chars().collect(),
+                    StrDelim::Size => Vec::new(),
+                };
+                while !needle.is_empty() && next + needle.len() <= n
+                    && chars[next..next + needle.len()] == needle[..] {
+                    next += needle.len();
+                }
+            }
             off = next;
             count += 1;
         }
@@ -1145,8 +1159,8 @@ impl<'a> VM<'a> {
                     self.stack.push(Value::Num(if f { 1 } else { 0 }));
                 }
                 Ins::StrCat { ref parts, dst } => self.vm_strcat(parts, dst)?,
-                Ins::StrSplit { ref src, ref default_delim, ref dests, tally } => {
-                    self.vm_strsplit(src, default_delim, dests, tally)?
+                Ins::StrSplit { ref src, ref default_delim, ref dests, tally, all } => {
+                    self.vm_strsplit(src, default_delim, dests, tally, all)?
                 }
                 Ins::InspectCount { v, tally, mode, ref target } => {
                     self.vm_inspect_count(v, tally, mode, target)?

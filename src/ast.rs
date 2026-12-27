@@ -143,6 +143,8 @@ pub enum Stmt {
         default_delim: Option<Delim>,
         dests: Vec<(String, Option<Delim>)>,
         tally: Option<String>,
+        /// DELIMITED BY ALL: a run of the delimiter is one delimiter.
+        all: bool,
     },
     Inspect { v: String, tally: Option<InspectFor>, replace: Option<InspectReplace> },
     GoTo(String),

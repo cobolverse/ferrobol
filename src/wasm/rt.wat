@@ -493,6 +493,17 @@
   (i32.sub (i32.load8_u (i32.add (i32.const $COLL) (local.get $a)))
            (i32.load8_u (i32.add (i32.const $COLL) (local.get $b)))))
 
+;; How many bytes at $p (of $l) are repeats of the $m bytes at $q.
+(func $skip_all (param $p i32) (param $l i32) (param $q i32) (param $m i32) (result i32)
+             (local $k i32)
+  (block $done
+    (loop $more
+      (br_if $done (i32.lt_u (i32.sub (local.get $l) (local.get $k)) (local.get $m)))
+      (br_if $done (i32.eqz (call $same (i32.add (local.get $p) (local.get $k)) (local.get $q) (local.get $m))))
+      (local.set $k (i32.add (local.get $k) (local.get $m)))
+      (br $more)))
+  (local.get $k))
+
 ;; Are the $n bytes at $p and $q the same?
 (func $same (param $p i32) (param $q i32) (param $n i32) (result i32)
   (loop $more

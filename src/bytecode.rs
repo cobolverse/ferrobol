@@ -54,6 +54,8 @@ pub enum Ins {
         default_delim: StrDelim,
         dests: Vec<(usize, Option<StrDelim>)>,
         tally: Option<usize>,
+        /// DELIMITED BY ALL: a run of the delimiter is one delimiter.
+        all: bool,
     },
     // mode: 0 = ALL, 1 = LEADING, 2 = TRAILING
     InspectCount { v: usize, tally: usize, mode: u8, target: StrSrc },
@@ -1608,7 +1610,7 @@ impl CG {
                 self.emit_alias(dst);
             }
 
-            Stmt::Unstring { src, default_delim, dests, tally } => {
+            Stmt::Unstring { src, default_delim, dests, tally, all } => {
                 let ssrc = self.str_src(src)?;
                 let dflt = self.delim_desc(&default_delim)?;
                 let mut ddesc = Vec::new();
@@ -1621,7 +1623,7 @@ impl CG {
                     Some(n) => Some(self.var_id(n)?),
                     None => None,
                 };
-                self.emit(Ins::StrSplit { src: ssrc, default_delim: dflt, dests: ddesc, tally: t });
+                self.emit(Ins::StrSplit { src: ssrc, default_delim: dflt, dests: ddesc, tally: t, all: *all });
             }
 
             Stmt::Inspect { v, tally, replace } => {
