@@ -50,13 +50,12 @@ fn abs_scaled(scaled: i64) -> i64 {
 /// truncated to the low-order `nd` digits (overflowing high-order digits
 /// are dropped, matching how fixed-width fields behave).
 fn trunc_digits(scaled: i64, nd: i32, dec: i32) -> i64 {
+    let _ = dec; // a value is at the field's decimal places already
     let a = abs_scaled(scaled);
-    let shift = (2 - dec).max(0); // the VM's numeric form is scaled by 100
-    let v = a / pow10(shift as i64);
-    v % pow10(nd.clamp(0, 18) as i64)
+    if nd >= 19 { a } else { a % pow10(nd.clamp(0, 18) as i64) }
 }
 
-/// Encode a scaled (x100) value into `ndigits` zoned decimal bytes.
+/// Encode a value (at the field's decimal places) into `ndigits` zoned decimal bytes.
 ///
 /// Negative values (only when the PIC carried `S`) use the ASCII
 /// overpunch convention on the LAST byte: digit 0 -> '{' (0x7B),
@@ -79,7 +78,7 @@ pub fn encode_zoned(scaled: i64, spec: &NumSpec) -> Vec<u8> {
     out
 }
 
-/// Decode zoned decimal bytes back to a scaled (x100) value.
+/// Decode zoned decimal bytes back to a value at the field's decimal places.
 ///
 /// STRICT: every one of the `ndigits` bytes must be '0'-'9', except the
 /// last byte which may carry a negative overpunch ('{' or 'A'-'I').
@@ -108,11 +107,11 @@ pub fn decode_zoned(bytes: &[u8], spec: &NumSpec) -> i64 {
         };
         d = d.saturating_mul(10).saturating_add(digit);
     }
-    let v = d.saturating_mul(pow10((2 - spec.dec).max(0) as i64));
+    let v = d;
     if neg { -v } else { v }
 }
 
-/// Encode a scaled (x100) value into packed-decimal (COMP-3) bytes.
+/// Encode a value (at the field's decimal places) into packed-decimal (COMP-3) bytes.
 ///
 /// Nibble stream, most significant first: optional leading 0 nibble when
 /// (ndigits + 1) is odd, then the `ndigits` digits, then the sign nibble
@@ -144,7 +143,7 @@ pub fn encode_comp3(scaled: i64, spec: &NumSpec) -> Vec<u8> {
     out
 }
 
-/// Decode packed-decimal (COMP-3) bytes back to a scaled (x100) value.
+/// Decode packed-decimal (COMP-3) bytes back to a value at the field's decimal places.
 /// The final nibble is the sign ('D' -> negative); leading pad nibbles
 /// contribute nothing.
 pub fn decode_comp3(bytes: &[u8], spec: &NumSpec) -> i64 {
@@ -163,7 +162,7 @@ pub fn decode_comp3(bytes: &[u8], spec: &NumSpec) -> i64 {
         Some(&b) => (b & 0xF) == 0xD,
         None => false,
     };
-    let v = d.saturating_mul(pow10((2 - spec.dec).max(0) as i64));
+    let v = d;
     if neg { -v } else { v }
 }
 
@@ -200,18 +199,18 @@ mod tests {
 
     #[test]
     fn zoned_basic_and_overpunch() {
-        // values are SCALED by 100 throughout: 1250 = 12.50, -12300 = -123.00
+        // values are at the field's decimal places: 1250 in 9(3)V99 = 12.50
         assert_eq!(encode_zoned(1250, &z(5, 2, false)), b"01250");
-        assert_eq!(encode_zoned(-12300, &z(3, 0, true)), b"12C"); // 'C' = digit 3 negative
+        assert_eq!(encode_zoned(-123, &z(3, 0, true)), b"12C"); // 'C' = digit 3 negative
         assert_eq!(encode_zoned(0, &z(3, 0, true)), b"000");
-        assert_eq!(encode_zoned(-100, &z(3, 0, true)), b"00A");   // -1.00 -> overpunch 'A'
-        assert_eq!(encode_zoned(-10000, &z(3, 0, true)), b"10{");  // digit 0 -> '{'
+        assert_eq!(encode_zoned(-1, &z(3, 0, true)), b"00A");
+        assert_eq!(encode_zoned(-100, &z(3, 0, true)), b"10{");  // digit 0 -> '{'
         assert_eq!(encode_zoned(-4567, &z(4, 2, false)), b"4567"); // unsigned drops sign
-        // round trips
+        assert_eq!(encode_zoned(549398711, &z(9, 3, false)), b"549398711");
         for (v, nd, dec, sg) in [
-            (1250i64, 5, 2, false), (-12300, 3, 0, true), (-100, 3, 0, true),
-            (-10000, 3, 0, true), (9900, 4, 0, true), (-9900, 4, 0, true),
-            (0, 6, 2, true),
+            (1250i64, 5, 2, false), (-123, 3, 0, true), (-1, 3, 0, true),
+            (-100, 3, 0, true), (99, 4, 0, true), (-99, 4, 0, true),
+            (0, 6, 2, true), (123456789012345678, 18, 0, false),
         ] {
             let s = z(nd, dec, sg);
             assert_eq!(decode_zoned(&encode_zoned(v, &s), &s), v, "rt {}", v);
@@ -224,31 +223,31 @@ mod tests {
         assert_eq!(decode_zoned(b"1Z3", &z(3, 0, true)), 0); // overpunch mid-field is garbage
         assert_eq!(decode_zoned(b"12 ", &z(3, 0, true)), 0); // space mid-field is garbage
         // overpunch only on the last byte
-        assert_eq!(decode_zoned(b"12C", &z(3, 0, true)), -12300);
-        assert_eq!(decode_zoned(b"12{", &z(3, 0, true)), -12000); // '{' = digit 0, negative
+        assert_eq!(decode_zoned(b"12C", &z(3, 0, true)), -123);
+        assert_eq!(decode_zoned(b"12{", &z(3, 0, true)), -120); // '{' = digit 0, negative
         assert_eq!(decode_zoned(b"12 ", &z(4, 0, true)), 0);
     }
 
     #[test]
     fn packed_basic() {
-        // S9(4) 1234 (scaled 123400) -> 0x01 0x23 0x4C
-        assert_eq!(encode_comp3(123400, &p(4, 0, true)), vec![0x01, 0x23, 0x4C]);
+        // S9(4) 1234 -> 0x01 0x23 0x4C
+        assert_eq!(encode_comp3(1234, &p(4, 0, true)), vec![0x01, 0x23, 0x4C]);
         // S9(4) -567 -> 0x00 0x56 0x7D
-        assert_eq!(encode_comp3(-56700, &p(4, 0, true)), vec![0x00, 0x56, 0x7D]);
+        assert_eq!(encode_comp3(-567, &p(4, 0, true)), vec![0x00, 0x56, 0x7D]);
         // S9(2) -7 -> odd nibble count gets a leading 0 pad: 0x00 0x7D
-        assert_eq!(encode_comp3(-700, &p(2, 0, true)), vec![0x00, 0x7D]);
+        assert_eq!(encode_comp3(-7, &p(2, 0, true)), vec![0x00, 0x7D]);
         // S9(3) 123 -> nd+1 = 4 nibbles, even, no pad: 1,2,3,C -> 0x12 0x3C
-        assert_eq!(encode_comp3(12300, &p(3, 0, true)), vec![0x12, 0x3C]);
+        assert_eq!(encode_comp3(123, &p(3, 0, true)), vec![0x12, 0x3C]);
         // unsigned: sign nibble always C even for negative values
-        assert_eq!(encode_comp3(-123400, &p(4, 0, false)), vec![0x01, 0x23, 0x4C]);
+        assert_eq!(encode_comp3(-1234, &p(4, 0, false)), vec![0x01, 0x23, 0x4C]);
     }
 
     #[test]
     fn packed_round_trips() {
         for (v, nd, dec, sg) in [
-            (123400i64, 4, 0, true), (-56700, 4, 0, true), (-700, 2, 0, true),
-            (12300, 3, 0, true), (0, 4, 0, true), (9900, 4, 0, true),
-            (-9900, 4, 0, true), (100i64, 1, 0, true), (-100, 1, 0, true),
+            (1234i64, 4, 0, true), (-567, 4, 0, true), (-7, 2, 0, true),
+            (123, 3, 0, true), (0, 4, 0, true), (99, 4, 0, true),
+            (-99, 4, 0, true), (1i64, 1, 0, true), (-1, 1, 0, true),
             (1250, 5, 2, true), (-1234, 6, 3, true),
         ] {
             let s = p(nd, dec, sg);
@@ -259,8 +258,8 @@ mod tests {
     #[test]
     fn overflow_truncates_to_field() {
         // S9(3) can hold 3 digits; 12345 stores as 345 (high digits dropped)
-        assert_eq!(encode_zoned(1234500, &z(3, 0, true)), b"345");
+        assert_eq!(encode_zoned(12345, &z(3, 0, true)), b"345");
         let s = z(3, 0, true);
-        assert_eq!(decode_zoned(&encode_zoned(1234500, &s), &s), 34500);
+        assert_eq!(decode_zoned(&encode_zoned(12345, &s), &s), 345);
     }
 }

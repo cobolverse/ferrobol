@@ -128,14 +128,14 @@ variables), and `88`-level condition names (`VALUE n`, `VALUE n THRU m`,
 `VALUE "literal"`). Alphanumerics are space-padded to fixed length and
 displayed in full, trailing spaces included; numerics are zero-padded
 per the PIC on display (a signed PIC shows `+` or `-` in front) and
-stored as exact i64 fixed-point scaled by 100. `USAGE INDEX` items
+stored as exact integers at the field's own decimal places (up to 18
+digits; an i64 whose scale the compiler knows). `USAGE INDEX` items
 (numeric, subscript-friendly) and `REDEFINES` overlays are supported.
 Fixed-size binary usages carry their size in place of a `PIC`:
 `BINARY-CHAR` (3 digits), `BINARY-SHORT` / `SIGNED-SHORT` /
 `UNSIGNED-SHORT` (5), `BINARY-LONG` / `SIGNED-INT` / `UNSIGNED-INT` (10),
 `BINARY-DOUBLE` / `BINARY-LONG-LONG` / `BINARY-C-LONG` / `SIGNED-LONG`
-(19 signed, 20 unsigned); values past about 9.2e16 overflow the scaled
-i64.
+(19 signed, 20 unsigned); values past 18 digits overflow the i64.
 A store fits the value to the receiving `PIC` the way COBOL does
 without `ROUNDED`: decimal places the field lacks are truncated and
 high-order integer digits it can't hold are dropped (`COMPUTE Q = 7 / 2`
@@ -232,7 +232,7 @@ rt_pack). An item whose bytes nothing in the program can see (no group
   away from zero), e.g. `COMPUTE B = A / 3 ROUNDED` with `B PIC 9(3)`
 - `USAGE COMP-3` / `PACKED-DECIMAL` on numeric items: parsed and
   validated (alphanumeric items are a compile error). Values are held
-  in the compiler's scaled-numeric form; when the item participates in
+  at the field's decimal places like any number; when the item participates in
   a byte-level REDEFINES pair the shared buffer uses true packed-byte
   storage (digit nibbles + low-order sign nibble `C`/`D`).
 - `COPY bookname [REPLACING ...].` — copybooks are searched in the

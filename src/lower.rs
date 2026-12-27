@@ -127,14 +127,14 @@ fn odo_item(name: &str) -> Option<Item> {
     let (fixed, elem, _, dep) = CTX.with(|c| c.borrow().odo_group.get(name).cloned())?;
     let len = Expr::Bin {
         op: '+',
-        lhs: Box::new(Expr::Num(fixed as i64 * 100)),
+        lhs: Box::new(Expr::Num(Dec::int(fixed as i64))),
         rhs: Box::new(Expr::Bin {
             op: '*',
             lhs: Box::new(Expr::Var(dep)),
-            rhs: Box::new(Expr::Num(elem as i64 * 100)),
+            rhs: Box::new(Expr::Num(Dec::int(elem as i64))),
         }),
     };
-    Some(Item::RefMod(RefMod { name: name.to_string(), subs: None, start: Expr::Num(100), len: Some(len) }))
+    Some(Item::RefMod(RefMod { name: name.to_string(), subs: None, start: Expr::Num(Dec::int(1)), len: Some(len) }))
 }
 
 fn alnum_len(name: &str) -> Option<usize> {
@@ -628,7 +628,7 @@ fn data_value(v: &cf::Value, alnum: bool, len: i32, pos: Pos) -> R<Option<Item>>
     Ok(match v {
         cf::Value::Literal { lit } => Some(literal_item(lit, pos)?),
         cf::Value::Figurative { fig, all: _ } => match fig {
-            cf::Figurative::Zero => Some(Item::Num(0)),
+            cf::Figurative::Zero => Some(Item::Num(Dec::ZERO)),
             cf::Figurative::Space => fill(' '),
             // raw bytes: as a Str, the native backend would store U+00FF as
             // two UTF-8 bytes
@@ -676,7 +676,7 @@ fn lower_88(it: &cf::DataItem, name: &str, one: Option<&cf::CondValue>) -> R<Dat
             None if it.condition_values.len() == 1 => &it.condition_values[0],
             None => return err(it.pos, format!("88 {} has no VALUE", name)),
         };
-        let num = |v: &cf::Value| -> R<Option<i64>> {
+        let num = |v: &cf::Value| -> R<Option<Dec>> {
             match v {
                 cf::Value::Literal { lit } if lit.kind == cf::LitKind::Numeric => {
                     Ok(Some(scaled(lit, it.pos)?))
@@ -684,7 +684,7 @@ fn lower_88(it: &cf::DataItem, name: &str, one: Option<&cf::CondValue>) -> R<Dat
                 cf::Value::Figurative {
                     fig: cf::Figurative::Zero,
                     ..
-                } => Ok(Some(0)),
+                } => Ok(Some(Dec::ZERO)),
                 _ => Ok(None),
             }
         };
@@ -788,8 +788,8 @@ fn lower_fd(fd: &cf::FileDescription, env: &cf::Environment) -> R<(DataItem, Fil
 
 // ---------------------------------------------------------------- literals
 
-/// A numeric literal scaled by 100 (fraction digits past two are dropped).
-fn scaled(lit: &cf::Literal, pos: Pos) -> R<i64> {
+/// A numeric literal, with its own decimal places (at most 18 digits).
+fn scaled(lit: &cf::Literal, pos: Pos) -> R<Dec> {
     if lit.kind != cf::LitKind::Numeric {
         return err(
             pos,
@@ -803,26 +803,18 @@ fn scaled(lit: &cf::Literal, pos: Pos) -> R<i64> {
         _ => (false, v),
     };
     let (ip, fp) = v.split_once('.').unwrap_or((v, ""));
-    let fp2: String = fp.chars().chain("00".chars()).take(2).collect();
-    let ipn: i64 = if ip.is_empty() { Ok(0) } else { ip.parse() }.map_err(|_| {
-        format!(
-            "line {}: numeric literal {} is too large",
-            pos.line, lit.text
-        )
-    })?;
-    let fpn: i64 = fp2
-        .parse()
-        .map_err(|_| format!("line {}: bad numeric literal {}", pos.line, lit.text))?;
-    let n = ipn
-        .checked_mul(100)
-        .and_then(|x| x.checked_add(fpn))
-        .ok_or_else(|| {
-            format!(
-                "line {}: numeric literal {} is too large",
-                pos.line, lit.text
-            )
-        })?;
-    Ok(if neg { -n } else { n })
+    let ip = ip.trim_start_matches('0');
+    let digits = format!("{}{}", ip, fp);
+    if digits.len() > 18 || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return err(
+            pos,
+            format!("numeric literal {} is too large (18 digits at most)", lit.text),
+        );
+    }
+    let m: i64 = if digits.is_empty() { 0 } else {
+        digits.parse().map_err(|_| format!("line {}: bad numeric literal {}", pos.line, lit.text))?
+    };
+    Ok(Dec { m: if neg { -m } else { m }, s: fp.len() as i32 })
 }
 
 fn hex_bytes(lit: &cf::Literal, pos: Pos) -> R<Vec<u8>> {
@@ -938,7 +930,7 @@ fn operand_pos(op: &cf::Operand) -> Pos {
 /// is moved to or compared with, when that is known).
 fn figurative(fig: cf::Figurative, n: usize, pos: Pos) -> R<Item> {
     let c = match fig {
-        cf::Figurative::Zero => return Ok(Item::Num(0)),
+        cf::Figurative::Zero => return Ok(Item::Num(Dec::ZERO)),
         cf::Figurative::Space => ' ',
         // raw bytes: as a Str, the native backend would store U+00FF as two
         // UTF-8 bytes
@@ -1067,7 +1059,7 @@ fn lower_expr(e: &cf::Expr) -> R<Expr> {
             Expr::Num(n) => Ok(Expr::Num(-n)),
             x => Ok(Expr::Bin {
                 op: '-',
-                lhs: Box::new(Expr::Num(0)),
+                lhs: Box::new(Expr::Num(Dec::ZERO)),
                 rhs: Box::new(x),
             }),
         },
@@ -1083,18 +1075,18 @@ fn lower_expr(e: &cf::Expr) -> R<Expr> {
                     // (1 / that for a negative n)
                     let x = lower_expr(left)?;
                     let n = match lower_expr(right)? {
-                        Expr::Num(n) if n % 100 == 0 && (n / 100).abs() <= 64 => n / 100,
+                        Expr::Num(n) if n.whole().is_some_and(|w| w.abs() <= 64) => n.whole().unwrap(),
                         _ => return err(cur_pos(),
                             "exponentiation (**) needs a whole-number literal exponent"),
                     };
-                    let mut e = Expr::Num(100);
+                    let mut e = Expr::Num(Dec::int(1));
                     for k in 0..n.abs() {
                         e = if k == 0 { x.clone() } else {
                             Expr::Bin { op: '*', lhs: Box::new(e), rhs: Box::new(x.clone()) }
                         };
                     }
                     if n < 0 {
-                        e = Expr::Bin { op: '/', lhs: Box::new(Expr::Num(100)), rhs: Box::new(e) };
+                        e = Expr::Bin { op: '/', lhs: Box::new(Expr::Num(Dec::int(1))), rhs: Box::new(e) };
                     }
                     return Ok(e);
                 }
@@ -1140,7 +1132,10 @@ fn fn_item(call: &cf::FunctionCall, pos: Pos) -> R<Item> {
             name,
             "LENGTH" | "INTEGER" | "INTEGER-PART" | "MOD" | "REM" | "STORED-CHAR-LENGTH"
         );
-        let mut d = plain_item("FN", 1, false, 18, if integer { 0 } else { 2 }, None);
+        // 18 digits; the code generator splits them between integer and
+        // decimal places as the expression's own type does
+        let mut d = plain_item("FN", 1, false, if integer { 18 } else { 16 },
+                               if integer { 0 } else { 2 }, None);
         d.signed = !matches!(name, "LENGTH" | "STORED-CHAR-LENGTH");
         let var = add_hidden(d);
         push_pre(Stmt::Compute {
@@ -1185,8 +1180,8 @@ fn fn_item(call: &cf::FunctionCall, pos: Pos) -> R<Item> {
         Item::RefMod(r) => {
             let whole = alnum_len(&r.name).unwrap_or(20);
             let n = match (&r.start, &r.len) {
-                (_, Some(Expr::Num(n))) => Some((n / 100).max(1) as usize),
-                (Expr::Num(s), None) => Some(whole.saturating_sub((s / 100).max(1) as usize - 1)),
+                (_, Some(Expr::Num(n))) => Some(n.at(0).max(1) as usize),
+                (Expr::Num(s), None) => Some(whole.saturating_sub(s.at(0).max(1) as usize - 1)),
                 _ => None,
             };
             match n {
@@ -1651,14 +1646,7 @@ fn lower_stmt_one(st: &cf::Statement) -> R<Vec<Stmt>> {
                     if sub.is_some() {
                         return err(pos, "ROUNDED MODE on a subscripted item is not supported");
                     }
-                    // the unrounded result, then rounded into the item
-                    let mut d = plain_item("RND", 1, false, 18, 2, None);
-                    d.signed = true;
-                    let tmp = add_hidden(d);
-                    return Ok(vec![
-                        Stmt::Compute { var: tmp.clone(), sub: None, expr: lower_expr(expr)?, rounded: false },
-                        Stmt::RoundStore { src: tmp, dst: var, mode },
-                    ]);
+                    return one(Stmt::RoundStore { expr: lower_expr(expr)?, dst: var, mode });
                 }
             }
             one(Stmt::Compute {
@@ -2086,11 +2074,8 @@ fn lower_stmt_one(st: &cf::Statement) -> R<Vec<Stmt>> {
 fn literal_arg(lit: &cf::Literal, pos: Pos) -> R<String> {
     let d = match literal_item(lit, pos)? {
         Item::Num(n) => {
-            let ip = (n / 100).unsigned_abs();
-            let int_digits = (ip.to_string().len() as i32).max(1);
-            let dec_digits = if n % 100 != 0 { 2 } else { 0 };
-            let mut d = plain_item("LIT", 1, false, int_digits, dec_digits, Some(Item::Num(n)));
-            d.signed = n < 0;
+            let mut d = plain_item("LIT", 1, false, n.int_digits(), n.s, Some(Item::Num(n)));
+            d.signed = n.m < 0;
             d
         }
         Item::Str(s) => {
@@ -2429,7 +2414,7 @@ fn lower_perform(
     match kind {
         cf::PerformKind::Times { count } => {
             let n = match item(count, pos)? {
-                Item::Num(n) if n >= 0 && n % 100 == 0 => n / 100,
+                Item::Num(n) if n.whole().is_some_and(|w| w >= 0) => n.whole().unwrap(),
                 _ => return err(pos, "PERFORM ... TIMES needs a whole-number literal count"),
             };
             Ok(vec![Stmt::PerformTimes { count: n, body }])

@@ -1,4 +1,4 @@
-compiled T (3 data items, 1 paragraphs, 14 instructions)
+compiled T (3 data items, 1 paragraphs, 15 instructions)
 A=037.50
 B=025.00
 C=00937.50

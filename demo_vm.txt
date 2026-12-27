@@ -1,4 +1,4 @@
-compiled PAYROLL (10 data items, 1 paragraphs, 78 instructions)
+compiled PAYROLL (10 data items, 1 paragraphs, 80 instructions)
 === PAYROLL DEMO ===
 Employee: ADA LOVELACE
 GROSS PAY  = 00937.50

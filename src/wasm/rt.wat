@@ -173,11 +173,22 @@
   (call $digits (local.get $v) (local.get $p) (local.get $n))
   (local.get $p))
 
-;; Format scaled $v at $dst as DISPLAY shows a field of $int digits and
-;; $dec decimal places; $plus puts a + before a value that isn't negative.
-;; Returns the length.
+;; 10 to the power $k (0..18).
+(func $pow10 (param $k i32) (result i64) (local $r i64)
+  (local.set $r (i64.const 1))
+  (block $done
+    (loop $more
+      (br_if $done (i32.lt_s (local.get $k) (i32.const 1)))
+      (local.set $r (i64.mul (local.get $r) (i64.const 10)))
+      (local.set $k (i32.sub (local.get $k) (i32.const 1)))
+      (br $more)))
+  (local.get $r))
+
+;; Format $v, a number at $dec decimal places, at $dst as DISPLAY shows a
+;; field of $int digits and $dec decimal places; $plus puts a + before a
+;; value that isn't negative. Returns the length.
 (func $format (param $v i64) (param $int i32) (param $dec i32) (param $plus i32) (param $dst i32)
-              (result i32) (local $p i32) (local $f i64)
+              (result i32) (local $p i32) (local $f i64) (local $u i64)
   (local.set $p (local.get $dst))
   (if (i64.lt_s (local.get $v) (i64.const 0))
     (then
@@ -189,19 +200,16 @@
         (then
           (i32.store8 (local.get $p) (i32.const '+'))
           (local.set $p (i32.add (local.get $p) (i32.const 1)))))))
-  (local.set $p (call $number (i64.div_u (local.get $v) (i64.const 100)) (local.get $int) (local.get $p)))
+  (if (i32.lt_s (i32.const 18) (local.get $dec)) (then (local.set $dec (i32.const 18))))
+  (local.set $u (call $pow10 (local.get $dec)))
+  (local.set $p (call $number (i64.div_u (local.get $v) (local.get $u)) (local.get $int) (local.get $p)))
   (if (local.get $dec)
     (then
       (i32.store8 (local.get $p) (i32.const '.'))
       (local.set $p (i32.add (local.get $p) (i32.const 1)))
       (memory.fill (local.get $p) (i32.const '0') (local.get $dec))
-      (local.set $f (i64.rem_u (local.get $v) (i64.const 100)))
-      (if (i32.eq (local.get $dec) (i32.const 1))
-        (then
-          (call $digits (i64.div_u (local.get $f) (i64.const 10))
-                        (i32.add (local.get $p) (i32.const 1)) (i32.const 1)))
-        (else
-          (call $digits (local.get $f) (i32.add (local.get $p) (i32.const 2)) (i32.const 2))))
+      (local.set $f (i64.rem_u (local.get $v) (local.get $u)))
+      (call $digits (local.get $f) (i32.add (local.get $p) (local.get $dec)) (local.get $dec))
       (local.set $p (i32.add (local.get $p) (local.get $dec)))))
   (i32.sub (local.get $p) (local.get $dst)))
 
@@ -302,7 +310,7 @@
     (local.set $v (i64.shr_u (local.get $v) (i64.const 8)))
     (br_if $more (local.get $n))))
 
-;; Round scaled $v to a multiple of $m, half away from zero.
+;; Round $v to a multiple of $m, half away from zero.
 (func $round (param $v i64) (param $m i64) (result i64) (local $h i64)
   (local.set $h (i64.div_u (local.get $m) (i64.const 2)))
   (if (i64.lt_s (local.get $v) (i64.const 0))
@@ -315,11 +323,12 @@
 (func $min (param $a i64) (param $b i64) (result i64)
   (select (local.get $a) (local.get $b) (i64.lt_s (local.get $a) (local.get $b))))
 
-;; The number written in $l bytes of text at $p, scaled: [spaces][sign]
-;; digits[.digits][spaces][sign][spaces]. An integer or decimal part that
-;; isn't all digits counts as 0.
-(func $parse (param $p i32) (param $l i32) (result i64)
+;; The number written in $l bytes of text at $p, at $dec decimal places:
+;; [spaces][sign]digits[.digits][spaces][sign][spaces]. An integer or
+;; decimal part that isn't all digits counts as 0.
+(func $parse (param $p i32) (param $l i32) (param $dec i32) (result i64)
              (local $c i32) (local $neg i32) (local $i i64) (local $f i64) (local $end i32) (local $k i32)
+             (local $n i32) (local $bad i32)
   (local.set $end (i32.add (local.get $p) (local.get $l)))
   (block $ltrim
     (loop $more
@@ -365,17 +374,28 @@
           (local.set $i (i64.add (i64.mul (local.get $i) (i64.const 10)) (i64.extend_i32_u (local.get $c))))))
       (br $more)))
   (if (local.get $k) (then (local.set $i (i64.const 0))))
-  (if (i32.lt_u (local.get $p) (local.get $end))
-    (then
+  ;; the first $dec digits of the decimal part, padded with zeros
+  (block $frac_done
+    (loop $more
+      (br_if $frac_done (i32.ge_u (local.get $p) (local.get $end)))
       (local.set $c (i32.sub (i32.load8_u (local.get $p)) (i32.const '0')))
-      (local.set $k (i32.const 0))
-      (if (i32.lt_u (i32.add (local.get $p) (i32.const 1)) (local.get $end))
-        (then (local.set $k (i32.sub (i32.load8_u offset=1 (local.get $p)) (i32.const '0')))))
-      (if (i32.and (i32.le_u (local.get $c) (i32.const 9)) (i32.le_u (local.get $k) (i32.const 9)))
-        (then
-          (local.set $f (i64.extend_i32_u
-            (i32.add (i32.mul (local.get $c) (i32.const 10)) (local.get $k))))))))
-  (local.set $i (i64.add (i64.mul (local.get $i) (i64.const 100)) (local.get $f)))
+      (local.set $p (i32.add (local.get $p) (i32.const 1)))
+      (if (i32.gt_u (local.get $c) (i32.const 9))
+        (then (local.set $bad (i32.const 1)))
+        (else
+          (if (i32.lt_s (local.get $n) (local.get $dec))
+            (then
+              (local.set $f (i64.add (i64.mul (local.get $f) (i64.const 10)) (i64.extend_i32_u (local.get $c))))
+              (local.set $n (i32.add (local.get $n) (i32.const 1)))))))
+      (br $more)))
+  (if (local.get $bad) (then (local.set $f (i64.const 0)) (local.set $n (local.get $dec))))
+  (block $pad_done
+    (loop $more
+      (br_if $pad_done (i32.eqz (i32.lt_s (local.get $n) (local.get $dec))))
+      (local.set $f (i64.mul (local.get $f) (i64.const 10)))
+      (local.set $n (i32.add (local.get $n) (i32.const 1)))
+      (br $more)))
+  (local.set $i (i64.add (i64.mul (local.get $i) (call $pow10 (local.get $dec))) (local.get $f)))
   (if (local.get $neg) (then (return (i64.sub (i64.const 0) (local.get $i)))))
   (local.get $i))
 

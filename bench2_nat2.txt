@@ -1,2 +1,2 @@
-compiled BENCH2 (6 data items, 1 paragraphs, 35 instructions)
+compiled BENCH2 (6 data items, 1 paragraphs, 47 instructions)
 X=000000004.00

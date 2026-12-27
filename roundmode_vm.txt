@@ -1,4 +1,4 @@
-compiled ROUNDMODE (10 data items, 1 paragraphs, 385 instructions)
+compiled ROUNDMODE (3 data items, 1 paragraphs, 308 instructions)
 +004
 -004
 -004

@@ -1,4 +1,4 @@
-compiled CONFORM27 (15 data items, 1 paragraphs, 95 instructions)
+compiled CONFORM27 (15 data items, 1 paragraphs, 87 instructions)
 04 07
 [AB/AB CD ***]
 -03
