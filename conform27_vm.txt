@@ -1,0 +1,11 @@
+compiled CONFORM27 (15 data items, 1 paragraphs, 95 instructions)
+04 07
+[AB/AB CD ***]
+-03
++02
+-02
+-12.50
+[0042  ][123]
+EQUAL
+DIFFER
+EQUAL

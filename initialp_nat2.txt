@@ -1,0 +1,8 @@
+compiled INITIALP (7 data items, 3 paragraphs, 3 programs, 62 instructions)
+SUBI 1 [    ] 0
+SUBK 1
+SUBI 1 [    ] 0
+SUBK 2
+SUBI 1 [    ] 0
+SUBK 3
+K 3

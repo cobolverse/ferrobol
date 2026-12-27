@@ -1,0 +1,4 @@
+compiled EXTEND (2 data items, 1 paragraphs, 30 instructions)
+FIRST
+ADDED
+THIRD

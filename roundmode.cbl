@@ -1,0 +1,32 @@
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. ROUNDMODE.
+      * COMPUTE ... ROUNDED MODE IS (issue 27, A08).
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 A PIC S9(3).
+       01 B PIC S9(3)V9.
+       01 V PIC S9(3)V99.
+       PROCEDURE DIVISION.
+           MOVE 3.5 TO V.
+           COMPUTE A ROUNDED MODE IS NEAREST-EVEN = V.
+           DISPLAY A.
+           MOVE -3.5 TO V.
+           COMPUTE A ROUNDED MODE IS NEAREST-EVEN = V.
+           DISPLAY A.
+           COMPUTE A ROUNDED MODE IS TOWARD-LESSER = V.
+           DISPLAY A.
+           MOVE 1.25 TO V.
+           COMPUTE B ROUNDED MODE IS NEAREST-EVEN = V.
+           DISPLAY B.
+           MOVE 1.35 TO V.
+           COMPUTE B ROUNDED MODE IS NEAREST-EVEN = V.
+           DISPLAY B.
+           MOVE -1.21 TO V.
+           COMPUTE B ROUNDED MODE IS AWAY-FROM-ZERO = V.
+           DISPLAY B.
+           COMPUTE B ROUNDED MODE IS TOWARD-GREATER = V.
+           DISPLAY B.
+           MOVE 2.5 TO V.
+           COMPUTE A ROUNDED MODE IS NEAREST-AWAY-FROM-ZERO = V.
+           DISPLAY A.
+           STOP RUN.

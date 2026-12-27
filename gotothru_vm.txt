@@ -1,0 +1,11 @@
+compiled GOTOTHRU (2 data items, 12 paragraphs, 2 programs, 52 instructions)
+SUM 10
+A1
+A2
+A3
+A2
+SUBP S1
+SUBP S2
+JUMPER
+B1
+B2, then the run ends

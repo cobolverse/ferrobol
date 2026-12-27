@@ -20,8 +20,8 @@ use cobfront::{CopyLoader, Pos};
 
 /// Intrinsic functions `bytecode` evaluates inside expressions.
 const FUNCS: &[&str] = &[
-    "LENGTH", "INTEGER", "MAX", "MIN", "SUM", "MEAN", "NUMVAL", "MOD", "REM", "ABS",
-    "STORED-CHAR-LENGTH",
+    "LENGTH", "INTEGER", "INTEGER-PART", "MAX", "MIN", "SUM", "MEAN", "NUMVAL", "MOD",
+    "REM", "ABS", "STORED-CHAR-LENGTH",
 ];
 
 /// Intrinsic functions with an alphanumeric result, lowered to a hidden
@@ -41,6 +41,10 @@ struct Ctx {
     pre: Vec<Stmt>,
     /// Length of each alphanumeric item, to size figurative constants.
     alnum_len: HashMap<String, usize>,
+    /// Groups that end with an OCCURS DEPENDING ON table: (bytes without
+    /// the table, bytes of one entry, entries at most, the DEPENDING ON
+    /// item). Such a group is as long as its table is now.
+    odo_group: HashMap<String, (usize, usize, usize, String)>,
     /// The statement being lowered, for errors from places with no position.
     pos: Pos,
     /// Hidden data items the statements need (a CALL literal argument's
@@ -51,6 +55,9 @@ struct Ctx {
     units: Vec<String>,
     /// Counter for unique hidden item names.
     hidden_seq: usize,
+    /// An 88 with several VALUEs is one condition per value: the first
+    /// keeps the name, the others are hidden 88s listed here under it.
+    cond_alts: HashMap<String, Vec<String>>,
 }
 
 /// Declare a hidden data item and return its name. Names start with `__`,
@@ -76,6 +83,58 @@ fn cur_pos() -> Pos {
 
 fn is_unit(name: &str) -> bool {
     CTX.with(|c| c.borrow().units.iter().any(|u| u.eq_ignore_ascii_case(name)))
+}
+
+/// `odo_group` for a program's data: each group whose last subordinate
+/// item, at every level down, is a one-dimensional OCCURS DEPENDING ON.
+fn odo_groups(data: &[DataItem]) -> HashMap<String, (usize, usize, usize, String)> {
+    let parents = crate::ast::layout_parents(data);
+    let mut out = HashMap::new();
+    for (k, d) in data.iter().enumerate() {
+        let (Some(dep), [max]) = (&d.odo, d.occurs.as_slice()) else { continue };
+        let max = (*max).max(1) as usize;
+        let elem = d.elem_size();
+        let mut child = k;
+        while let Some(p) = parents[child] {
+            // the table (or the group holding it) must come last in p
+            let last = (child + 1..data.len()).all(|j| {
+                let mut a = parents[j];
+                while let Some(x) = a {
+                    if x == child {
+                        return true;
+                    }
+                    a = parents[x];
+                }
+                parents[j] != Some(p)
+            });
+            if !last {
+                break;
+            }
+            let len = data[p].len.max(0) as usize;
+            if len < max * elem {
+                break;
+            }
+            out.insert(data[p].name.clone(), (len - max * elem, elem, max, dep.clone()));
+            child = p;
+        }
+    }
+    out
+}
+
+/// A group item as long as its OCCURS DEPENDING ON table is now: the
+/// group's bytes up to that length.
+fn odo_item(name: &str) -> Option<Item> {
+    let (fixed, elem, _, dep) = CTX.with(|c| c.borrow().odo_group.get(name).cloned())?;
+    let len = Expr::Bin {
+        op: '+',
+        lhs: Box::new(Expr::Num(fixed as i64 * 100)),
+        rhs: Box::new(Expr::Bin {
+            op: '*',
+            lhs: Box::new(Expr::Var(dep)),
+            rhs: Box::new(Expr::Num(elem as i64 * 100)),
+        }),
+    };
+    Some(Item::RefMod(RefMod { name: name.to_string(), subs: None, start: Expr::Num(100), len: Some(len) }))
 }
 
 fn alnum_len(name: &str) -> Option<usize> {
@@ -150,6 +209,7 @@ fn lower_unit(p: &cf::Program, out: &mut Vec<Program>) -> R<()> {
 }
 
 fn lower_program(p: &cf::Program) -> R<Program> {
+    CTX.with(|c| c.borrow_mut().cond_alts.clear());
     if p.is_function {
         return err(p.pos, format!("FUNCTION-ID {} is not supported", p.name));
     }
@@ -207,6 +267,7 @@ fn lower_program(p: &cf::Program) -> R<Program> {
             .filter(|d| d.alnum && d.level != 88)
             .map(|d| (d.name.clone(), d.len.max(0) as usize))
             .collect();
+        c.odo_group = odo_groups(&data);
     });
 
     CTX.with(|c| c.borrow_mut().hidden.clear());
@@ -243,6 +304,7 @@ fn lower_program(p: &cf::Program) -> R<Program> {
         files,
         paragraphs,
         linkage,
+        initial: p.attributes.iter().any(|a| a.eq_ignore_ascii_case("INITIAL")),
     })
 }
 
@@ -322,7 +384,20 @@ fn lower_data(
         );
     }
     if it.level == 88 {
-        out.push(lower_88(it, &name)?);
+        if it.condition_any || it.condition_values.len() <= 1 {
+            out.push(lower_88(it, &name, None)?);
+            return Ok(());
+        }
+        // VALUES a b c: a condition per value, true when any is
+        let mut alts = Vec::new();
+        for (k, cv) in it.condition_values.iter().enumerate() {
+            let n = if k == 0 { name.clone() } else { format!("__88{}~{}", k, name) };
+            out.push(lower_88(it, &n, Some(cv))?);
+            if k > 0 {
+                alts.push(n);
+            }
+        }
+        CTX.with(|c| c.borrow_mut().cond_alts.insert(name.clone(), alts));
         return Ok(());
     }
     if let Some(c) = unsupported_clauses(it) {
@@ -420,6 +495,44 @@ fn lower_data(
         };
         signed = *sg;
         sized_by_usage = true;
+    }
+    // COMP-5 holds what its bytes hold, not just the PICTURE's digits;
+    // COMP-X is unsigned big-endian binary, an X picture giving its bytes
+    let mut usage = usage;
+    if let Some(cf::Usage::NativeBinary { word }) = &it.usage {
+        let w = word.to_ascii_uppercase();
+        let x = w == "COMP-X" || w == "COMPUTATIONAL-X";
+        let five = w == "COMP-5" || w == "COMPUTATIONAL-5";
+        if x || five {
+            let bytes = if alnum {
+                int_digits
+            } else {
+                match int_digits + dec_digits {
+                    0..=2 => 1,
+                    3..=4 => 2,
+                    5..=9 => 4,
+                    _ => 8,
+                }
+            };
+            if !matches!(bytes, 1 | 2 | 4 | 8) {
+                return err(it.pos, format!("USAGE {} of {} needs 1, 2, 4 or 8 bytes", word, name));
+            }
+            if x {
+                alnum = false;
+                signed = false;
+                dec_digits = 0;
+                usage = Usage::BinBig;
+            }
+            let full = match (bytes, signed) {
+                (1, _) => 3,
+                (2, _) => 5,
+                (4, _) => 10,
+                (_, true) => 19,
+                _ => 20,
+            };
+            int_digits = full - dec_digits;
+            bin_bytes = bytes;
+        }
     }
     let len_hint = if alnum { int_digits } else { 0 };
     let value = match &it.value {
@@ -532,14 +645,25 @@ fn data_value(v: &cf::Value, alnum: bool, len: i32, pos: Pos) -> R<Option<Item>>
                     format!("VALUE ALL {} needs an alphanumeric PICTURE", lit.text),
                 );
             }
-            Some(Item::Str(
-                lit.value.chars().cycle().take(len as usize).collect(),
-            ))
+            Some(all_fill(lit, len as usize, pos)?)
         }
     })
 }
 
-fn lower_88(it: &cf::DataItem, name: &str) -> R<DataItem> {
+/// `ALL literal` repeated to fill `n` characters. A hex literal repeats the
+/// bytes it stands for, not its hex digits.
+fn all_fill(lit: &cf::Literal, n: usize, pos: Pos) -> R<Item> {
+    if lit.kind == cf::LitKind::Hex {
+        let b = hex_bytes(lit, pos)?;
+        if b.is_empty() {
+            return err(pos, format!("ALL {} needs at least one byte", lit.text));
+        }
+        return Ok(Item::Hex(b.iter().copied().cycle().take(n).collect()));
+    }
+    Ok(Item::Str(lit.value.chars().cycle().take(n).collect()))
+}
+
+fn lower_88(it: &cf::DataItem, name: &str, one: Option<&cf::CondValue>) -> R<DataItem> {
     let mut spec = Cond88Spec {
         any: it.condition_any,
         lo: None,
@@ -547,16 +671,11 @@ fn lower_88(it: &cf::DataItem, name: &str) -> R<DataItem> {
         sval: None,
     };
     if !it.condition_any {
-        if it.condition_values.len() != 1 {
-            return err(
-                it.pos,
-                format!(
-                    "88 {}: only one VALUE (or one THRU range) is supported",
-                    name
-                ),
-            );
-        }
-        let cv = &it.condition_values[0];
+        let cv = match one {
+            Some(cv) => cv,
+            None if it.condition_values.len() == 1 => &it.condition_values[0],
+            None => return err(it.pos, format!("88 {} has no VALUE", name)),
+        };
         let num = |v: &cf::Value| -> R<Option<i64>> {
             match v {
                 cf::Value::Literal { lit } if lit.kind == cf::LitKind::Numeric => {
@@ -890,7 +1009,23 @@ fn arith_operand(op: &cf::Operand, pos: Pos) -> R<Operand> {
     }
 }
 
+fn round_mode(m: &str, pos: Pos) -> R<RoundMode> {
+    Ok(match m.to_ascii_uppercase().as_str() {
+        "AWAY-FROM-ZERO" => RoundMode::AwayFromZero,
+        "NEAREST-AWAY-FROM-ZERO" => RoundMode::NearestAwayFromZero,
+        "NEAREST-EVEN" => RoundMode::NearestEven,
+        "NEAREST-TOWARD-ZERO" => RoundMode::NearestTowardZero,
+        "TOWARD-GREATER" => RoundMode::TowardGreater,
+        "TOWARD-LESSER" => RoundMode::TowardLesser,
+        "TRUNCATION" => RoundMode::Truncation,
+        _ => return err(pos, format!("ROUNDED MODE IS {} is not supported", m)),
+    })
+}
+
 fn target_name(t: &cf::Target) -> R<String> {
+    if t.rounded.as_ref().is_some_and(|r| r.mode.is_some()) {
+        return err(t.ident.pos, "ROUNDED MODE is supported on COMPUTE only");
+    }
     Ok(plain_name(&t.ident)?.to_string())
 }
 
@@ -943,7 +1078,26 @@ fn lower_expr(e: &cf::Expr) -> R<Expr> {
                 cf::BinOp::Sub => '-',
                 cf::BinOp::Mul => '*',
                 cf::BinOp::Div => '/',
-                cf::BinOp::Pow => return err(cur_pos(), "exponentiation (**) is not supported"),
+                cf::BinOp::Pow => {
+                    // x ** n for a whole-number literal n: n multiplications
+                    // (1 / that for a negative n)
+                    let x = lower_expr(left)?;
+                    let n = match lower_expr(right)? {
+                        Expr::Num(n) if n % 100 == 0 && (n / 100).abs() <= 64 => n / 100,
+                        _ => return err(cur_pos(),
+                            "exponentiation (**) needs a whole-number literal exponent"),
+                    };
+                    let mut e = Expr::Num(100);
+                    for k in 0..n.abs() {
+                        e = if k == 0 { x.clone() } else {
+                            Expr::Bin { op: '*', lhs: Box::new(e), rhs: Box::new(x.clone()) }
+                        };
+                    }
+                    if n < 0 {
+                        e = Expr::Bin { op: '/', lhs: Box::new(Expr::Num(100)), rhs: Box::new(e) };
+                    }
+                    return Ok(e);
+                }
             };
             Ok(Expr::Bin {
                 op,
@@ -984,7 +1138,7 @@ fn fn_item(call: &cf::FunctionCall, pos: Pos) -> R<Item> {
         let expr = num_fn_expr(call, pos)?;
         let integer = matches!(
             name,
-            "LENGTH" | "INTEGER" | "MOD" | "REM" | "STORED-CHAR-LENGTH"
+            "LENGTH" | "INTEGER" | "INTEGER-PART" | "MOD" | "REM" | "STORED-CHAR-LENGTH"
         );
         let mut d = plain_item("FN", 1, false, 18, if integer { 0 } else { 2 }, None);
         d.signed = !matches!(name, "LENGTH" | "STORED-CHAR-LENGTH");
@@ -1143,18 +1297,30 @@ fn relation(left: &cf::Expr, op: CmpOp, right: &cf::Expr, pos: Pos) -> R<Cond> {
     })
 }
 
+/// A condition name: true when its item holds any of its VALUEs.
+fn cond_name(ident: &cf::Ident) -> R<Cond> {
+    let first = ident_item(ident)?;
+    let alts = CTX.with(|c| c.borrow().cond_alts.get(&ident.name).cloned());
+    let Some(alts) = alts else {
+        return Ok(Cond::Test { item: first, not: false });
+    };
+    let mut c = Cond::Test { item: first.clone(), not: false };
+    for a in alts {
+        let item = match &first {
+            Item::Sub(_, subs) => Item::Sub(a, subs.clone()),
+            _ => Item::Var(a),
+        };
+        c = Cond::Or(Box::new(c), Box::new(Cond::Test { item, not: false }));
+    }
+    Ok(c)
+}
+
 fn lower_cond(c: &cf::Cond, pos: Pos) -> R<Cond> {
     Ok(match c {
         cf::Cond::Relation { left, op, right } => relation(left, cmp_op(*op), right, pos)?,
-        cf::Cond::Name { ident } => Cond::Test {
-            item: ident_item(ident)?,
-            not: false,
-        },
+        cf::Cond::Name { ident } => cond_name(ident)?,
         cf::Cond::Not { cond } => match cond.as_ref() {
-            cf::Cond::Name { ident } => Cond::Test {
-                item: ident_item(ident)?,
-                not: true,
-            },
+            cf::Cond::Name { ident } => Cond::Not(Box::new(cond_name(ident)?)),
             // NOT A > B and NOT (A > B) alike: compare with the opposite operator
             cf::Cond::Relation { left, op, right } => {
                 relation(left, cmp_op(op.negate()), right, pos)?
@@ -1334,15 +1500,31 @@ fn lower_stmt_one(st: &cf::Statement) -> R<Vec<Stmt>> {
                 let n = alnum_len(&t.name);
                 let src = match (from, n) {
                     (cf::Operand::AllLiteral { lit }, Some(n)) if !lit.value.is_empty() => {
-                        Item::Str(lit.value.chars().cycle().take(n).collect())
+                        all_fill(lit, n, pos)?
+                    }
+                    // a group ending in an OCCURS DEPENDING ON table sends
+                    // only the entries it has now
+                    (cf::Operand::Ident { ident }, _) if ident.subscripts.is_empty()
+                        && ident.refmod.is_none() && ident.qualifiers.is_empty() =>
+                    {
+                        match odo_item(&ident.name) {
+                            Some(it) => it,
+                            None => item_len(from, pos, n.unwrap_or(10))?,
+                        }
                     }
                     _ => item_len(from, pos, n.unwrap_or(10))?,
                 };
                 let (dst, sub) = ident_subs(t)?;
-                let refmod = match &t.refmod {
+                let mut refmod = match &t.refmod {
                     Some(r) => Some(refmod_parts(r)?),
                     None => None,
                 };
+                // and receives only that many
+                if refmod.is_none() && sub.is_none() {
+                    if let Some(Item::RefMod(r)) = odo_item(&dst) {
+                        refmod = Some((r.start, r.len));
+                    }
+                }
                 out.push(Stmt::Move { src, dst, sub, refmod });
             }
             Ok(out)
@@ -1463,6 +1645,22 @@ fn lower_stmt_one(st: &cf::Statement) -> R<Vec<Stmt>> {
                 return err(pos, "COMPUTE with several targets is not supported");
             };
             let (var, sub) = ident_ref(&t.ident)?;
+            if let Some(mode) = t.rounded.as_ref().and_then(|r| r.mode.as_deref()) {
+                let mode = round_mode(mode, pos)?;
+                if mode != RoundMode::NearestAwayFromZero {
+                    if sub.is_some() {
+                        return err(pos, "ROUNDED MODE on a subscripted item is not supported");
+                    }
+                    // the unrounded result, then rounded into the item
+                    let mut d = plain_item("RND", 1, false, 18, 2, None);
+                    d.signed = true;
+                    let tmp = add_hidden(d);
+                    return Ok(vec![
+                        Stmt::Compute { var: tmp.clone(), sub: None, expr: lower_expr(expr)?, rounded: false },
+                        Stmt::RoundStore { src: tmp, dst: var, mode },
+                    ]);
+                }
+            }
             one(Stmt::Compute {
                 var,
                 sub,
@@ -1783,7 +1981,8 @@ fn lower_stmt_one(st: &cf::Statement) -> R<Vec<Stmt>> {
             for e in entries {
                 let mode = match e.mode {
                     cf::OpenMode::Input => FileMode::Input,
-                    cf::OpenMode::Output | cf::OpenMode::Extend | cf::OpenMode::InputOutput => {
+                    cf::OpenMode::Extend => FileMode::Extend,
+                    cf::OpenMode::Output | cf::OpenMode::InputOutput => {
                         FileMode::Output
                     }
                 };
@@ -1817,7 +2016,7 @@ fn lower_stmt_one(st: &cf::Statement) -> R<Vec<Stmt>> {
                 let n = alnum_len(&record).unwrap_or(10);
                 let src = match f {
                     cf::Operand::AllLiteral { lit } if !lit.value.is_empty() => {
-                        Item::Str(lit.value.chars().cycle().take(n).collect())
+                        all_fill(lit, n, pos)?
                     }
                     _ => item_len(f, pos, n)?,
                 };
@@ -2181,7 +2380,13 @@ fn lower_evaluate(
                     }
                     ors(cond, &mut alts);
                     for a in alts {
-                        out_whens.push((eval_when_cond(a, pos)?, body.clone()));
+                        // a plain condition, AND and NOT included
+                        let w = match eval_when_cond(a, pos) {
+                            Ok(EvalWhen::Cond { pairs }) if pairs.len() == 1 => EvalWhen::Cond { pairs },
+                            Ok(EvalWhen::Test { items }) if items.len() == 1 => EvalWhen::Test { items },
+                            _ => EvalWhen::Full(lower_cond(a, pos)?),
+                        };
+                        out_whens.push((w, body.clone()));
                     }
                 }
             }
@@ -2207,13 +2412,14 @@ fn lower_perform(
     // An out-of-line PERFORM runs the paragraph as its loop body, so
     // `PERFORM p UNTIL c` lowers like `PERFORM UNTIL c PERFORM p END-PERFORM`.
     let body = if let Some(t) = target {
-        if t.thru.is_some() {
-            return err(pos, "PERFORM ... THRU is not supported");
-        }
+        let call = match &t.thru {
+            Some(last) => Stmt::PerformThru(t.from.clone(), last.clone()),
+            None => Stmt::PerformPara(t.from.clone()),
+        };
         if matches!(kind, cf::PerformKind::Once) {
-            return Ok(vec![Stmt::PerformPara(t.from.clone())]);
+            return Ok(vec![call]);
         }
-        vec![Stmt::PerformPara(t.from.clone())]
+        vec![call]
     } else {
         match body {
             Some(b) => lower_body(b)?,

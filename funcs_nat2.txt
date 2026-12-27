@@ -1,4 +1,4 @@
-compiled FUNCS-T (5 data items, 1 paragraphs, 43 instructions)
+compiled FUNCS-T (5 data items, 1 paragraphs, 50 instructions)
 LENGTH(NAME): 10
 INTEGER(A): 12.00
 MAX: 12.34

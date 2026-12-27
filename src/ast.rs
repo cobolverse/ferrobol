@@ -63,6 +63,11 @@ pub enum Stmt {
     Divide { a: Operand, b: Operand, by: bool, giving: Option<String>, rounded: bool },
     If { cond: Cond, then_body: Vec<Stmt>, else_body: Vec<Stmt> },
     PerformPara(String),
+    /// Store `src` (a hidden item holding an unrounded result) into `dst`,
+    /// rounded the way `mode` says (ROUNDED MODE IS ...).
+    RoundStore { src: String, dst: String, mode: RoundMode },
+    /// PERFORM a THRU b: run from a's start until b's end.
+    PerformThru(String, String),
     PerformTimes { count: i64, body: Vec<Stmt> },
     /// `step` runs after each pass of `body`, before the test: the
     /// increment of a desugared PERFORM VARYING. EXIT PERFORM CYCLE lands
@@ -161,11 +166,25 @@ pub enum Pass {
     Content,
 }
 
+/// ROUNDED MODE IS ... (plain ROUNDED is NEAREST-AWAY-FROM-ZERO).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RoundMode {
+    AwayFromZero,
+    NearestAwayFromZero,
+    NearestEven,
+    NearestTowardZero,
+    TowardGreater,
+    TowardLesser,
+    Truncation,
+}
+
 /// File access mode for OPEN.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FileMode {
     Input,
     Output,
+    /// OPEN EXTEND: write after what the file holds (create it if missing).
+    Extend,
 }
 
 /// A FILE SECTION entry: `FD name.` with its 01-level record area.
@@ -202,6 +221,8 @@ pub enum EvalWhen {
     Values { items: Vec<Item> },
     /// `EVALUATE TRUE WHEN IS-OK AND NOT IS-BAD` — condition-name tests.
     Test { items: Vec<(Item, bool)> },
+    /// `EVALUATE TRUE WHEN a > 1 AND b < 5`: any condition.
+    Full(Cond),
 }
 
 /// Delimiter for STRING / UNSTRING.
@@ -307,6 +328,9 @@ pub struct Program {
     /// unit reached by CALL binds its USING arguments (plus RETURNING) to
     /// these slots, positionally.
     pub linkage: Vec<String>,
+    /// PROGRAM-ID ... IS INITIAL: its WORKING-STORAGE is back to its
+    /// initial values each time it is called.
+    pub initial: bool,
 }
 
 

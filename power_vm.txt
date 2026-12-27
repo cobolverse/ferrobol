@@ -1,0 +1,7 @@
+compiled POWER (3 data items, 1 paragraphs, 39 instructions)
+01024
+00010
+00064
+00001
+0.25
+00018

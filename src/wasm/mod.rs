@@ -445,7 +445,11 @@ impl<'a> Gen<'a> {
 
     fn module(mut self) -> Res<Vec<u8>> {
         let live = self.place_slots();
-        let plan = flow::plan(&self.comp.ins);
+        let ends = flow::Ends {
+            is_end: &self.comp.is_end,
+            ends_at: &self.comp.ends_at,
+        };
+        let plan = flow::plan(&self.comp.ins, &ends)?;
         self.recursive = plan.recursive;
         let mut funcs = Vec::new();
         for f in &plan.funcs {
@@ -592,6 +596,14 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     flow::Part::Perform(pc) => {
                         self.end_text();
                         self.code.call(&flow::name(*pc));
+                    }
+                    flow::Part::Stop => {
+                        self.end_text();
+                        match self.return_code() {
+                            Some(c) => self.code.add(&c),
+                            None => self.code.i32c(0),
+                        };
+                        self.code.call("exit").op(op::UNREACHABLE);
                     }
                 }
             }
@@ -1527,7 +1539,14 @@ impl<'g, 'a> FnGen<'g, 'a> {
             }
             c.i32c(at).i32c(cap).call("append");
         }
-        self.store(dst, Val::Str { code: c, len: None }, false);
+        // only the characters STRING wrote change: the rest of the item
+        // keeps what it held
+        let (a, l) = (self.local(Ty::I32), self.local(Ty::I32));
+        c.op_u(op::LOCAL_SET, l).op_u(op::LOCAL_SET, a);
+        let d = self.slot_addr(dst).whole();
+        c.add(&d).op_u(op::LOCAL_GET, a).op_u(op::LOCAL_GET, l);
+        c.bytes.extend_from_slice(&[0xFC, 10, 0, 0]); // memory.copy
+        self.code.add(&c);
     }
 
     fn unstring(&mut self, src: &StrSrc, default: &StrDelim, dests: &[(usize, Option<StrDelim>)],

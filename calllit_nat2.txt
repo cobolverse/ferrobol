@@ -3,6 +3,6 @@ compiled CALLLIT (15 data items, 4 paragraphs, 4 programs, 55 instructions)
 [Hi COBOL    ]
 +00042.00
 -00006.50
-[Hi ABC      ]
+[Hi ABCOL    ]
 +00006.00
 +00006.00

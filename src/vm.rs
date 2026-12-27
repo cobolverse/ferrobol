@@ -1,5 +1,5 @@
 use crate::ast::{CmpOp, Item, Usage};
-use crate::bytecode::{Compiled, Cond88Def, Ins, NO_STATUS, StrDelim, StrSrc, VarDecl};
+use crate::bytecode::{Compiled, Cond88Def, Ins, NO_END, NO_STATUS, StrDelim, StrSrc, VarDecl};
 use crate::{bytes, emit_bytes, emit_out};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -17,9 +17,11 @@ pub enum Value {
 /// `Unit` is a CALL to another program unit in the same file, carrying the
 /// argument bindings (caller slot, callee slot, writeback) so BY REFERENCE
 /// arguments copy back into the caller's fields on return.
+/// `end` is the paragraph-ending `Ret` that returns from the frame
+/// (`Compiled::ends_at`).
 enum Frame {
-    Para(usize),
-    Unit { ret: usize, binds: Vec<(usize, usize, bool)> },
+    Para { ret: usize, end: usize },
+    Unit { ret: usize, end: usize, binds: Vec<(usize, usize, bool)> },
 }
 
 /// Shadow-call depth limit, matching the native backend's fixed 8192-entry
@@ -82,8 +84,13 @@ pub fn display_text(v: &Value, d: &VarDecl) -> String {
 }
 
 pub fn parse_number_str(s: &str) -> i64 {
-    // parse a decimal string into scaled-by-100 fixed point
+    // parse a decimal string into scaled-by-100 fixed point; the sign may
+    // also trail the digits ("12.50 -", as NUMVAL takes it)
     let s = s.trim();
+    let (tneg, s) = match s.strip_suffix('-') {
+        Some(r) => (true, r.trim_end()),
+        None => (false, s.strip_suffix('+').map(str::trim_end).unwrap_or(s)),
+    };
     let (neg, s) = if let Some(rest) = s.strip_prefix('-') {
         (true, rest)
     } else if let Some(rest) = s.strip_prefix('+') {
@@ -104,7 +111,7 @@ pub fn parse_number_str(s: &str) -> i64 {
         0
     };
     let v = ipn * 100 + fpn;
-    if neg { -v } else { v }
+    if neg || tneg { -v } else { v }
 }
 
 /// `s` without its trailing spaces, as COBOL compares alphanumerics (the
@@ -604,7 +611,12 @@ impl<'a> VM<'a> {
 
     fn vm_strcat(&mut self, parts: &[crate::bytecode::StrPartDesc], dst: usize) -> Result<(), String> {
         let dlen = self.comp.vars[dst].len.max(0) as usize;
-        let mut out: Vec<char> = vec![' '; dlen];
+        // STRING changes only the characters it writes: the rest of the
+        // receiving item keeps what it held
+        let mut out: Vec<char> = match self.get(dst) {
+            Value::Str(s) => s.chars().chain(std::iter::repeat(' ')).take(dlen).collect(),
+            Value::Num(_) => vec![' '; dlen],
+        };
         let mut w = 0usize;
         for p in parts {
             let mut s = self.src_chars(&p.src)?;
@@ -997,7 +1009,7 @@ impl<'a> VM<'a> {
                     if self.callstack.len() >= CALL_LIMIT {
                         return Err("call stack overflow".into());
                     }
-                    self.callstack.push(Frame::Para(self.pc));
+                    self.callstack.push(Frame::Para { ret: self.pc, end: comp.ends_at[self.pc - 1] });
                     self.pc = t;
                 }
                 Ins::CallUnit { target, ref binds } => {
@@ -1012,13 +1024,25 @@ impl<'a> VM<'a> {
                     }
                     let fb: Vec<(usize, usize, bool)> = binds
                         .iter().map(|b| (b.src, b.dst, b.writeback)).collect();
-                    self.callstack.push(Frame::Unit { ret: self.pc, binds: fb });
+                    self.callstack.push(Frame::Unit {
+                        ret: self.pc, end: comp.ends_at[self.pc - 1], binds: fb,
+                    });
                     self.pc = target;
                 }
                 Ins::Ret => {
+                    // a paragraph's end returns only from the PERFORM or
+                    // CALL that ends there; others fall through (GO TO)
+                    let here = self.pc - 1;
+                    let top_end = match self.callstack.last() {
+                        Some(Frame::Para { end, .. } | Frame::Unit { end, .. }) => *end,
+                        None => NO_END,
+                    };
+                    if comp.is_end[here] && top_end != here {
+                        continue;
+                    }
                     match self.callstack.pop() {
-                        Some(Frame::Para(r)) => self.pc = r,
-                        Some(Frame::Unit { ret, binds }) => {
+                        Some(Frame::Para { ret, .. }) => self.pc = ret,
+                        Some(Frame::Unit { ret, binds, .. }) => {
                             // BY REFERENCE args copy back into the caller
                             for &(caller, callee, wb) in &binds {
                                 if wb {
@@ -1087,6 +1111,8 @@ impl<'a> VM<'a> {
                     let fname = self.comp.strs[name].clone();
                     let r = if mode == 0 {
                         OpenOptions::new().read(true).open(&fname)
+                    } else if mode == 2 {
+                        OpenOptions::new().append(true).create(true).open(&fname)
                     } else {
                         OpenOptions::new().write(true).create(true).truncate(true).open(&fname)
                     };

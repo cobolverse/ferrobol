@@ -39,7 +39,7 @@
            DISPLAY "NET/8 = " NET.
            MULTIPLY QTY INTO PRICE GIVING TOTAL.
            DISPLAY "TOTAL = " TOTAL.
-           PERFORM INIT-LOOP.
+           PERFORM INIT-LOOP THRU INIT-EXIT.
            EVALUATE TRUE
                WHEN IS-POS AND IS-BIG
                    DISPLAY "EVAL: pos and big"

@@ -55,7 +55,8 @@ pub enum Ins {
     // when the FD declared none. Runtimes store a two-char code there:
     // "00" ok, "10" end of file, "35" file not found, "30" other I/O error.
     /// Open file whose name lives at strs index `name`; handle stored in
-    /// the runtime's file table slot `fidx`. mode: 0 = input, 1 = output.
+    /// the runtime's file table slot `fidx`. mode: 0 = input, 1 = output,
+    /// 2 = extend (append, creating the file if it is missing).
     OpenFile { name: usize, fidx: usize, mode: u8, st: usize },
     /// Write the `len` bytes of record variable `rec` to file slot `fidx`.
     WriteRec { fidx: usize, rec: usize, len: usize, st: usize },
@@ -284,7 +285,23 @@ pub struct Compiled {
     /// it keeps one value per slot, so group items and tables of records,
     /// which share bytes, run on the VM only.
     pub native_blocker: Option<String>,
+    /// Per instruction: for a `Call` or `CallUnit`, the index of the `Ret`
+    /// that ends what it runs: the performed paragraph's last `Ret` (the
+    /// THRU paragraph's for PERFORM ... THRU), or a CALLed unit's last
+    /// paragraph's. `NO_END` elsewhere, and where that `Ret` can't be
+    /// reached (the code never returns that way).
+    pub ends_at: Vec<usize>,
+    /// Per instruction: this `Ret` ends a paragraph. It returns only when
+    /// the innermost active PERFORM or CALL ends here (`ends_at` of its
+    /// target); otherwise control falls through into the next paragraph,
+    /// as after a GO TO out of a performed paragraph. A `Ret` that is not
+    /// a paragraph end (GOBACK, EXIT PROGRAM) returns from whatever is
+    /// innermost.
+    pub is_end: Vec<bool>,
 }
+
+/// `Compiled::ends_at` of an instruction no call starts at.
+pub const NO_END: usize = usize::MAX;
 
 #[derive(Debug, Clone)]
 enum Target { Label(usize), Para(String), Unit(usize) }
@@ -329,6 +346,10 @@ struct CG {
     loop_stack: Vec<(usize, usize)>,
     // completed paragraphs: (ins, lines, fixups)
     done: Vec<(Vec<Ins>, Vec<u32>, Vec<(usize, Target)>)>, // fixup: (par, local, target)
+    /// PERFORM ... THRU calls in the current paragraph: (local index of the
+    /// Call, last paragraph); `done_thru` per completed paragraph.
+    thru: Vec<(usize, String)>,
+    done_thru: Vec<Vec<(usize, String)>>,
 }
 
 impl CG {
@@ -446,6 +467,33 @@ impl CG {
             None => self.emit(Ins::PushNum(0)),
         }
         Ok(())
+    }
+
+    /// An unsigned DISPLAY numeric item, plain and whole: its bytes are
+    /// its digits, which is what it is as alphanumeric (moved to or
+    /// compared with text).
+    fn digits_item(&self, it: &Item) -> Option<usize> {
+        let Item::Var(v) = it else { return None };
+        let id = *self.var_index.get(v.as_str())?;
+        let d = &self.var_decls[id];
+        (!d.alnum && !d.group && !d.signed && d.usage == Usage::Display && !d.comp3
+            && d.bgroup.is_none() && d.size > 0).then_some(id)
+    }
+
+    /// Push a numeric item's digits, as text.
+    fn push_digits(&mut self, id: usize) {
+        self.emit(Ins::PushNum(100));
+        self.emit(Ins::LoadRef { base: id, count: 1, dep: usize::MAX, sub: false, len: false });
+    }
+
+    /// Is this an alphanumeric operand (a literal or an alphanumeric item)?
+    fn is_text(&self, it: &Item) -> bool {
+        match it {
+            Item::Str(_) | Item::Hex(_) | Item::RefMod(_) => true,
+            Item::Var(v) | Item::Sub(v, _) => self.var_index.get(v.as_str())
+                .is_some_and(|&i| self.var_decls[i].alnum),
+            Item::Num(_) => false,
+        }
     }
 
     fn push_item(&mut self, it: &Item) -> Result<(), String> {
@@ -579,7 +627,26 @@ impl CG {
                         self.gen_expr(&args[0])?;
                         self.emit(Ins::Numval);
                     }
-                    "LENGTH" | "INTEGER" | "STORED-CHAR-LENGTH" => {
+                    "INTEGER" => {
+                        // the greatest integer not above x: INTEGER-PART(x),
+                        // less 1 when x is below that (negative with a
+                        // fraction)
+                        if args.len() != 1 {
+                            return Err("INTEGER takes exactly 1 argument".into());
+                        }
+                        let x = &args[0];
+                        self.gen_expr(x)?;
+                        self.emit(Ins::FnInt);
+                        self.gen_expr(x)?;
+                        self.gen_expr(x)?;
+                        self.emit(Ins::FnInt);
+                        self.emit(Ins::Cmp(CmpOp::Lt));
+                        // the comparison's 1 or 0, as a whole 1 or 0
+                        self.emit(Ins::PushNum(10000));
+                        self.emit(Ins::Mul);
+                        self.emit(Ins::Sub);
+                    }
+                    "LENGTH" | "INTEGER-PART" | "STORED-CHAR-LENGTH" => {
                         if args.len() != 1 {
                             return Err(format!("{} takes exactly 1 argument", name));
                         }
@@ -589,7 +656,7 @@ impl CG {
                         let trimmed = matches!(&args[0], Expr::Var(v)
                             if self.var_index.get(v).is_some_and(|&i| self.var_decls[i].rtrim));
                         self.emit(match name.as_str() {
-                            "INTEGER" => Ins::FnInt,
+                            "INTEGER-PART" => Ins::FnInt,
                             "LENGTH" if !trimmed => Ins::FnLen,
                             _ => Ins::FnTrimLen,
                         });
@@ -608,7 +675,7 @@ impl CG {
                                 op: '*',
                                 lhs: Box::new(b.clone()),
                                 rhs: Box::new(Expr::Call {
-                                    name: "INTEGER".into(),
+                                    name: "INTEGER-PART".into(),
                                     args: vec![Expr::Bin {
                                         op: '/',
                                         lhs: Box::new(a),
@@ -680,8 +747,13 @@ impl CG {
     fn gen_cond(&mut self, c: &Cond) -> Result<(), String> {
         match c {
             Cond::Cmp { lhs, op, rhs } => {
-                self.push_item(lhs)?;
-                self.push_item(rhs)?;
+                // a number compared with text compares as its digits
+                for (a, b) in [(lhs, rhs), (rhs, lhs)] {
+                    match self.digits_item(a) {
+                        Some(id) if self.is_text(b) => self.push_digits(id),
+                        _ => self.push_item(a)?,
+                    }
+                }
                 self.emit(Ins::Cmp(*op));
             }
             Cond::CmpExpr { lhs, op, rhs } => {
@@ -857,6 +929,88 @@ impl CG {
         Ok(())
     }
 
+    /// `dst = src` rounded by `mode` to dst's decimal places. Values carry
+    /// two decimals, so only a dst with fewer has anything to round: the
+    /// value is scaled so that dst's last place is the units, its integer
+    /// part adjusted by the mode, and scaled back.
+    fn gen_round_store(&mut self, src: &str, dst: &str, mode: RoundMode) -> Result<(), String> {
+        let s = self.var_id(src)?;
+        let d = self.var_id(dst)?;
+        let dec = self.var_decls[d].dec_digits;
+        if dec >= 2 || mode == RoundMode::Truncation {
+            self.emit(Ins::LoadVar(s));
+            return self.emit_store(d, false);
+        }
+        let f = 10i64.pow(dec.max(0) as u32); // 1 or 10
+        let mut td = VarDecl::hidden(format!("__rnd{}", self.var_decls.len()), 18);
+        td.dec_digits = 2;
+        td.signed = true;
+        td.len = 20;
+        td.size = 20;
+        let t = self.add_hidden_var(td);
+        self.emit(Ins::LoadVar(s));
+        self.emit(Ins::PushNum(f * 100));
+        self.emit(Ins::Mul);
+        self.emit(Ins::StoreVar(t));
+        // 1.00 or 0 for a comparison of what `a` and `b` push
+        let b = |cg: &mut CG, a: &dyn Fn(&mut CG), op: CmpOp, bb: &dyn Fn(&mut CG)| {
+            a(cg);
+            bb(cg);
+            cg.emit(Ins::Cmp(op));
+            cg.emit(Ins::PushNum(10000));
+            cg.emit(Ins::Mul);
+        };
+        let tv = |cg: &mut CG| cg.emit(Ins::LoadVar(t));
+        let ip = |cg: &mut CG| { cg.emit(Ins::LoadVar(t)); cg.emit(Ins::FnInt); };
+        // the fraction, t - INTEGER-PART(t), against a constant
+        let frac = |cg: &mut CG| { tv(cg); ip(cg); cg.emit(Ins::Sub); };
+        let k = |v: i64| move |cg: &mut CG| cg.emit(Ins::PushNum(v));
+        ip(self);
+        match mode {
+            RoundMode::AwayFromZero => {
+                b(self, &tv, CmpOp::Gt, &ip); self.emit(Ins::Add);
+                b(self, &tv, CmpOp::Lt, &ip); self.emit(Ins::Sub);
+            }
+            RoundMode::TowardGreater => {
+                b(self, &tv, CmpOp::Gt, &ip); self.emit(Ins::Add);
+            }
+            RoundMode::TowardLesser => {
+                b(self, &tv, CmpOp::Lt, &ip); self.emit(Ins::Sub);
+            }
+            RoundMode::NearestAwayFromZero => {
+                b(self, &frac, CmpOp::Ge, &k(50)); self.emit(Ins::Add);
+                b(self, &frac, CmpOp::Le, &k(-50)); self.emit(Ins::Sub);
+            }
+            RoundMode::NearestTowardZero | RoundMode::NearestEven => {
+                b(self, &frac, CmpOp::Gt, &k(50)); self.emit(Ins::Add);
+                b(self, &frac, CmpOp::Lt, &k(-50)); self.emit(Ins::Sub);
+                if mode == RoundMode::NearestEven {
+                    // a half goes to the even neighbour: away from zero
+                    // when the integer part is odd
+                    let odd = |cg: &mut CG| {
+                        let half = |cg: &mut CG| {
+                            ip(cg); cg.emit(Ins::PushNum(200)); cg.emit(Ins::Div);
+                            cg.emit(Ins::FnInt); cg.emit(Ins::PushNum(200)); cg.emit(Ins::Mul);
+                        };
+                        b(cg, &ip, CmpOp::Ne, &half);
+                    };
+                    odd(self);
+                    b(self, &frac, CmpOp::Eq, &k(50));
+                    self.emit(Ins::Mul);
+                    self.emit(Ins::Add);
+                    odd(self);
+                    b(self, &frac, CmpOp::Eq, &k(-50));
+                    self.emit(Ins::Mul);
+                    self.emit(Ins::Sub);
+                }
+            }
+            RoundMode::Truncation => unreachable!(),
+        }
+        self.emit(Ins::PushNum(f * 100));
+        self.emit(Ins::Div);
+        self.emit_store(d, false)
+    }
+
     fn gen_stmt(&mut self, s: &Stmt) -> Result<(), String> {
         match s {
             Stmt::StopRun => self.emit(Ins::Halt),
@@ -913,7 +1067,13 @@ impl CG {
             }
 
             Stmt::Move { src, sub, dst, refmod: None } => {
-                self.push_item(src)?;
+                // a number moved to an alphanumeric item goes as its digits
+                let to_text = self.var_index.get(dst.as_str())
+                    .is_some_and(|&i| self.var_decls[i].alnum && !self.var_decls[i].group);
+                match self.digits_item(src) {
+                    Some(id) if to_text => self.push_digits(id),
+                    _ => self.push_item(src)?,
+                }
                 match sub {
                     Some(idxs) => {
                         let (base, count, dep) = self.gen_subscript(dst, &idxs)?;
@@ -1044,7 +1204,11 @@ impl CG {
                 self.emit(Ins::OpenFile {
                     name: sidx,
                     fidx,
-                    mode: if matches!(mode, FileMode::Input) { 0 } else { 1 },
+                    mode: match mode {
+                        FileMode::Input => 0,
+                        FileMode::Output => 1,
+                        FileMode::Extend => 2,
+                    },
                     st,
                 });
             }
@@ -1197,6 +1361,13 @@ impl CG {
                                 self.jmp_op(Ins::JmpT, Target::Label(lw));
                             }
                         }
+                        EvalWhen::Full(c) => {
+                            if subject.is_some() {
+                                return Err("EVALUATE with subject: WHEN expects values".into());
+                            }
+                            self.gen_cond(c)?;
+                            self.jmp_op(Ins::JmpT, Target::Label(lw));
+                        }
                         EvalWhen::Test { items } => {
                             if subject.is_some() {
                                 return Err("EVALUATE with subject: WHEN expects values".into());
@@ -1269,7 +1440,17 @@ impl CG {
                         InspectMode::Leading => 1,
                         InspectMode::Trailing => 2,
                     };
-                    self.emit(Ins::InspectCount { v: vid, tally: tid, mode, target });
+                    // TALLYING adds to the counter: count into a hidden
+                    // slot, then add that to it
+                    let cnt = self.add_hidden_var(VarDecl::hidden(
+                        format!("__tally{}", self.var_decls.len()),
+                        9,
+                    ));
+                    self.emit(Ins::InspectCount { v: vid, tally: cnt, mode, target });
+                    self.emit(Ins::LoadVar(tid));
+                    self.emit(Ins::LoadVar(cnt));
+                    self.emit(Ins::Add);
+                    self.emit_store(tid, false)?;
                 }
                 if let Some(r) = replace {
                     let from = {
@@ -1360,6 +1541,14 @@ impl CG {
             Stmt::GoTo(p) => self.jmp(Target::Para(p.clone())),
 
             Stmt::PerformPara(p) => self.jmp_op(Ins::Call, Target::Para(p.clone())),
+            Stmt::RoundStore { src, dst, mode } => self.gen_round_store(src, dst, *mode)?,
+            Stmt::PerformThru(p, last) => {
+                if !self.para_map.contains_key(last.as_str()) {
+                    return Err(format!("undefined paragraph '{}'", last));
+                }
+                self.thru.push((self.here(), last.clone()));
+                self.jmp_op(Ins::Call, Target::Para(p.clone()))
+            }
 
             Stmt::PerformTimes { count, body } => {
                 let ctr = self.add_hidden_var(VarDecl::hidden(
@@ -1441,7 +1630,7 @@ fn try_fold_num(x: i64, y: i64, op: &Ins) -> Option<i64> {
 /// arithmetic ops that combine them, cascading over whole chains of
 /// literal arithmetic (e.g. `2*3 + 4*5 - 10/2` becomes one constant).
 /// Jump/call targets are remapped because instructions are removed.
-fn fold_constants(ins: &mut Vec<Ins>, lines: &mut Vec<u32>) {
+fn fold_constants(ins: &mut Vec<Ins>, lines: &mut Vec<u32>) -> Vec<usize> {
     let snap = ins.clone();
     let n = snap.len();
     let mut map = vec![0usize; n]; // old index -> new index
@@ -1522,6 +1711,7 @@ fn fold_constants(ins: &mut Vec<Ins>, lines: &mut Vec<u32>) {
             _ => {}
         }
     }
+    map
 }
 
 pub fn compile(prog: &Program) -> Result<Compiled, String> {
@@ -2048,12 +2238,19 @@ pub fn compile_units_opt(progs: &[Program], entry: usize, optimize: bool) -> Res
         para_exit: None,
         loop_stack: Vec::new(),
         done: Vec::new(),
+        thru: Vec::new(),
+        done_thru: Vec::new(),
     };
 
     // ---- pass 5: codegen each unit under its own name scopes ----
+    let mut prologue: Vec<Option<(Vec<Ins>, Vec<u32>)>> = vec![None; progs.len()];
     for u in 0..progs.len() {
         cg.in_entry = u == entry;
         cg.var_index = unit_var[u].clone();
+        if progs[u].initial && u != entry {
+            cg.groups = unit_groups[u].clone();
+            prologue[u] = Some(initial_prologue(&mut cg, &progs[u], &unit_var[u], &unit_linkage[u]));
+        }
         cg.groups = unit_groups[u].clone();
         cg.para_map = unit_para_map[u].clone();
         cg.cond_index = unit_cond[u].clone();
@@ -2080,6 +2277,7 @@ pub fn compile_units_opt(progs: &[Program], entry: usize, optimize: bool) -> Res
             let chunk_ins = std::mem::take(&mut cg.ins);
             let chunk_lines = std::mem::take(&mut cg.lines);
             cg.done.push((chunk_ins, chunk_lines, fixups_local));
+            cg.done_thru.push(std::mem::take(&mut cg.thru));
             let _ = name;
         }
     }
@@ -2091,6 +2289,12 @@ pub fn compile_units_opt(progs: &[Program], entry: usize, optimize: bool) -> Res
     let mut unit_base = vec![0usize; progs.len()];
     for (ui, &u) in order.iter().enumerate() {
         unit_base[u] = ins.len();
+        // an INITIAL program sets its WORKING-STORAGE back on every CALL,
+        // before its first paragraph (which a PERFORM may run without it)
+        if let Some((pi, pl)) = &prologue[u] {
+            ins.extend(pi.iter().cloned());
+            lines.extend(pl.iter().copied());
+        }
         for &gpi in &unit_paras[u] {
             par_base[gpi] = ins.len();
             let (ci, cl, _) = &cg.done[gpi];
@@ -2104,6 +2308,39 @@ pub fn compile_units_opt(progs: &[Program], entry: usize, optimize: bool) -> Res
             lines.push(0);
         }
     }
+
+    // ---- where each paragraph and unit ends: its trailing Ret ----
+    let par_end = |gpi: usize| par_base[gpi] + cg.done[gpi].0.len() - 1;
+    let para_ends: Vec<usize> = (0..total_paras).map(par_end).collect();
+    let unit_end: Vec<Option<usize>> = (0..progs.len())
+        .map(|u| unit_paras[u].last().map(|&g| par_end(g)))
+        .collect();
+    // (call site, the Ret that ends what it runs)
+    let mut call_ends: Vec<(usize, usize)> = Vec::new();
+    for gpi in 0..total_paras {
+        let unit = unit_of_par[gpi];
+        for (local, target) in cg.done[gpi].2.iter() {
+            let site = par_base[gpi] + *local;
+            let end = match target {
+                Target::Para(name) => {
+                    let last = cg.done_thru[gpi].iter()
+                        .find(|(l, _)| l == local).map(|(_, n)| n.as_str())
+                        .unwrap_or(name.as_str());
+                    match unit_para_map[unit].get(last) {
+                        Some(&p) => para_ends[p],
+                        None => continue, // reported when the fixup resolves
+                    }
+                }
+                Target::Unit(u2) => match unit_end[*u2] {
+                    Some(e) => e,
+                    None => continue,
+                },
+                Target::Label(_) => continue,
+            };
+            call_ends.push((site, end));
+        }
+    }
+    let mut para_ends = para_ends;
 
     // ---- resolve fixups ----
     for gpi in 0..total_paras {
@@ -2134,16 +2371,96 @@ pub fn compile_units_opt(progs: &[Program], entry: usize, optimize: bool) -> Res
 
     if optimize {
         // optimization: constant folding (semantics-preserving)
-        fold_constants(&mut ins, &mut lines);
+        let m1 = fold_constants(&mut ins, &mut lines);
 
         // optimization: dead code elimination (unreachable after Jmp/Halt)
-        dce(&mut ins, &mut lines);
+        let m2 = dce(&mut ins, &mut lines);
+        let remap = |x: usize| m2.get(m1[x]).copied().unwrap_or(NO_END);
+        for ce in call_ends.iter_mut() {
+            *ce = (remap(ce.0), remap(ce.1));
+        }
+        for e in para_ends.iter_mut() {
+            *e = remap(*e);
+        }
+    }
+    let mut ends_at = vec![NO_END; ins.len()];
+    let mut is_end = vec![false; ins.len()];
+    for &e in &para_ends {
+        if e != NO_END {
+            is_end[e] = true;
+        }
+    }
+    for &(site, e) in &call_ends {
+        if site != NO_END {
+            ends_at[site] = e;
+        }
     }
 
     let native_blocker = native_blocker(&ins);
     Ok(Compiled { ins, lines, strs: cg.strs, vars: cg.var_decls, cond88: cg.cond88_defs,
                   byte_groups, hexstrs: cg.hexstrs, return_code, mem_size: cg.mem_size,
-                  native_blocker })
+                  native_blocker, ends_at, is_end })
+}
+
+/// Stores that put an INITIAL program's WORKING-STORAGE back as the run
+/// starts it (`vm::init_mem`): every elementary item to spaces or zero,
+/// then each VALUE in slot order. LINKAGE, FILE SECTION and EXTERNAL items
+/// keep what they hold.
+fn initial_prologue(cg: &mut CG, prog: &Program, vars: &HashMap<String, usize>,
+                    linkage: &[usize]) -> (Vec<Ins>, Vec<u32>) {
+    let parents = layout_parents(&prog.data);
+    let records: Vec<&str> = prog.files.iter().map(|f| f.record.as_str()).collect();
+    let mut slots: Vec<usize> = Vec::new();
+    for (k, d) in prog.data.iter().enumerate() {
+        if d.level == 88 || d.external || d.name.starts_with("__") {
+            continue;
+        }
+        let mut top = k;
+        while let Some(p) = parents[top] {
+            top = p;
+        }
+        let top = prog.data[top].name.as_str();
+        if records.contains(&top) || prog.linkage.iter().any(|l| l == top) {
+            continue;
+        }
+        let Some(&s) = vars.get(&d.name) else { continue };
+        if linkage.contains(&s) {
+            continue;
+        }
+        match cg.groups.get(&d.name) {
+            Some(&(base, count, _, _)) => slots.extend(base..base + count),
+            None => slots.push(s),
+        }
+    }
+    slots.sort_unstable();
+    slots.dedup();
+    let saved = (std::mem::take(&mut cg.ins), std::mem::take(&mut cg.lines));
+    cg.cur_line = 0;
+    for &s in &slots {
+        let d = &cg.var_decls[s];
+        if d.group || d.redef {
+            continue;
+        }
+        if d.alnum {
+            let sp = " ".repeat(d.len.max(0) as usize);
+            cg.push_item(&Item::Str(sp)).expect("a literal");
+        } else {
+            cg.emit(Ins::PushNum(0));
+        }
+        cg.emit(Ins::StoreVar(s));
+    }
+    for &s in &slots {
+        let Some(init) = cg.var_decls[s].init.clone() else { continue };
+        if !matches!(init, Item::Num(_) | Item::Str(_) | Item::Hex(_)) {
+            continue;
+        }
+        cg.push_item(&init).expect("a literal");
+        cg.emit(Ins::StoreVar(s));
+        cg.emit_alias(s);
+    }
+    let out = (std::mem::take(&mut cg.ins), std::mem::take(&mut cg.lines));
+    (cg.ins, cg.lines) = saved;
+    out
 }
 
 fn native_blocker(ins: &[Ins]) -> Option<String> {
@@ -2158,7 +2475,7 @@ fn native_blocker(ins: &[Ins]) -> Option<String> {
 // Dead-code elimination: keep instructions reachable from pc 0 or any
 // Jmp/JmpT/JmpF/Call target, then remap branch immediates. Ret is
 // treated as fall-through (conservative); Halt terminates.
-fn dce(ins: &mut Vec<Ins>, lines: &mut Vec<u32>) {
+fn dce(ins: &mut Vec<Ins>, lines: &mut Vec<u32>) -> Vec<usize> {
     let old = std::mem::take(ins);
     let old_lines = std::mem::take(lines);
     let n = old.len();
@@ -2200,6 +2517,8 @@ fn dce(ins: &mut Vec<Ins>, lines: &mut Vec<u32>) {
     }
     *ins = out;
     *lines = ol;
+    // old index -> new index, NO_END for what was removed
+    (0..n).map(|i| if reach[i] { map[i] } else { NO_END }).collect()
 }
 
 // ============================== Disassembler ==============================

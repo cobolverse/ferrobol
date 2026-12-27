@@ -1,0 +1,9 @@
+compiled ROUNDMODE (10 data items, 1 paragraphs, 385 instructions)
++004
+-004
+-004
++001.2
++001.4
+-001.3
+-001.2
++003

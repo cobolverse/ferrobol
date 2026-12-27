@@ -316,8 +316,8 @@
   (select (local.get $a) (local.get $b) (i64.lt_s (local.get $a) (local.get $b))))
 
 ;; The number written in $l bytes of text at $p, scaled: [spaces][sign]
-;; digits[.digits][spaces]. An integer or decimal part that isn't all
-;; digits counts as 0.
+;; digits[.digits][spaces][sign][spaces]. An integer or decimal part that
+;; isn't all digits counts as 0.
 (func $parse (param $p i32) (param $l i32) (result i64)
              (local $c i32) (local $neg i32) (local $i i64) (local $f i64) (local $end i32) (local $k i32)
   (local.set $end (i32.add (local.get $p) (local.get $l)))
@@ -333,11 +333,26 @@
       (br_if $rtrim (i32.eqz (call $blank (i32.load8_u (i32.sub (local.get $end) (i32.const 1))))))
       (local.set $end (i32.sub (local.get $end) (i32.const 1)))
       (br $more)))
+  ;; a trailing sign, and the spaces before it
+  (if (i32.lt_u (local.get $p) (local.get $end))
+    (then
+      (local.set $c (i32.load8_u (i32.sub (local.get $end) (i32.const 1))))
+      (if (i32.or (i32.eq (local.get $c) (i32.const '-')) (i32.eq (local.get $c) (i32.const '+')))
+        (then
+          (local.set $neg (i32.eq (local.get $c) (i32.const '-')))
+          (local.set $end (i32.sub (local.get $end) (i32.const 1)))
+          (block $rtrim2
+            (loop $more
+              (br_if $rtrim2 (i32.ge_u (local.get $p) (local.get $end)))
+              (br_if $rtrim2 (i32.eqz (call $blank (i32.load8_u (i32.sub (local.get $end) (i32.const 1))))))
+              (local.set $end (i32.sub (local.get $end) (i32.const 1)))
+              (br $more)))))))
   (if (i32.lt_u (local.get $p) (local.get $end))
     (then
       (local.set $c (i32.load8_u (local.get $p)))
-      (local.set $neg (i32.eq (local.get $c) (i32.const '-')))
-      (local.set $p (i32.add (local.get $p) (i32.or (local.get $neg) (i32.eq (local.get $c) (i32.const '+')))))))
+      (local.set $neg (i32.or (local.get $neg) (i32.eq (local.get $c) (i32.const '-'))))
+      (local.set $p (i32.add (local.get $p) (i32.or (i32.eq (local.get $c) (i32.const '-'))
+                                                     (i32.eq (local.get $c) (i32.const '+')))))))
   (block $int_done
     (loop $more
       (br_if $int_done (i32.ge_u (local.get $p) (local.get $end)))
@@ -533,11 +548,16 @@
 ;; ---- files: $slot is where the program keeps the descriptor (0: closed) ----
 
 ;; Open a file of the first preopened directory; returns 1 if it opened.
-(func $open (param $name i32) (param $l i32) (param $write i32) (param $slot i32) (result i32)
+;; $mode: 0 input, 1 output, 2 extend (append, create if missing)
+(func $open (param $name i32) (param $l i32) (param $mode i32) (param $slot i32) (result i32)
   (if (call $path_open (i32.const 3) (i32.const 1) (local.get $name) (local.get $l)
-        (select (i32.const 9) (i32.const 0) (local.get $write))      ;; create, truncate
-        (select (i64.const 64) (i64.const 2) (local.get $write))     ;; the right to write, to read
-        (i64.const 0) (i32.const 0) (i32.add (i32.const $IOV) (i32.const 8)))
+        (select (i32.const 1)                                         ;; extend: create
+          (select (i32.const 9) (i32.const 0) (local.get $mode))      ;; create, truncate
+          (i32.eq (local.get $mode) (i32.const 2)))
+        (select (i64.const 64) (i64.const 2) (local.get $mode))      ;; the right to write, to read
+        (i64.const 0)
+        (i32.eq (local.get $mode) (i32.const 2))                      ;; extend: append
+        (i32.add (i32.const $IOV) (i32.const 8)))
     (then (return (i32.const 0))))
   (call $close (local.get $slot))
   (i32.store (local.get $slot) (i32.load offset=8 (i32.const $IOV)))

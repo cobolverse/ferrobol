@@ -1,4 +1,4 @@
-compiled STRESS (10 data items, 4 paragraphs, 76 instructions)
+compiled STRESS (10 data items, 4 paragraphs, 80 instructions)
 small total
 cnt=02
 SUM=00038.50 AVG=005.50

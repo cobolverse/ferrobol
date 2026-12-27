@@ -1,0 +1,9 @@
+compiled COND88LIST (11 data items, 1 paragraphs, 114 instructions)
+C OK
+X NOT OK
+SET Y
+03 ODD
+06 MID
+09 ODD
+12 MID
+ODD AND OK
