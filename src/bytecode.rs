@@ -2236,9 +2236,14 @@ pub fn compile_units_opt(progs: &[Program], entry: usize, optimize: bool) -> Res
     };
 
     // ---- pass 5: codegen each unit under its own name scopes ----
+    let mut prologue: Vec<Option<(Vec<Ins>, Vec<u32>)>> = vec![None; progs.len()];
     for u in 0..progs.len() {
         cg.in_entry = u == entry;
         cg.var_index = unit_var[u].clone();
+        if progs[u].initial && u != entry {
+            cg.groups = unit_groups[u].clone();
+            prologue[u] = Some(initial_prologue(&mut cg, &progs[u], &unit_var[u], &unit_linkage[u]));
+        }
         cg.groups = unit_groups[u].clone();
         cg.para_map = unit_para_map[u].clone();
         cg.cond_index = unit_cond[u].clone();
@@ -2277,6 +2282,12 @@ pub fn compile_units_opt(progs: &[Program], entry: usize, optimize: bool) -> Res
     let mut unit_base = vec![0usize; progs.len()];
     for (ui, &u) in order.iter().enumerate() {
         unit_base[u] = ins.len();
+        // an INITIAL program sets its WORKING-STORAGE back on every CALL,
+        // before its first paragraph (which a PERFORM may run without it)
+        if let Some((pi, pl)) = &prologue[u] {
+            ins.extend(pi.iter().cloned());
+            lines.extend(pl.iter().copied());
+        }
         for &gpi in &unit_paras[u] {
             par_base[gpi] = ins.len();
             let (ci, cl, _) = &cg.done[gpi];
@@ -2382,6 +2393,67 @@ pub fn compile_units_opt(progs: &[Program], entry: usize, optimize: bool) -> Res
     Ok(Compiled { ins, lines, strs: cg.strs, vars: cg.var_decls, cond88: cg.cond88_defs,
                   byte_groups, hexstrs: cg.hexstrs, return_code, mem_size: cg.mem_size,
                   native_blocker, ends_at, is_end })
+}
+
+/// Stores that put an INITIAL program's WORKING-STORAGE back as the run
+/// starts it (`vm::init_mem`): every elementary item to spaces or zero,
+/// then each VALUE in slot order. LINKAGE, FILE SECTION and EXTERNAL items
+/// keep what they hold.
+fn initial_prologue(cg: &mut CG, prog: &Program, vars: &HashMap<String, usize>,
+                    linkage: &[usize]) -> (Vec<Ins>, Vec<u32>) {
+    let parents = layout_parents(&prog.data);
+    let records: Vec<&str> = prog.files.iter().map(|f| f.record.as_str()).collect();
+    let mut slots: Vec<usize> = Vec::new();
+    for (k, d) in prog.data.iter().enumerate() {
+        if d.level == 88 || d.external || d.name.starts_with("__") {
+            continue;
+        }
+        let mut top = k;
+        while let Some(p) = parents[top] {
+            top = p;
+        }
+        let top = prog.data[top].name.as_str();
+        if records.contains(&top) || prog.linkage.iter().any(|l| l == top) {
+            continue;
+        }
+        let Some(&s) = vars.get(&d.name) else { continue };
+        if linkage.contains(&s) {
+            continue;
+        }
+        match cg.groups.get(&d.name) {
+            Some(&(base, count, _, _)) => slots.extend(base..base + count),
+            None => slots.push(s),
+        }
+    }
+    slots.sort_unstable();
+    slots.dedup();
+    let saved = (std::mem::take(&mut cg.ins), std::mem::take(&mut cg.lines));
+    cg.cur_line = 0;
+    for &s in &slots {
+        let d = &cg.var_decls[s];
+        if d.group || d.redef {
+            continue;
+        }
+        if d.alnum {
+            let sp = " ".repeat(d.len.max(0) as usize);
+            cg.push_item(&Item::Str(sp)).expect("a literal");
+        } else {
+            cg.emit(Ins::PushNum(0));
+        }
+        cg.emit(Ins::StoreVar(s));
+    }
+    for &s in &slots {
+        let Some(init) = cg.var_decls[s].init.clone() else { continue };
+        if !matches!(init, Item::Num(_) | Item::Str(_) | Item::Hex(_)) {
+            continue;
+        }
+        cg.push_item(&init).expect("a literal");
+        cg.emit(Ins::StoreVar(s));
+        cg.emit_alias(s);
+    }
+    let out = (std::mem::take(&mut cg.ins), std::mem::take(&mut cg.lines));
+    (cg.ins, cg.lines) = saved;
+    out
 }
 
 fn native_blocker(ins: &[Ins]) -> Option<String> {

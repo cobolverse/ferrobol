@@ -326,6 +326,9 @@ pub struct Program {
     /// unit reached by CALL binds its USING arguments (plus RETURNING) to
     /// these slots, positionally.
     pub linkage: Vec<String>,
+    /// PROGRAM-ID ... IS INITIAL: its WORKING-STORAGE is back to its
+    /// initial values each time it is called.
+    pub initial: bool,
 }
 
 

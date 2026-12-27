@@ -300,6 +300,7 @@ fn lower_program(p: &cf::Program) -> R<Program> {
         files,
         paragraphs,
         linkage,
+        initial: p.attributes.iter().any(|a| a.eq_ignore_ascii_case("INITIAL")),
     })
 }
 

@@ -1,0 +1,6 @@
+compiled COMP5X (10 data items, 1 paragraphs, 51 instructions)
+060000
+00002
+00001
+65535
+[AB     ]
