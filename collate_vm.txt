@@ -1,0 +1,6 @@
+compiled COLLATE (5 data items, 1 paragraphs, 48 instructions)
+A AFTER B
+APPLE AFTER BERRY
+1 AFTER A
+EQ
+OUT

@@ -298,6 +298,14 @@ pub struct Compiled {
     /// a line feed, read up to one (a carriage return before it dropped)
     /// and padded with spaces.
     pub line_files: Vec<bool>,
+    /// Per file slot: the slot of its `RECORD VARYING ... DEPENDING ON`
+    /// item. Such a file's record goes after a 4-byte length (2 bytes,
+    /// big-endian, then 2 zero bytes) and is as long as the item says; a
+    /// READ sets the item to the record's length.
+    pub var_files: Vec<Option<usize>>,
+    /// PROGRAM COLLATING SEQUENCE: the weight of each byte when text is
+    /// compared for order (equal text is equal either way).
+    pub collate: Option<Vec<u8>>,
     /// Per instruction: for a `Call` or `CallUnit`, the index of the `Ret`
     /// that ends what it runs: the performed paragraph's last `Ret` (the
     /// THRU paragraph's for PERFORM ... THRU), or a CALLed unit's last
@@ -2360,6 +2368,7 @@ pub fn compile_units_opt(progs: &[Program], entry: usize, optimize: bool) -> Res
     let mut file_status: HashMap<usize, usize> = HashMap::new();
     let mut file_path: HashMap<usize, String> = HashMap::new();
     let mut line_files: Vec<bool> = Vec::new();
+    let mut var_files: Vec<Option<usize>> = Vec::new();
     let mut file_slot = 0usize;
     for (u, prog) in progs.iter().enumerate() {
         let mut fi: HashMap<String, usize> = HashMap::new();
@@ -2378,6 +2387,12 @@ pub fn compile_units_opt(progs: &[Program], entry: usize, optimize: bool) -> Res
                 file_path.insert(file_slot, p.clone());
             }
             line_files.push(f.line);
+            var_files.push(match &f.depending {
+                Some(n) if !f.line => Some(*unit_var[u].get(n.as_str()).ok_or_else(|| {
+                    format!("DEPENDING ON '{}' of file '{}' is not a declared data item", n, f.name)
+                })?),
+                _ => None,
+            });
             file_slot += 1;
         }
         unit_file_index.push(fi);
@@ -2643,7 +2658,8 @@ pub fn compile_units_opt(progs: &[Program], entry: usize, optimize: bool) -> Res
     let native_blocker = native_blocker(&ins);
     Ok(Compiled { ins, lines, strs: cg.strs, vars: cg.var_decls, cond88: cg.cond88_defs,
                   byte_groups, hexstrs: cg.hexstrs, return_code, mem_size: cg.mem_size,
-                  native_blocker, ends_at, is_end, line_files })
+                  native_blocker, ends_at, is_end, line_files, var_files,
+                  collate: progs.iter().find_map(|p| p.collate.clone()) })
 }
 
 /// Stores that put an INITIAL program's WORKING-STORAGE back as the run

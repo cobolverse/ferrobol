@@ -168,7 +168,75 @@ pub fn parse_text(text: &str) -> R<Vec<Program>> {
     parse_with(text, "<source>", &mut cobfront::MemLoader::default())
 }
 
+/// Micro Focus compiler directives in the source: `$SET CONSTANT NAME
+/// value` (or `NAME(value)`), and `$IF NAME = value` / `$IF NAME
+/// [NOT] DEFINED`, `$ELSE`, `$END` keeping or dropping the lines between.
+/// A directive line, and a dropped one, becomes an empty line, so line
+/// numbers stay as written. Other `$` lines (`$SET` options) are dropped.
+fn directives(text: &str) -> std::borrow::Cow<'_, str> {
+    let is_dir = |l: &str| l.trim_start().starts_with('$')
+        || l.chars().nth(6) == Some('$');
+    if !text.lines().any(is_dir) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut consts: HashMap<String, String> = HashMap::new();
+    // per open $IF: (this branch is kept, an earlier branch was kept)
+    let mut stack: Vec<(bool, bool)> = Vec::new();
+    let mut out = String::with_capacity(text.len());
+    let unq = |v: &str| v.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_uppercase();
+    for line in text.split_inclusive('\n') {
+        let nl = if line.ends_with('\n') { "\n" } else { "" };
+        let live = stack.iter().all(|&(k, _)| k);
+        if !is_dir(line) {
+            out.push_str(if live { line } else { nl });
+            continue;
+        }
+        let d = line.trim_start();
+        let d = d[d.find('$').unwrap_or(0) + 1..].trim().to_ascii_uppercase();
+        let mut w = d.split_whitespace();
+        match w.next().unwrap_or("") {
+            "SET" if live => {
+                let rest: Vec<&str> = w.collect();
+                if rest.first() == Some(&"CONSTANT") {
+                    let spec = rest[1..].join(" ");
+                    let (name, val) = match spec.split_once('(') {
+                        Some((n, v)) => (n.trim().to_string(), v.trim_end_matches(')').to_string()),
+                        None => {
+                            let mut p = spec.splitn(2, ' ');
+                            (p.next().unwrap_or("").to_string(), p.next().unwrap_or("").to_string())
+                        }
+                    };
+                    consts.insert(name, unq(&val));
+                }
+            }
+            "IF" => {
+                let rest: Vec<&str> = w.collect();
+                let t = match rest.as_slice() {
+                    [n, "DEFINED"] => consts.contains_key(*n),
+                    [n, "NOT", "DEFINED"] => !consts.contains_key(*n),
+                    [n, "=", v] => consts.get(*n).is_some_and(|c| *c == unq(v)),
+                    [n, "NOT", "=", v] | [n, "<>", v] => consts.get(*n).is_none_or(|c| *c != unq(v)),
+                    _ => false,
+                };
+                stack.push((t, t));
+            }
+            "ELSE" => {
+                if let Some(top) = stack.last_mut() {
+                    *top = (!top.1, true);
+                }
+            }
+            "END" | "END-IF" => {
+                stack.pop();
+            }
+            _ => {}
+        }
+        out.push_str(nl);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 fn parse_with(text: &str, path: &str, loader: &mut dyn CopyLoader) -> R<Vec<Program>> {
+    let text = &*directives(text);
     let opts = cobfront::Options {
         ext: cobfront::Extensions::ferrobol(),
         // bytecode reports unknown names itself, naming what it was compiling
@@ -308,7 +376,110 @@ fn lower_program(p: &cf::Program) -> R<Program> {
         paragraphs,
         linkage,
         initial: p.attributes.iter().any(|a| a.eq_ignore_ascii_case("INITIAL")),
+        collate: collating_sequence(&p.environment, p.pos)?,
     })
+}
+
+/// The weights PROGRAM COLLATING SEQUENCE IS name gives, from SPECIAL-NAMES
+/// ALPHABET name IS ...: the characters listed (a literal, `a THRU b`, or
+/// a number for the character at that position, 1 for X"00") come first,
+/// in that order, and the rest after them in their own order.
+fn collating_sequence(env: &cf::Environment, pos: Pos) -> R<Option<Vec<u8>>> {
+    let words = |t: &str| -> Vec<String> {
+        // words, and literals with their quotes
+        let mut v = Vec::new();
+        let mut cs = t.chars().peekable();
+        while let Some(&c) = cs.peek() {
+            if c.is_whitespace() || c == ',' || c == ';' {
+                cs.next();
+            } else if c == '"' || c == '\'' {
+                let mut w = String::new();
+                w.push(cs.next().unwrap());
+                for d in cs.by_ref() {
+                    w.push(d);
+                    if d == c {
+                        break;
+                    }
+                }
+                v.push(w);
+            } else {
+                let mut w = String::new();
+                while let Some(&d) = cs.peek() {
+                    if d.is_whitespace() || d == ',' || d == ';' {
+                        break;
+                    }
+                    w.push(d.to_ascii_uppercase());
+                    cs.next();
+                }
+                v.push(w);
+            }
+        }
+        v
+    };
+    let Some(oc) = &env.object_computer else { return Ok(None) };
+    let ow = words(oc);
+    let Some(k) = ow.iter().position(|w| w == "SEQUENCE") else { return Ok(None) };
+    let name = match ow.get(k + 1).map(String::as_str) {
+        Some("IS") => ow.get(k + 2),
+        _ => ow.get(k + 1),
+    };
+    let Some(name) = name else { return Ok(None) };
+    let def = env.special_names.other.iter().map(|o| words(o))
+        .find(|w| w.first().map(String::as_str) == Some("ALPHABET") && w.get(1) == Some(name));
+    let Some(def) = def else {
+        return err(pos, format!("PROGRAM COLLATING SEQUENCE {}: no ALPHABET {}", name, name));
+    };
+    let mut rest = &def[2..];
+    if rest.first().map(String::as_str) == Some("IS") {
+        rest = &rest[1..];
+    }
+    let one = |w: &str| -> R<Vec<u8>> {
+        if (w.starts_with('"') || w.starts_with('\'')) && w.len() >= 2 {
+            Ok(w[1..w.len() - 1].bytes().collect())
+        } else if let Ok(n) = w.parse::<u32>() {
+            match n {
+                1..=256 => Ok(vec![(n - 1) as u8]),
+                _ => err(pos, format!("ALPHABET position {} is not 1 to 256", n)),
+            }
+        } else {
+            err(pos, format!("ALPHABET {} {} is not supported", name, w))
+        }
+    };
+    match rest {
+        [w] if matches!(w.as_str(), "NATIVE" | "STANDARD-1" | "STANDARD-2" | "ASCII") => return Ok(None),
+        _ => {}
+    }
+    let mut order: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        let w = &rest[i];
+        if w == "ALSO" {
+            return err(pos, format!("ALPHABET {} ... ALSO is not supported", name));
+        }
+        let a = one(w)?;
+        if matches!(rest.get(i + 1).map(String::as_str), Some("THRU" | "THROUGH")) {
+            let b = one(rest.get(i + 2).map(String::as_str).unwrap_or(""))?;
+            let (&[x], &[y]) = (a.as_slice(), b.as_slice()) else {
+                return err(pos, format!("ALPHABET {}: THRU needs one character on each side", name));
+            };
+            if x <= y { order.extend(x..=y) } else { order.extend((y..=x).rev()) }
+            i += 3;
+        } else {
+            order.extend(a);
+            i += 1;
+        }
+    }
+    let mut w = vec![0u8; 256];
+    let mut seen = [false; 256];
+    let mut rank = 0usize;
+    for c in order.into_iter().chain(0..=255u8) {
+        if !seen[c as usize] {
+            seen[c as usize] = true;
+            w[c as usize] = rank as u8;
+            rank += 1;
+        }
+    }
+    Ok(Some(w))
 }
 
 // ---------------------------------------------------------------- data
@@ -785,6 +956,10 @@ fn lower_fd(fd: &cf::FileDescription, env: &cf::Environment) -> R<(DataItem, Fil
                 .filter(|a| a.len() >= 2 && (a.starts_with('"') || a.starts_with('\'')))
                 .map(|a| a[1..a.len() - 1].to_string()),
             line: select.is_some_and(|s| s.organization == cf::Organization::LineSequential),
+            depending: match &fd.record_depending {
+                Some(id) => Some(plain_name(id)?.to_string()),
+                None => None,
+            },
         },
     ))
 }

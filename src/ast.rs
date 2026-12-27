@@ -262,6 +262,9 @@ pub struct FileDecl {
     pub path: Option<String>,
     /// ORGANIZATION IS LINE SEQUENTIAL: a record is a line of text.
     pub line: bool,
+    /// `RECORD IS VARYING ... DEPENDING ON n`: each record is as long as
+    /// `n` says, written after a 4-byte length (as GnuCOBOL writes it).
+    pub depending: Option<String>,
 }
 
 /// A condition: either a relational comparison, a bare truth test
@@ -399,6 +402,9 @@ pub struct Program {
     /// PROGRAM-ID ... IS INITIAL: its WORKING-STORAGE is back to its
     /// initial values each time it is called.
     pub initial: bool,
+    /// PROGRAM COLLATING SEQUENCE: each byte's weight in comparisons of
+    /// text (no two the same), when the program names an ALPHABET.
+    pub collate: Option<Vec<u8>>,
 }
 
 

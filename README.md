@@ -319,8 +319,9 @@ folded so its runtime check is preserved.
   `FD`). With `ORGANIZATION IS LINE SEQUENTIAL` a record is a line: it is
   written without its trailing spaces and ended by a line feed, and read
   up to the next line feed (a carriage return before it dropped), cut to
-  the record or padded with spaces. Other files are plain
-  fixed-length-record files:
+  the record or padded with spaces. `RECORD IS VARYING ... DEPENDING
+  ON n` writes each record after a 4-byte length (as GnuCOBOL does) and
+  a READ sets `n`. Other files are plain fixed-length-record files:
   `OPEN OUTPUT` creates/truncates, `OPEN INPUT` requires the file to
   exist, records are written and read as raw `len`-byte buffers, and
   `AT END` fires when a read hits end-of-file. The native backend

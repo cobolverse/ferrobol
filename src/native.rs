@@ -77,6 +77,8 @@ const HELPERS: &[(&str, &[ir::Type], Option<ir::Type>)] = &[
     ("rt_strfn",        &[I64, I64, I64], None),
     ("rt_write_line",   &[I64, I64, I64], Some(I64)),
     ("rt_read_line",    &[I64, I64, I64], Some(I64)),
+    ("rt_write_var",    &[I64, I64, I64, I64], Some(I64)),
+    ("rt_read_var",     &[I64, I64, I64], Some(I64)),
 ];
 
 struct Nat {
@@ -97,6 +99,9 @@ struct Nat {
     /// C functions the program CALLs, by name (sorted, for a stable order)
     cfuns: std::collections::BTreeMap<String, FuncId>,
     sites: Vec<(usize, FuncId)>,
+    /// PROGRAM COLLATING SEQUENCE weights, when the program has one
+    /// (the "collate" table holds them; else it is the identity).
+    collate: bool,
 }
 
 /// The C library functions a Linux build imports. The generated code calls
@@ -1233,8 +1238,9 @@ impl Nat {
         // the shorter side taken as padded with spaces. It stops at the
         // first difference, so a long field costs only what is compared.
         let sig = self.sig_of("rt_str_cmp");
+        let collate = self.collate;
         self.build_fn("rt_str_cmp", Linkage::Local, &sig,
-            &["space"], &[],
+            &["space", "collate"], &[],
             &|cx: &mut Cx| {
                 let a = cx.param(0); let al = cx.param(1);
                 let b = cx.param(2); let bl = cx.param(3);
@@ -1259,6 +1265,13 @@ impl Nat {
                 cx.dvar(i, cx.iadd(iv, cx.c(1)));
                 cx.br(cond);
                 cx.at(diff);
+                // with a collating sequence the bytes compare by weight
+                let (x, y) = if collate {
+                    let t = cx.sym("collate");
+                    (cx.ldb(cx.iadd(t, x)), cx.ldb(cx.iadd(t, y)))
+                } else {
+                    (x, y)
+                };
                 let r = cx.sel(cx.icmp(IntCC::UnsignedLessThan, x, y), cx.c(-1), cx.c(1));
                 cx.retn(r);
                 cx.at(same);
@@ -1342,6 +1355,85 @@ impl Nat {
                     _ => cx.c(1),
                 };
                 cx.retn(ok);
+            })?;
+        // rt_write_var(h, rec, len, n) -> i64 — a RECORD VARYING record: n
+        // (cut to 0..len) as 2 big-endian bytes and 2 zero bytes, then n
+        // bytes of the record. 1 if both writes worked.
+        let sig = self.sig_of("rt_write_var");
+        self.build_fn("rt_write_var", Linkage::Local, &sig,
+            &["written", "linebyte"],
+            &[("writefile", self.f_writefile)],
+            &|cx: &mut Cx| {
+                let h = cx.param(0); let rec = cx.param(1); let len = cx.param(2);
+                let n = cx.param(3);
+                let n = cx.sel(cx.icmp(IntCC::SignedLessThan, n, cx.c(0)), cx.c(0), n);
+                let n = cx.sel(cx.icmp(IntCC::SignedGreaterThan, n, len), len, n);
+                let hb = cx.sym("linebyte");
+                cx.stb(hb, cx.sdiv(n, cx.c(256)));
+                cx.stb(cx.iadd(hb, cx.c(1)), cx.srem(n, cx.c(256)));
+                cx.stb(cx.iadd(hb, cx.c(2)), cx.c(0));
+                cx.stb(cx.iadd(hb, cx.c(3)), cx.c(0));
+                let a = cx.call("writefile",
+                    &[h, hb, cx.ireduce(I32, cx.c(4)), cx.sym("written"), cx.c(0)]);
+                let b = cx.call("writefile",
+                    &[h, rec, cx.ireduce(I32, n), cx.sym("written"), cx.c(0)]);
+                let ok = match (a, b) {
+                    (Some(a), Some(b)) => cx.band(
+                        cx.uext(cx.icmp(IntCC::NotEqual, a, cx.c32(0))),
+                        cx.uext(cx.icmp(IntCC::NotEqual, b, cx.c32(0)))),
+                    _ => cx.c(1),
+                };
+                cx.retn(ok);
+            })?;
+        // rt_read_var(h, rec, len) -> i64 — the next RECORD VARYING record
+        // into the record, cut to it or padded with spaces: its length, -1
+        // at the end of the file, -2 when a read fails.
+        let sig = self.sig_of("rt_read_var");
+        self.build_fn("rt_read_var", Linkage::Local, &sig,
+            &["nread", "linebyte"],
+            &[("readfile", self.f_readfile), ("rt_pad", self.fids["rt_pad"])],
+            &|cx: &mut Cx| {
+                let h = cx.param(0); let rec = cx.param(1); let len = cx.param(2);
+                let hb = cx.sym("linebyte");
+                let failed = |cx: &mut Cx, v: Option<ir::Value>| match v {
+                    Some(v) => cx.icmp(IntCC::Equal, v, cx.c32(0)),
+                    None => cx.icmp(IntCC::Equal, cx.c(0), cx.c(1)),
+                };
+                cx.st(cx.sym("nread"), 0, cx.c(0));
+                let r = cx.call("readfile", &[h, hb, cx.ireduce(I32, cx.c(4)), cx.sym("nread"), cx.c(0)]);
+                let bad = failed(cx, r);
+                let errb = cx.blk(); let c1 = cx.blk(); let eofb = cx.blk(); let body = cx.blk();
+                cx.brif(bad, errb, c1);
+                cx.at(c1);
+                let got = cx.ld(cx.sym("nread"), 0);
+                cx.brif(cx.icmp(IntCC::Equal, got, cx.c(0)), eofb, body);
+                cx.at(eofb);
+                cx.retn(cx.c(-1));
+                cx.at(errb);
+                cx.retn(cx.c(-2));
+                cx.at(body);
+                let n = cx.iadd(cx.imul(cx.ldb(hb), cx.c(256)), cx.ldb(cx.iadd(hb, cx.c(1))));
+                let m = cx.sel(cx.icmp(IntCC::SignedGreaterThan, n, len), len, n);
+                cx.st(cx.sym("nread"), 0, cx.c(0));
+                let r = cx.call("readfile", &[h, rec, cx.ireduce(I32, m), cx.sym("nread"), cx.c(0)]);
+                let bad = failed(cx, r);
+                let c2 = cx.blk();
+                cx.brif(bad, errb, c2);
+                cx.at(c2);
+                let got = cx.ld(cx.sym("nread"), 0);
+                cx.call("rt_pad", &[cx.iadd(rec, got), cx.isub(len, got)]);
+                // what a record holds past the item is skipped
+                let k = cx.var(); cx.dvar(k, m);
+                let top = cx.blk(); let one = cx.blk(); let done = cx.blk();
+                cx.br(top);
+                cx.at(top);
+                cx.brif(cx.icmp(IntCC::SignedLessThan, cx.uvar(k), n), one, done);
+                cx.at(one);
+                cx.call("readfile", &[h, hb, cx.ireduce(I32, cx.c(1)), cx.sym("nread"), cx.c(0)]);
+                cx.dvar(k, cx.iadd(cx.uvar(k), cx.c(1)));
+                cx.br(top);
+                cx.at(done);
+                cx.retn(n);
             })?;
         // rt_read_line(h, rec, len) -> i64 — the next line of a LINE
         // SEQUENTIAL file into the record, cut to it or padded with spaces,
@@ -1857,7 +1949,7 @@ impl Nat {
                  d: HashMap::new(), fids: HashMap::new(),
                  f_writefile, f_createfile, f_readfile, f_closehandle,
                  f_getsh, f_exit, libc, cfuns: Default::default(),
-                 sites: Vec::new() })
+                 sites: Vec::new(), collate: comp.collate.is_some() })
     }
 
     fn def_data(&mut self, name: &'static str, linkage: Linkage,
@@ -1915,6 +2007,8 @@ impl Nat {
         for i in 0..19 { pow10.extend_from_slice(&10i64.pow(i as u32).to_le_bytes()); }
         self.def_data("pow10", Linkage::Local, false, pow10)?;
         self.def_data("space", Linkage::Local, false, vec![32])?;
+        let coll = comp.collate.clone().unwrap_or_else(|| (0..=255u8).collect());
+        self.def_data("collate", Linkage::Local, false, coll)?;
         self.def_zeroinit("errmsg", 128)?;
         // rt_err diagnostics: "runtime error: <msg> (line N)"
         self.def_data("errpre", Linkage::Local, false, b"runtime error: ".to_vec())?;
@@ -2694,7 +2788,7 @@ impl Nat {
             frels.push((cn.as_str(), *fid));
         }
         let gnames = ["vars", "strs", "callstack", "sp", "outh", "errmsg", "scratch",
-                      "files", "nread", "written", "callbinds", "tmpbuf"];
+                      "files", "nread", "written", "callbinds", "tmpbuf", "collate"];
         let site_k: std::collections::HashMap<usize, usize> =
             self.sites.iter().enumerate()
                 .map(|(k, (ii, _))| (*ii, k)).collect();
@@ -2741,8 +2835,11 @@ impl Nat {
                     | Ins::DisplayVarS(..) | Ins::ByteSync { .. }
                     | Ins::LoadRef { .. } | Ins::StoreRef { .. }
                     | Ins::PushAddr { .. } => true,
-                    Ins::WriteRec { st, .. } | Ins::ReadRec { st, .. } => {
-                        *st != NO_STATUS
+                    Ins::WriteRec { st, .. } => *st != NO_STATUS,
+                    // a RECORD VARYING read sets its DEPENDING ON item
+                    // in a block of its own
+                    Ins::ReadRec { st, fidx, .. } => {
+                        *st != NO_STATUS || comp.var_files.get(*fidx).copied().flatten().is_some()
                     }
                     _ => false,
                 };
@@ -2945,8 +3042,13 @@ impl Nat {
                                 }
                                 (StTy::Str(1), StTy::Str(1)) => {
                                     // one byte each: compare them inline
-                                    let x = cx.ldb(a);
-                                    let y = cx.ldb(b);
+                                    let mut x = cx.ldb(a);
+                                    let mut y = cx.ldb(b);
+                                    if comp.collate.is_some() {
+                                        let t = cx.sym("collate");
+                                        x = cx.ldb(cx.iadd(t, x));
+                                        y = cx.ldb(cx.iadd(t, y));
+                                    }
                                     let cc = match op {
                                         CmpOp::Eq => IntCC::Equal,
                                         CmpOp::Ne => IntCC::NotEqual,
@@ -3429,6 +3531,10 @@ impl Nat {
                             let okv = if comp.line_files.get(*fidx).copied().unwrap_or(false) {
                                 let r = cx.call("rt_write_line", &[h, addr, cx.c(*len as i64)]).unwrap();
                                 Some(cx.ireduce(I32, r))
+                            } else if let Some(dep) = comp.var_files.get(*fidx).copied().flatten() {
+                                let n = whole_of(&cx, &vars, dep);
+                                let r = cx.call("rt_write_var", &[h, addr, cx.c(*len as i64), n]).unwrap();
+                                Some(cx.ireduce(I32, r))
                             } else {
                                 let n32 = cx.ireduce(I32, cx.c(*len as i64));
                                 cx.call("writefile", &[h, addr, n32, cx.sym("written"), cx.c(0)])
@@ -3471,6 +3577,20 @@ impl Nat {
                                 let r = cx.call("rt_read_line", &[h, addr, cx.c(*len as i64)]).unwrap();
                                 let ok = cx.uext32(cx.icmp(IntCC::NotEqual, r, cx.c(-1)));
                                 (Some(ok), cx.sel(cx.icmp(IntCC::SignedLessThan, r, cx.c(0)), cx.c(0), r))
+                            } else if let Some(dep) = comp.var_files.get(*fidx).copied().flatten() {
+                                // the length, -1 at the end, -2 failed; the
+                                // DEPENDING ON item gets the length
+                                let r = cx.call("rt_read_var", &[h, addr, cx.c(*len as i64)]).unwrap();
+                                let ok = cx.uext32(cx.icmp(IntCC::NotEqual, r, cx.c(-2)));
+                                let set = cx.blk(); let after = cx.blk();
+                                cx.brif(cx.icmp(IntCC::SignedGreaterThanOrEqual, r, cx.c(0)), set, after);
+                                cx.at(set);
+                                let dd = &vars[dep];
+                                let v = cx.imul(r, cx.c(crate::ast::pow10(dd.dec.max(0))));
+                                st_var(&cx, &vars, dep, fit_num(&cx, v, dd.int, dd.dec));
+                                cx.br(after);
+                                cx.at(after);
+                                (Some(ok), cx.sel(cx.icmp(IntCC::SignedLessThan, r, cx.c(0)), cx.c(0), cx.c(1)))
                             } else {
                                 let n32 = cx.ireduce(I32, cx.c(*len as i64));
                                 cx.st(cx.sym("nread"), 0, cx.c(0));

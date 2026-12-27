@@ -471,6 +471,28 @@
     (br_if $more (i32.eq (local.get $a) (local.get $b))))
   (i32.sub (local.get $a) (local.get $b)))
 
+;; $compare by the weights of a PROGRAM COLLATING SEQUENCE, at $COLL.
+(func $compare_w (param $p i32) (param $l i32) (param $q i32) (param $m i32) (result i32)
+               (local $a i32) (local $b i32)
+  (loop $more
+    (if (i32.eqz (i32.or (local.get $l) (local.get $m)))
+      (then (return (i32.const 0))))
+    (local.set $a (i32.const 32))
+    (local.set $b (i32.const 32))
+    (if (local.get $l)
+      (then
+        (local.set $a (i32.load8_u (local.get $p)))
+        (local.set $p (i32.add (local.get $p) (i32.const 1)))
+        (local.set $l (i32.sub (local.get $l) (i32.const 1)))))
+    (if (local.get $m)
+      (then
+        (local.set $b (i32.load8_u (local.get $q)))
+        (local.set $q (i32.add (local.get $q) (i32.const 1)))
+        (local.set $m (i32.sub (local.get $m) (i32.const 1)))))
+    (br_if $more (i32.eq (local.get $a) (local.get $b))))
+  (i32.sub (i32.load8_u (i32.add (i32.const $COLL) (local.get $a)))
+           (i32.load8_u (i32.add (i32.const $COLL) (local.get $b)))))
+
 ;; Are the $n bytes at $p and $q the same?
 (func $same (param $p i32) (param $q i32) (param $n i32) (result i32)
   (loop $more
@@ -647,6 +669,64 @@
                   (i32.const 13))
         (then (i32.store8 (i32.sub (i32.add (local.get $dst) (local.get $k)) (i32.const 1))
                           (i32.const 32))))))
+  (i32.const 0))
+
+;; Write a RECORD VARYING record: its length $n (cut to 0..$l) as 2
+;; big-endian bytes and 2 zero bytes, then that many bytes at $p.
+(func $write_var (param $slot i32) (param $p i32) (param $l i32) (param $n i64) (result i32)
+             (local $k i32)
+  (if (i32.eqz (i32.load (local.get $slot)))
+    (then (return (i32.const 2))))
+  (local.set $k (i32.wrap_i64 (local.get $n)))
+  (if (i64.lt_s (local.get $n) (i64.const 0)) (then (local.set $k (i32.const 0))))
+  (if (i64.lt_s (i64.extend_i32_u (local.get $l)) (local.get $n)) (then (local.set $k (local.get $l))))
+  (i32.store8 offset=20 (i32.const $IOV) (i32.shr_u (local.get $k) (i32.const 8)))
+  (i32.store8 offset=21 (i32.const $IOV) (local.get $k))
+  (i32.store8 offset=22 (i32.const $IOV) (i32.const 0))
+  (i32.store8 offset=23 (i32.const $IOV) (i32.const 0))
+  (i32.store (i32.const $IOV) (i32.add (i32.const $IOV) (i32.const 20)))
+  (i32.store offset=4 (i32.const $IOV) (i32.const 4))
+  (i32.store offset=8 (i32.const $IOV) (local.get $p))
+  (i32.store offset=12 (i32.const $IOV) (local.get $k))
+  (select (i32.const 3) (i32.const 0)
+    (call $fd_write (i32.load (local.get $slot)) (i32.const $IOV) (i32.const 2)
+                    (i32.add (i32.const $IOV) (i32.const 16)))))
+
+;; Read the next RECORD VARYING record to the $l bytes at $dst, cut or
+;; space-padded, its length left at $IOV+16; returns the FILE STATUS as
+;; $read does.
+(func $read_var (param $slot i32) (param $dst i32) (param $l i32) (result i32)
+             (local $n i32) (local $m i32)
+  (if (i32.eqz (i32.load (local.get $slot)))
+    (then (return (i32.const 2))))
+  (memory.fill (local.get $dst) (i32.const 32) (local.get $l))
+  (i32.store (i32.const $IOV) (i32.add (i32.const $IOV) (i32.const 20)))
+  (i32.store offset=4 (i32.const $IOV) (i32.const 4))
+  (if (call $fd_read (i32.load (local.get $slot)) (i32.const $IOV) (i32.const 1)
+                     (i32.add (i32.const $IOV) (i32.const 8)))
+    (then (return (i32.const 3))))
+  (if (i32.eqz (i32.load offset=8 (i32.const $IOV)))
+    (then (return (i32.const 1))))
+  (local.set $n (i32.or (i32.shl (i32.load8_u offset=20 (i32.const $IOV)) (i32.const 8))
+                        (i32.load8_u offset=21 (i32.const $IOV))))
+  (local.set $m (local.get $n))
+  (if (i32.lt_u (local.get $l) (local.get $n)) (then (local.set $m (local.get $l))))
+  (i32.store (i32.const $IOV) (local.get $dst))
+  (i32.store offset=4 (i32.const $IOV) (local.get $m))
+  (if (call $fd_read (i32.load (local.get $slot)) (i32.const $IOV) (i32.const 1)
+                     (i32.add (i32.const $IOV) (i32.const 8)))
+    (then (return (i32.const 3))))
+  ;; what a record holds past the item is skipped
+  (block $done
+    (loop $more
+      (br_if $done (i32.eqz (i32.lt_u (local.get $m) (local.get $n))))
+      (i32.store (i32.const $IOV) (i32.add (i32.const $IOV) (i32.const 20)))
+      (i32.store offset=4 (i32.const $IOV) (i32.const 1))
+      (drop (call $fd_read (i32.load (local.get $slot)) (i32.const $IOV) (i32.const 1)
+                           (i32.add (i32.const $IOV) (i32.const 8))))
+      (local.set $m (i32.add (local.get $m) (i32.const 1)))
+      (br $more)))
+  (i32.store offset=16 (i32.const $IOV) (local.get $n))
   (i32.const 0))
 
 ;; Read a record of $l bytes to $dst, space-padded; returns the FILE STATUS
