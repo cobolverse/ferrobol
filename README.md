@@ -213,8 +213,9 @@ rt_pack). An item whose bytes nothing in the program can see (no group
   `EXIT PERFORM` / `EXIT PERFORM CYCLE` inside inline `PERFORM n TIMES` /
   `PERFORM UNTIL` / `PERFORM VARYING` loops (CYCLE still steps the
   VARYING variable), and `EXIT PROGRAM` (GOBACK in a called unit,
-  ignored in the entry unit). `EXIT SECTION` is a compile error, since
-  PROCEDURE DIVISION sections are not implemented.
+  ignored in the entry unit). PROCEDURE DIVISION `SECTION`s: `PERFORM`
+  of a section runs all its paragraphs, and sections fall through like
+  paragraphs. `EXIT SECTION` is a compile error.
 - `EVALUATE v WHEN ... ALSO ... WHEN OTHER END-EVALUATE`
 - `STRING a DELIMITED BY SIZE b DELIMITED BY SPACE "c" INTO dst`
 - `UNSTRING src DELIMITED BY "," INTO w1 w2 w3 ... TALLYING IN cnt`
@@ -314,7 +315,13 @@ folded so its runtime check is preserved.
 - The VM and the native backend produce **byte-identical output** for
   every program in the test suite.
 
-- Files are plain fixed-length-record files named after their `FD`:
+- Files are named by `SELECT ... ASSIGN TO "name"` (else after their
+  `FD`). With `ORGANIZATION IS LINE SEQUENTIAL` a record is a line: it is
+  written without its trailing spaces and ended by a line feed, and read
+  up to the next line feed (a carriage return before it dropped), cut to
+  the record or padded with spaces. `RECORD IS VARYING ... DEPENDING
+  ON n` writes each record after a 4-byte length (as GnuCOBOL does) and
+  a READ sets `n`. Other files are plain fixed-length-record files:
   `OPEN OUTPUT` creates/truncates, `OPEN INPUT` requires the file to
   exist, records are written and read as raw `len`-byte buffers, and
   `AT END` fires when a read hits end-of-file. The native backend

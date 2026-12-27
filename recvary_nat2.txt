@@ -1,0 +1,7 @@
+compiled RECVARY (5 data items, 1 paragraphs, 60 instructions)
+03 [ABC]
+06 [DEFGHI]
+01 [J]
+3.0 [A]
+6.0 [D]
+1.0 [J]

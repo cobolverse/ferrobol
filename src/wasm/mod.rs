@@ -184,6 +184,11 @@ impl asm::Env for Gen<'_> {
     fn constant(&mut self, name: &str) -> i64 {
         let text: &[u8] = match name {
             "IOV" => return IOV as i64,
+            // the PROGRAM COLLATING SEQUENCE's weights ($compare_w only)
+            "COLL" => {
+                let w = self.comp.collate.clone().unwrap_or_else(|| (0..=255u8).collect());
+                return self.literal(&w) as i64;
+            }
             "NUM" => return NUM as i64,
             "OUT" => return self.out as i64,
             "CAP" => return OUT_CAP as i64,
@@ -1260,8 +1265,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.stack.push(Val::Bool(c));
             }
             Ins::StrCat { parts, dst } => self.string(parts, *dst),
-            Ins::StrSplit { src, default_delim, dests, tally } => {
-                self.unstring(src, default_delim, dests, *tally)
+            Ins::StrSplit { src, default_delim, dests, tally, all } => {
+                self.unstring(src, default_delim, dests, *tally, *all)
             }
             Ins::InspectCount { v, tally, mode, target } => {
                 let mut c = self.source(&StrSrc::Var(*v), 0);
@@ -1305,7 +1310,14 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     self.put_text(v, p.clone(), Some(*len));
                 }
                 let mut c = Code::new();
-                c.i32c(self.file(*fidx)).add(&p).i32c(*len as i64).call("write");
+                let line = self.g.comp.line_files.get(*fidx).copied().unwrap_or(false);
+                c.i32c(self.file(*fidx)).add(&p).i32c(*len as i64);
+                if let Some(dep) = self.g.comp.var_files.get(*fidx).copied().flatten() {
+                    let dd = self.g.comp.vars[dep].dec_digits.max(0);
+                    c.add(&self.load_num(dep).scale(-dd).code).call("write_var");
+                } else {
+                    c.call(if line { "write_line" } else { "write" });
+                }
                 if *st != NO_STATUS {
                     self.status(*st, c);
                 } else {
@@ -1316,7 +1328,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 let at = self.g.scratch as i64;
                 let t = self.local(Ty::I32);
                 let mut c = Code::new();
-                c.i32c(self.file(*fidx)).i32c(at).i32c(*len as i64).call("read").op_u(op::LOCAL_SET, t);
+                let line = self.g.comp.line_files.get(*fidx).copied().unwrap_or(false);
+                let var = self.g.comp.var_files.get(*fidx).copied().flatten();
+                c.i32c(self.file(*fidx)).i32c(at).i32c(*len as i64)
+                    .call(if var.is_some() { "read_var" } else if line { "read_line" } else { "read" })
+                    .op_u(op::LOCAL_SET, t);
                 self.code.add(&c);
                 if *st != NO_STATUS {
                     let mut c = Code::new();
@@ -1327,6 +1343,13 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 let mut p = Code::new();
                 p.i32c(at);
                 self.store(*rec, Val::Str { code: p, len: Some(*len) }, false);
+                if let Some(dep) = var {
+                    // the DEPENDING ON item gets the record's length
+                    let dd = self.g.comp.vars[dep].dec_digits.max(0);
+                    let mut n = Code::new();
+                    n.i32c(IOV as i64).mem(op::I32_LOAD, 16).op(op::I64_EXTEND_I32_U);
+                    self.store(dep, Val::Num(Num::new(n, 65535).scale(dd)), true);
+                }
                 self.code.op(op::END);
                 let mut ok = Code::new();
                 ok.op_u(op::LOCAL_GET, t).op(op::I32_EQZ);
@@ -1412,10 +1435,16 @@ impl<'g, 'a> FnGen<'g, 'a> {
         match (a, b) {
             (Val::Str { code: x, len: m }, Val::Str { code: y, len: n }) => {
                 let mut c = Code::new();
+                // with a collating sequence, bytes compare by their weights
+                let coll = self.g.comp.collate.clone().map(|w| self.g.literal(&w));
                 if m == Some(1) && n == Some(1) {
-                    c.add(&x).mem(op::I32_LOAD8_U, 0).add(&y).mem(op::I32_LOAD8_U, 0);
+                    c.add(&x).mem(op::I32_LOAD8_U, 0);
+                    if let Some(t) = coll { c.mem(op::I32_LOAD8_U, t); }
+                    c.add(&y).mem(op::I32_LOAD8_U, 0);
+                    if let Some(t) = coll { c.mem(op::I32_LOAD8_U, t); }
                 } else {
-                    c.add(&with_len(&x, m)).add(&with_len(&y, n)).call("compare");
+                    c.add(&with_len(&x, m)).add(&with_len(&y, n))
+                        .call(if coll.is_some() { "compare_w" } else { "compare" });
                     if o == CmpOp::Eq {
                         c.op(op::I32_EQZ);
                         return c;
@@ -1532,7 +1561,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
     }
 
     fn unstring(&mut self, src: &StrSrc, default: &StrDelim, dests: &[(usize, Option<StrDelim>)],
-                tally: Option<usize>) {
+                tally: Option<usize>, all: bool) {
         let (p, rest) = (self.local(Ty::I32), self.local(Ty::I32));
         let mut s = self.source(src, 0);
         s.op_u(op::LOCAL_SET, rest).op_u(op::LOCAL_SET, p);
@@ -1576,6 +1605,15 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.code.op_u(op::LOCAL_GET, n).i32c(skip as i64).op(op::I32_ADD).op_u(op::LOCAL_SET, n);
             self.code.op_u(op::LOCAL_GET, p).op_u(op::LOCAL_GET, n).op(op::I32_ADD).op_u(op::LOCAL_SET, p);
             self.code.op_u(op::LOCAL_GET, rest).op_u(op::LOCAL_GET, n).call("less").op_u(op::LOCAL_SET, rest);
+            if all && delim.is_none() && skip > 0 {
+                // ALL: step over the delimiter's repeats
+                let dc = self.delimiter(default).unwrap_or_default();
+                let k = self.local(Ty::I32);
+                self.code.op_u(op::LOCAL_GET, p).op_u(op::LOCAL_GET, rest).add(&dc)
+                    .call("skip_all").op_u(op::LOCAL_SET, k);
+                self.code.op_u(op::LOCAL_GET, p).op_u(op::LOCAL_GET, k).op(op::I32_ADD).op_u(op::LOCAL_SET, p);
+                self.code.op_u(op::LOCAL_GET, rest).op_u(op::LOCAL_GET, k).op(op::I32_SUB).op_u(op::LOCAL_SET, rest);
+            }
             if let Some(n) = count {
                 self.code.op_u(op::LOCAL_GET, n).i32c(1).op(op::I32_ADD).op_u(op::LOCAL_SET, n);
             }

@@ -37,7 +37,7 @@ pub struct VM<'a> {
     /// slot's value lives in its bytes, so group items, tables of records
     /// and REDEFINES see each other's changes.
     mem: Vec<u8>,
-    files: HashMap<usize, File>, // file-table slot -> open handle
+    files: HashMap<usize, (File, Vec<u8>)>, // file-table slot -> open handle, bytes read ahead
     /// C functions already looked up, by strs index of their name.
     cfuns: HashMap<usize, usize>,
     pc: usize,
@@ -113,6 +113,59 @@ pub fn parse_number_str(s: &str, dec: i32) -> i64 {
     };
     let v = ipn.wrapping_mul(10i64.pow(dec as u32)).wrapping_add(fpn);
     if neg || tneg { -v } else { v }
+}
+
+/// The next line of a LINE SEQUENTIAL file, without its line feed (or a
+/// carriage return before it); `ahead` holds what was read past it. An
+/// empty Vec at the end of the file (a line is never empty here: an empty
+/// line comes back as one space, which pads the same).
+fn read_line(h: &mut File, ahead: &mut Vec<u8>) -> std::io::Result<Vec<u8>> {
+    loop {
+        if let Some(k) = ahead.iter().position(|&b| b == b'\n') {
+            let mut l: Vec<u8> = ahead.drain(..=k).collect();
+            l.pop();
+            if l.last() == Some(&b'\r') {
+                l.pop();
+            }
+            if l.is_empty() {
+                l.push(b' ');
+            }
+            return Ok(l);
+        }
+        let mut chunk = [0u8; 65536];
+        let n = h.read(&mut chunk)?;
+        if n == 0 {
+            // a last line with no line feed
+            return Ok(std::mem::take(ahead));
+        }
+        ahead.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// The next record of a RECORD VARYING file: its 4-byte length, then
+/// that many bytes. None at the end of the file.
+fn read_var(h: &mut File) -> std::io::Result<Option<Vec<u8>>> {
+    let mut hd = [0u8; 4];
+    let mut got = 0;
+    while got < 4 {
+        let n = h.read(&mut hd[got..])?;
+        if n == 0 {
+            return Ok(None);
+        }
+        got += n;
+    }
+    let n = ((hd[0] as usize) << 8) | hd[1] as usize;
+    let mut b = vec![0u8; n];
+    let mut got = 0;
+    while got < n {
+        let k = h.read(&mut b[got..])?;
+        if k == 0 {
+            break;
+        }
+        got += k;
+    }
+    b.truncate(got);
+    Ok(Some(b))
 }
 
 /// `s` without its trailing spaces, as COBOL compares alphanumerics (the
@@ -459,6 +512,14 @@ impl<'a> VM<'a> {
     }
 
     /// The value of slot `i`, read from its storage bytes.
+    /// The integer part of numeric item `i` (a DEPENDING ON count).
+    fn whole(&self, i: usize) -> i64 {
+        match self.get(i) {
+            Value::Num(n) => rescale(n, self.comp.vars[i].dec_digits.max(0), 0),
+            Value::Str(s) => parse_number_str(&s, 0),
+        }
+    }
+
     fn get(&self, i: usize) -> Value {
         let d = &self.comp.vars[i];
         let b = &self.mem[d.off..d.off + d.size];
@@ -643,6 +704,7 @@ impl<'a> VM<'a> {
         default_delim: &StrDelim,
         dests: &[(usize, Option<StrDelim>)],
         tally: Option<usize>,
+        all: bool,
     ) -> Result<(), String> {
         let chars = self.src_chars(src)?;
         let n = chars.len();
@@ -675,6 +737,19 @@ impl<'a> VM<'a> {
             };
             let s: String = chars[seg].iter().collect();
             self.put(*dest, VM::convert(Value::Str(s), &self.comp.vars[*dest]));
+            let mut next = next;
+            if all && dspec.is_none() {
+                // ALL: the delimiter's repeats are part of it
+                let needle: Vec<char> = match d {
+                    StrDelim::Space => vec![' '],
+                    StrDelim::Lit(li) => self.comp.strs[*li].chars().collect(),
+                    StrDelim::Size => Vec::new(),
+                };
+                while !needle.is_empty() && next + needle.len() <= n
+                    && chars[next..next + needle.len()] == needle[..] {
+                    next += needle.len();
+                }
+            }
             off = next;
             count += 1;
         }
@@ -890,7 +965,7 @@ impl<'a> VM<'a> {
                     let a = self.stack.pop().ok_or("stack underflow")?;
                     let r = match (&a, &b) {
                         (Value::Num(x), Value::Num(y)) => cmp_num(*x, *y, op),
-                        (Value::Str(x), Value::Str(y)) => cmp_padded(x, y, op),
+                        (Value::Str(x), Value::Str(y)) => cmp_padded(x, y, op, self.comp.collate.as_deref()),
                         _ => return Err("type mismatch in comparison".into()),
                     };
                     self.stack.push(Value::Num(if r { 1 } else { 0 }));
@@ -1084,8 +1159,8 @@ impl<'a> VM<'a> {
                     self.stack.push(Value::Num(if f { 1 } else { 0 }));
                 }
                 Ins::StrCat { ref parts, dst } => self.vm_strcat(parts, dst)?,
-                Ins::StrSplit { ref src, ref default_delim, ref dests, tally } => {
-                    self.vm_strsplit(src, default_delim, dests, tally)?
+                Ins::StrSplit { ref src, ref default_delim, ref dests, tally, all } => {
+                    self.vm_strsplit(src, default_delim, dests, tally, all)?
                 }
                 Ins::InspectCount { v, tally, mode, ref target } => {
                     self.vm_inspect_count(v, tally, mode, target)?
@@ -1105,7 +1180,7 @@ impl<'a> VM<'a> {
                     };
                     match r {
                         Ok(h) => {
-                            self.files.insert(fidx, h);
+                            self.files.insert(fidx, (h, Vec::new()));
                             self.set_status(st, "00");
                         }
                         Err(e) => {
@@ -1122,10 +1197,30 @@ impl<'a> VM<'a> {
                 Ins::WriteRec { fidx, rec, len, st } => {
                     let rd = &self.comp.vars[rec];
                     let raw = self.mem[rd.off..rd.off + rd.size].to_vec();
-                    if let Some(h) = self.files.get_mut(&fidx) {
+                    let line = self.comp.line_files.get(fidx).copied().unwrap_or(false);
+                    let var = match self.comp.var_files.get(fidx).copied().flatten() {
+                        Some(d) => Some(self.whole(d)),
+                        None => None,
+                    };
+                    if let Some((h, _)) = self.files.get_mut(&fidx) {
                         let mut buf = raw;
                         buf.resize(len, b' ');
                         buf.truncate(len);
+                        if line {
+                            // a line: the record without its trailing spaces
+                            while buf.last() == Some(&b' ') {
+                                buf.pop();
+                            }
+                            buf.push(b'\n');
+                        } else if let Some(n) = var {
+                            // as long as its DEPENDING ON item says, after
+                            // its length
+                            let n = n.clamp(0, len.min(65535) as i64) as usize;
+                            buf.truncate(n);
+                            let mut b = vec![(n >> 8) as u8, n as u8, 0, 0];
+                            b.extend_from_slice(&buf);
+                            buf = b;
+                        }
                         match h.write_all(&buf) {
                             Ok(()) => self.set_status(st, "00"),
                             Err(e) => {
@@ -1141,14 +1236,42 @@ impl<'a> VM<'a> {
                 }
                 Ins::ReadRec { fidx, rec, len, st } => {
                     let mut ok = false;
-                    if let Some(h) = self.files.get_mut(&fidx) {
+                    let line = self.comp.line_files.get(fidx).copied().unwrap_or(false);
+                    if let Some((h, ahead)) = self.files.get_mut(&fidx) {
                         let mut buf = vec![0u8; len];
-                        match h.read(&mut buf) {
+                        let var = self.comp.var_files.get(fidx).copied().flatten();
+                        let mut var_len = 0;
+                        let got = if line {
+                            read_line(h, ahead).map(|l| {
+                                let n = l.len().min(len);
+                                buf[..n].copy_from_slice(&l[..n]);
+                                n
+                            })
+                        } else if var.is_some() {
+                            read_var(h).map(|r| match r {
+                                None => 0,
+                                Some(l) => {
+                                    var_len = l.len();
+                                    let n = l.len().min(len);
+                                    buf[..n].copy_from_slice(&l[..n]);
+                                    n.max(1)
+                                }
+                            })
+                        } else {
+                            h.read(&mut buf)
+                        };
+                        match got {
                             Ok(0) => { self.set_status(st, "10"); } // end of file
                             Ok(n) => {
+                                let n = if var.is_some() { var_len.min(len) } else { n };
                                 buf.truncate(n);
                                 buf.resize(len, b' ');
                                 self.put(rec, Value::Str(String::from_utf8_lossy(&buf).into_owned()));
+                                if let Some(d) = var {
+                                    let dd = &self.comp.vars[d];
+                                    let v = rescale(var_len as i64, 0, dd.dec_digits.max(0));
+                                    self.put(d, fit_value(Value::Num(v), dd));
+                                }
                                 ok = true;
                                 self.set_status(st, "00");
                             }
@@ -1272,8 +1395,9 @@ pub fn cmp_num(a: i64, b: i64, op: CmpOp) -> bool {
 }
 
 /// Compare two alphanumerics as COBOL does: the shorter is taken as
-/// padded with spaces, and characters compare by their byte values.
-pub fn cmp_padded(a: &str, b: &str, op: CmpOp) -> bool {
+/// padded with spaces, and characters compare by their byte values, or by
+/// their weights in a PROGRAM COLLATING SEQUENCE.
+pub fn cmp_padded(a: &str, b: &str, op: CmpOp, collate: Option<&[u8]>) -> bool {
     use std::cmp::Ordering;
     let mut x = a.chars();
     let mut y = b.chars();
@@ -1283,7 +1407,11 @@ pub fn cmp_padded(a: &str, b: &str, op: CmpOp) -> bool {
             (p, q) => {
                 let (p, q) = (p.unwrap_or(' '), q.unwrap_or(' '));
                 if p != q {
-                    break p.cmp(&q);
+                    break match collate {
+                        Some(w) if (p as u32) < 256 && (q as u32) < 256 =>
+                            w[p as usize].cmp(&w[q as usize]),
+                        _ => p.cmp(&q),
+                    };
                 }
             }
         }

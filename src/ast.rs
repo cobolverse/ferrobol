@@ -119,6 +119,10 @@ pub enum Stmt {
     Add { operands: Vec<Operand>, base: Option<String>, into: String, rounded: bool },
     Subtract { operands: Vec<Operand>, base: Option<String>, into: String, rounded: bool },
     Compute { var: String, sub: Option<Vec<Expr>>, expr: Expr, rounded: bool },
+    /// Computes (`body`) checked for a size error: a result whose
+    /// integer part doesn't fit its item leaves the item as it was. After
+    /// them `on` runs if any result didn't fit, else `not_on`.
+    SizeChecked { body: Vec<Stmt>, on: Vec<Stmt>, not_on: Vec<Stmt> },
     Multiply { a: Operand, b: Operand, by: bool, giving: Option<String>, rounded: bool },
     Divide { a: Operand, b: Operand, by: bool, giving: Option<String>, rounded: bool },
     If { cond: Cond, then_body: Vec<Stmt>, else_body: Vec<Stmt> },
@@ -139,6 +143,8 @@ pub enum Stmt {
         default_delim: Option<Delim>,
         dests: Vec<(String, Option<Delim>)>,
         tally: Option<String>,
+        /// DELIMITED BY ALL: a run of the delimiter is one delimiter.
+        all: bool,
     },
     Inspect { v: String, tally: Option<InspectFor>, replace: Option<InspectReplace> },
     GoTo(String),
@@ -253,6 +259,14 @@ pub struct FileDecl {
     pub record: String,
     /// Optional `STATUS IS var` area (two characters) receiving I/O codes.
     pub status: Option<String>,
+    /// The file's name on disk, from `SELECT ... ASSIGN TO "name"` (else
+    /// the FD's name).
+    pub path: Option<String>,
+    /// ORGANIZATION IS LINE SEQUENTIAL: a record is a line of text.
+    pub line: bool,
+    /// `RECORD IS VARYING ... DEPENDING ON n`: each record is as long as
+    /// `n` says, written after a 4-byte length (as GnuCOBOL writes it).
+    pub depending: Option<String>,
 }
 
 /// A condition: either a relational comparison, a bare truth test
@@ -390,6 +404,9 @@ pub struct Program {
     /// PROGRAM-ID ... IS INITIAL: its WORKING-STORAGE is back to its
     /// initial values each time it is called.
     pub initial: bool,
+    /// PROGRAM COLLATING SEQUENCE: each byte's weight in comparisons of
+    /// text (no two the same), when the program names an ALPHABET.
+    pub collate: Option<Vec<u8>>,
 }
 
 

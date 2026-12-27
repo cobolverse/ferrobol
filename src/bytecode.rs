@@ -54,6 +54,8 @@ pub enum Ins {
         default_delim: StrDelim,
         dests: Vec<(usize, Option<StrDelim>)>,
         tally: Option<usize>,
+        /// DELIMITED BY ALL: a run of the delimiter is one delimiter.
+        all: bool,
     },
     // mode: 0 = ALL, 1 = LEADING, 2 = TRAILING
     InspectCount { v: usize, tally: usize, mode: u8, target: StrSrc },
@@ -293,6 +295,19 @@ pub struct Compiled {
     /// it keeps one value per slot, so group items and tables of records,
     /// which share bytes, run on the VM only.
     pub native_blocker: Option<String>,
+    /// Per file slot: ORGANIZATION IS LINE SEQUENTIAL. Such a file's
+    /// record is a line: written without its trailing spaces and ended by
+    /// a line feed, read up to one (a carriage return before it dropped)
+    /// and padded with spaces.
+    pub line_files: Vec<bool>,
+    /// Per file slot: the slot of its `RECORD VARYING ... DEPENDING ON`
+    /// item. Such a file's record goes after a 4-byte length (2 bytes,
+    /// big-endian, then 2 zero bytes) and is as long as the item says; a
+    /// READ sets the item to the record's length.
+    pub var_files: Vec<Option<usize>>,
+    /// PROGRAM COLLATING SEQUENCE: the weight of each byte when text is
+    /// compared for order (equal text is equal either way).
+    pub collate: Option<Vec<u8>>,
     /// Per instruction: for a `Call` or `CallUnit`, the index of the `Ret`
     /// that ends what it runs: the performed paragraph's last `Ret` (the
     /// THRU paragraph's for PERFORM ... THRU), or a CALLed unit's last
@@ -336,6 +351,7 @@ struct CG {
     file_index: HashMap<String, usize>,  // FD name -> file table slot
     rec_file: HashMap<String, usize>,    // record name -> owning file slot
     file_status: HashMap<usize, usize>,  // file slot -> STATUS area var slot
+    file_path: HashMap<usize, String>,   // file slot -> ASSIGN TO name
     // current paragraph being generated
     pub ins: Vec<Ins>,
     /// Parallel to `ins`: source line recorded at emit time.
@@ -1052,6 +1068,66 @@ impl CG {
         self.rescale(t.s, dec);
     }
 
+    /// The COMPUTEs in `body`, each result checked against its item's
+    /// PICTURE before it is stored; then ON SIZE ERROR (`on`) or NOT ON
+    /// SIZE ERROR (`not_on`).
+    fn gen_size_checked(&mut self, body: &[Stmt], on: &[Stmt], not_on: &[Stmt]) -> Result<(), String> {
+        let mut fd = VarDecl::hidden(format!("__sze{}", self.var_decls.len()), 1);
+        fd.len = 1;
+        let flag = self.add_hidden_var(fd);
+        self.emit(Ins::PushNum(0));
+        self.emit(Ins::StoreVar(flag));
+        for st in body {
+            let Stmt::Compute { var, sub, expr, rounded } = st else {
+                self.gen_stmts(std::slice::from_ref(st), &[])?;
+                continue;
+            };
+            let d = self.var_id(var)?;
+            let dd = self.var_decls[d].clone();
+            let (int, dec) = (dd.int_digits.max(0), dd.dec_digits.max(0));
+            if dd.alnum || int + dec >= MAX_DIGITS {
+                // nothing an 18-digit result holds is too large for it
+                self.gen_stmts(std::slice::from_ref(st), &[])?;
+                continue;
+            }
+            let mut td = VarDecl::hidden(format!("__szt{}", self.var_decls.len()), MAX_DIGITS - dec);
+            td.dec_digits = dec;
+            td.signed = true;
+            td.len = MAX_DIGITS;
+            td.size = MAX_DIGITS as usize;
+            let tv = self.add_hidden_var(td.clone());
+            let t = self.gen_expr(expr)?;
+            self.emit_store(tv, *rounded, Some(t))?;
+            // |t| >= 10^int doesn't fit
+            let lim = pow10(int + dec);
+            let big = Cond::Or(
+                Box::new(Cond::Cmp { lhs: Item::Var(td.name.clone()), op: CmpOp::Ge,
+                                     rhs: Item::Num(Dec { m: lim, s: dec }) }),
+                Box::new(Cond::Cmp { lhs: Item::Var(td.name.clone()), op: CmpOp::Le,
+                                     rhs: Item::Num(Dec { m: -lim, s: dec }) }));
+            self.gen_cond(&big)?;
+            let lok = self.next_label;
+            self.next_label += 1;
+            let lnext = self.next_label;
+            self.next_label += 1;
+            self.jmp_op(Ins::JmpF, Target::Label(lok));
+            self.emit(Ins::PushNum(1));
+            self.emit(Ins::StoreVar(flag));
+            self.jmp(Target::Label(lnext));
+            self.label_defs.insert(lok, (self.cur_par, self.here()));
+            self.emit(Ins::LoadVar(tv));
+            self.store_to(var, sub, false, Some(NT { i: MAX_DIGITS - dec, s: dec }))?;
+            self.label_defs.insert(lnext, (self.cur_par, self.here()));
+        }
+        let fname = self.var_decls[flag].name.clone();
+        self.gen_stmts(&[Stmt::If {
+            cond: Cond::Cmp { lhs: Item::Var(fname), op: CmpOp::Eq, rhs: Item::Num(Dec::int(1)) },
+            then_body: on.to_vec(),
+            else_body: not_on.to_vec(),
+        }], &[])?;
+        Ok(())
+    }
+
     /// `dst = e` rounded by `mode` to dst's decimal places: the value t, at
     /// k more places than dst has, is q = t truncated to dst's places,
     /// adjusted by one of dst's units the way the mode says.
@@ -1328,7 +1404,7 @@ impl CG {
                     format!("OPEN of '{}' which has no FD in FILE SECTION", file)
                 })?;
                 let sidx = self.strs.len();
-                self.strs.push(file.clone());
+                self.strs.push(self.file_path.get(&fidx).cloned().unwrap_or_else(|| file.clone()));
                 let st = *self.file_status.get(&fidx).unwrap_or(&NO_STATUS);
                 self.emit(Ins::OpenFile {
                     name: sidx,
@@ -1495,9 +1571,7 @@ impl CG {
                             }
                         }
                         EvalWhen::Full(c) => {
-                            if subject.is_some() {
-                                return Err("EVALUATE with subject: WHEN expects values".into());
-                            }
+                            // (with a subject, lowering put it in the condition)
                             self.gen_cond(c)?;
                             self.jmp_op(Ins::JmpT, Target::Label(lw));
                         }
@@ -1536,7 +1610,7 @@ impl CG {
                 self.emit_alias(dst);
             }
 
-            Stmt::Unstring { src, default_delim, dests, tally } => {
+            Stmt::Unstring { src, default_delim, dests, tally, all } => {
                 let ssrc = self.str_src(src)?;
                 let dflt = self.delim_desc(&default_delim)?;
                 let mut ddesc = Vec::new();
@@ -1549,7 +1623,7 @@ impl CG {
                     Some(n) => Some(self.var_id(n)?),
                     None => None,
                 };
-                self.emit(Ins::StrSplit { src: ssrc, default_delim: dflt, dests: ddesc, tally: t });
+                self.emit(Ins::StrSplit { src: ssrc, default_delim: dflt, dests: ddesc, tally: t, all: *all });
             }
 
             Stmt::Inspect { v, tally, replace } => {
@@ -1677,6 +1751,7 @@ impl CG {
 
             Stmt::PerformPara(p) => self.jmp_op(Ins::Call, Target::Para(p.clone())),
             Stmt::RoundStore { expr, dst, mode } => self.gen_round_store(expr, dst, *mode)?,
+            Stmt::SizeChecked { body, on, not_on } => self.gen_size_checked(body, on, not_on)?,
             Stmt::PerformThru(p, last) => {
                 if !self.para_map.contains_key(last.as_str()) {
                     return Err(format!("undefined paragraph '{}'", last));
@@ -1900,6 +1975,11 @@ fn calls_to(body: &[Stmt], callee: &str, out: &mut Vec<Vec<String>>) {
                 calls_to(at_end, callee, out);
                 calls_to(not_at_end, callee, out);
             }
+            Stmt::SizeChecked { body, on, not_on } => {
+                calls_to(body, callee, out);
+                calls_to(on, callee, out);
+                calls_to(not_on, callee, out);
+            }
             _ => {}
         }
     }
@@ -2064,7 +2144,8 @@ pub fn compile_units_opt(progs: &[Program], entry: usize, optimize: bool) -> Res
                     int_digits: d.int_digits,
                     dec_digits: d.dec_digits,
                     len: d.len,
-                    init: if flat == 0 { d.value.clone() } else { None },
+                    // a VALUE in an OCCURS entry is every element's
+                    init: d.value.clone(),
                     link: None,
                     signed: d.signed,
                     comp3: d.comp3,
@@ -2287,6 +2368,9 @@ pub fn compile_units_opt(progs: &[Program], entry: usize, optimize: bool) -> Res
     let mut unit_file_index: Vec<HashMap<String, usize>> = Vec::new();
     let mut unit_rec_file: Vec<HashMap<String, usize>> = Vec::new();
     let mut file_status: HashMap<usize, usize> = HashMap::new();
+    let mut file_path: HashMap<usize, String> = HashMap::new();
+    let mut line_files: Vec<bool> = Vec::new();
+    let mut var_files: Vec<Option<usize>> = Vec::new();
     let mut file_slot = 0usize;
     for (u, prog) in progs.iter().enumerate() {
         let mut fi: HashMap<String, usize> = HashMap::new();
@@ -2301,6 +2385,16 @@ pub fn compile_units_opt(progs: &[Program], entry: usize, optimize: bool) -> Res
                 })?;
                 file_status.insert(file_slot, slot);
             }
+            if let Some(p) = &f.path {
+                file_path.insert(file_slot, p.clone());
+            }
+            line_files.push(f.line);
+            var_files.push(match &f.depending {
+                Some(n) if !f.line => Some(*unit_var[u].get(n.as_str()).ok_or_else(|| {
+                    format!("DEPENDING ON '{}' of file '{}' is not a declared data item", n, f.name)
+                })?),
+                _ => None,
+            });
             file_slot += 1;
         }
         unit_file_index.push(fi);
@@ -2394,6 +2488,7 @@ pub fn compile_units_opt(progs: &[Program], entry: usize, optimize: bool) -> Res
         file_index: HashMap::new(),
         rec_file: HashMap::new(),
         file_status,
+        file_path,
         ins: Vec::new(),
         lines: Vec::new(),
         cur_line: 1,
@@ -2565,7 +2660,8 @@ pub fn compile_units_opt(progs: &[Program], entry: usize, optimize: bool) -> Res
     let native_blocker = native_blocker(&ins);
     Ok(Compiled { ins, lines, strs: cg.strs, vars: cg.var_decls, cond88: cg.cond88_defs,
                   byte_groups, hexstrs: cg.hexstrs, return_code, mem_size: cg.mem_size,
-                  native_blocker, ends_at, is_end })
+                  native_blocker, ends_at, is_end, line_files, var_files,
+                  collate: progs.iter().find_map(|p| p.collate.clone()) })
 }
 
 /// Stores that put an INITIAL program's WORKING-STORAGE back as the run

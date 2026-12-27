@@ -1,0 +1,6 @@
+compiled LINESEQ (3 data items, 1 paragraphs, 36 instructions)
+[ab      ]
+[        ]
+[12345678]
+[  lead  ]
+[more    ]
