@@ -536,7 +536,8 @@ impl<'a> VM<'a> {
         let d = &self.comp.vars[i];
         match v {
             Value::Num(n) if !d.alnum => {
-                let n = fit_num(n, d.int_digits, d.dec_digits);
+                // encode_num already fits promoted integer slots to their PIC.
+                let n = if d.kept { n } else { fit_num(n, d.int_digits, d.dec_digits) };
                 encode_num(&mut self.mem[d.off..d.off + d.size], n, d);
             }
             v => self.put(i, fit_value(VM::convert(v, d), d)),
@@ -618,11 +619,37 @@ impl<'a> VM<'a> {
             StrSrc::Lit(i) => Ok(self.comp.strs[*i].chars().collect()),
             StrSrc::Var(i) => {
                 let d = &self.comp.vars[*i];
-                match &self.get(*i) {
-                    Value::Str(x) => Ok(x.chars().collect()),
-                    Value::Num(n) => Ok(format_num(*n, d.dec_digits, d.int_digits).chars().collect()),
+                let buf = &self.mem[d.off..d.off + d.size];
+                // Storage bytes are the VM's Latin-1 characters. Avoid
+                // allocating a UTF-8 String just to decode it back to chars.
+                if d.alnum {
+                    Ok(buf.iter().map(|&b| b as char).collect())
+                } else {
+                    Ok(format_num(decode_num(buf, d), d.dec_digits, d.int_digits).chars().collect())
                 }
             }
+        }
+    }
+
+    /// Store a copied character sequence without an intermediate UTF-8
+    /// string for alphanumeric destinations. Keep numeric conversion on
+    /// the existing path. The caller snapshots the source before writing,
+    /// including when fields alias through REDEFINES.
+    fn put_chars(&mut self, i: usize, chars: &[char], convert: bool) {
+        let d = &self.comp.vars[i];
+        if d.alnum {
+            let buf = &mut self.mem[d.off..d.off + d.size];
+            // VM::convert limits to the logical field length first.
+            let limit = if convert { d.len.max(0) as usize } else { buf.len() };
+            let n = chars.len().min(buf.len()).min(limit);
+            for (b, &c) in buf[..n].iter_mut().zip(chars) {
+                *b = c as u32 as u8;
+            }
+            buf[n..].fill(b' ');
+        } else {
+            let v = Value::Str(chars.iter().collect());
+            let v = if convert { VM::convert(v, d) } else { v };
+            self.put(i, v);
         }
     }
 
@@ -660,9 +687,12 @@ impl<'a> VM<'a> {
         let dlen = self.comp.vars[dst].len.max(0) as usize;
         // STRING changes only the characters it writes: the rest of the
         // receiving item keeps what it held
-        let mut out: Vec<char> = match self.get(dst) {
-            Value::Str(s) => s.chars().chain(std::iter::repeat(' ')).take(dlen).collect(),
-            Value::Num(_) => vec![' '; dlen],
+        let d = &self.comp.vars[dst];
+        let mut out: Vec<char> = if d.alnum {
+            self.mem[d.off..d.off + d.size].iter().map(|&b| b as char)
+                .chain(std::iter::repeat(' ')).take(dlen).collect()
+        } else {
+            vec![' '; dlen]
         };
         let mut w = 0usize;
         for p in parts {
@@ -672,21 +702,15 @@ impl<'a> VM<'a> {
                     s.pop();
                 }
             }
-            let chunk: Vec<char> = match p.delim {
-                None | Some(StrDelim::Size) => s,
-                Some(StrDelim::Space) => match s.iter().position(|c| *c == ' ') {
-                    Some(i) => s[..i].to_vec(),
-                    None => s,
-                },
+            let end = match p.delim {
+                None | Some(StrDelim::Size) => s.len(),
+                Some(StrDelim::Space) => s.iter().position(|c| *c == ' ').unwrap_or(s.len()),
                 Some(StrDelim::Lit(li)) => {
                     let needle: Vec<char> = self.comp.strs[li].chars().collect();
-                    match find_sub(&s, &needle) {
-                        Some(i) => s[..i].to_vec(),
-                        None => s,
-                    }
+                    find_sub(&s, &needle).unwrap_or(s.len())
                 }
             };
-            for ch in chunk {
+            for ch in s.into_iter().take(end) {
                 if w >= dlen {
                     break;
                 }
@@ -694,7 +718,7 @@ impl<'a> VM<'a> {
                 w += 1;
             }
         }
-        self.put(dst, Value::Str(out.into_iter().collect()));
+        self.put_chars(dst, &out, false);
         Ok(())
     }
 
@@ -735,8 +759,7 @@ impl<'a> VM<'a> {
                     }
                 }
             };
-            let s: String = chars[seg].iter().collect();
-            self.put(*dest, VM::convert(Value::Str(s), &self.comp.vars[*dest]));
+            self.put_chars(*dest, &chars[seg], true);
             let mut next = next;
             if all && dspec.is_none() {
                 // ALL: the delimiter's repeats are part of it
@@ -856,7 +879,7 @@ impl<'a> VM<'a> {
                 out
             }
         };
-        self.put(v, VM::convert(Value::Str(result.into_iter().collect()), &self.comp.vars[v]));
+        self.put_chars(v, &result, true);
         Ok(())
     }
 

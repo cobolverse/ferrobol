@@ -1,0 +1,6 @@
+compiled BENCHSTRINGS (10 data items, 1 paragraphs, 53 instructions)
+HITS 2
+[ACCT021208!!!!!!!!!!]
+[AB ][CD ]
+[AB;CD   ]
+HIGH BYTE OK
